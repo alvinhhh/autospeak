@@ -12,6 +12,8 @@ import XCTest
     var onRequest: (() -> Void)?
     var onCapture: (() -> Void)?
     var onInsert: (() -> Void)?
+    var holdCapture = false
+    var captureContinuation: CheckedContinuation<Void, Never>?
     var suspended: CheckedContinuation<Void, Never>?
 
     func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
@@ -25,6 +27,7 @@ import XCTest
     func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
         captures.append(includePNGData)
         onCapture?()
+        if holdCapture { await withCheckedContinuation { captureContinuation = $0 } }
         if shouldFailNextCapture {
             shouldFailNextCapture = false
             throw AutospeakError.captureUnavailable("Simulated capture failure")
@@ -92,6 +95,27 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertTrue(initial.matchesFocusTarget(resized, allowInputReflow: true))
         XCTAssertFalse(initial.matchesFocusTarget(composerFixture(), allowInputReflow: true))
         XCTAssertFalse(initial.matchesFocusTarget(composerFixture(focusToken: token, title: "Another Chat"), allowInputReflow: true))
+    }
+
+    @MainActor func testTabDuringCaptureIsBoundToThePreviouslyDisplayedReply() async throws {
+        for changes in [false, true] {
+            let chat = ChatFixture()
+            let coordinator = AutospeakCoordinator(config: .init(debounceSeconds: 0, minimumRequestIntervalSeconds: 0), backend: chat, capturer: chat, inserter: chat)
+            await coordinator.handleFocusUpdate(composerFixture())
+            await coordinator.pollCaptureIfNeeded()
+            let token = try XCTUnwrap(coordinator.activeDisplayedToken)
+            chat.holdCapture = true
+            let verification = Task { await coordinator.pollCaptureIfNeeded() }
+            while chat.captureContinuation == nil { await Task.yield() }
+            let accept = Task { await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: token) }
+            await Task.yield()
+            XCTAssertTrue(chat.inserts.isEmpty)
+            if changes { chat.transcriptToReturn = "A different conversation update" }
+            chat.captureContinuation?.resume()
+            await verification.value
+            _ = await accept.value
+            XCTAssertEqual(chat.inserts, changes ? [] : [token.text])
+        }
     }
 
     func testTimingJitterRetryAndBoundedHistory() {

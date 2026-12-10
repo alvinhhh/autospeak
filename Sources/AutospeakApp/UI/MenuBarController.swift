@@ -152,7 +152,16 @@ private enum ConfigStore {
     }
   }
 
+  // Keep the exact pixels and tap tokens paired while OCR rechecks the visible reply.
+  // Focus loss, edits, movement and permission changes still revoke the panel immediately.
+  private var verifyingVisibleGhost: Bool {
+    guard case .rendered = lastRenderResult else { return false }
+    return c.isCapturing && !c.isGenerating && c.isGhostVisible && c.config.isEnabled &&
+      latest != nil && latest == c.activeSnapshot && !details.panel.isKeyWindow
+  }
+
   private func syncKeyboard() {
+    if verifyingVisibleGhost { return }
     let enabled = c.config.isEnabled && latest == c.activeSnapshot && !details.panel.isKeyWindow
     switch lastRenderResult {
     case .rendered(let truncated):
@@ -197,11 +206,13 @@ private enum ConfigStore {
   }
 
   private func render() {
-    if c.isGhostVisible && !c.isBusy {
-      lastRenderResult = ghost.show(c, displays: tracker.currentDisplayDescriptors())
-    } else {
-      lastRenderResult = .hidden
-      ghost.hide()
+    if !verifyingVisibleGhost {
+      if c.isGhostVisible && !c.isBusy {
+        lastRenderResult = ghost.show(c, displays: tracker.currentDisplayDescriptors())
+      } else {
+        lastRenderResult = .hidden
+        ghost.hide()
+      }
     }
     syncKeyboard()
     if c.isDetailsOpen, let s = c.activeSnapshot {

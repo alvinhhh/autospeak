@@ -438,6 +438,12 @@ import Foundation
         expectedToken: DisplayedSuggestionToken? = nil,
         isGhostTruncated: Bool = false
     ) async -> KeyboardStateMachine.KeyAction {
+        if case .tab = event, let expectedToken {
+            if isCapturing && isGhostVisible { await activeOperationTask?.value }
+            guard isGhostVisible, currentDisplayedTokens.contains(expectedToken),
+                  let snapshot = activeSnapshot, matchesLiveFocus(snapshot, requireEmpty: true)
+            else { return .passThrough }
+        }
         let action = keyAction(for: event, isGhostTruncated: isGhostTruncated)
         switch action {
         case .consumeAndAcceptSuggestion(let index, let text):
@@ -464,6 +470,7 @@ import Foundation
             isDetailsOpen = true
             updateStatus()
         case .consumeAndCycleSuggestion(let index, _):
+            if let expectedToken, displayedToken(forSuggestionAt: index) != expectedToken { return .passThrough }
             selectedSuggestionIndex = index
             updateStatus()
         case .consumeAndToggleDetails:

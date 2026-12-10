@@ -132,11 +132,13 @@ private final class TapState: @unchecked Sendable {
                 let token = snap.tokens[index]
                 snap.tokens = []
                 return (action, token, truncatedBefore)
-              case .consumeAndCycleSuggestion:
+              case .consumeAndCycleSuggestion(let index, _):
+                guard snap.tokens.indices.contains(index) else { return (.passThrough, nil, truncatedBefore) }
+                let token = snap.tokens[index]
                 // Clear acceptance tokens immediately until the newly cycled row is actually rendered and measured!
                 snap.tokens = []
                 snap.machine.isGhostVisible = false
-                return (action, nil, true)
+                return (action, token, true)
               case .dismissGhostAndPassThrough:
                 snap.tokens = []
                 return (action, nil, truncatedBefore)
