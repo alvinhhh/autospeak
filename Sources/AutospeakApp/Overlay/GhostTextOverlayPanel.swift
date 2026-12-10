@@ -1,0 +1,63 @@
+import AppKit
+import AutospeakCore
+
+enum GhostRenderResult: Equatable {
+  case hidden
+  case rendered(wasTruncated: Bool)
+}
+
+// Keep the glass transition inside the clearance between the caret and the first glyph.
+func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
+  let p = ComposerVisualProfile.defaultProfile(for: app)
+  guard app == .messages else { return p }
+  return ComposerVisualProfile(
+    app: app, strategy: p.strategy, leadingTextInset: p.leadingTextInset,
+    trailingIconInset: p.trailingIconInset, verticalInset: p.verticalInset,
+    placeholderMaskWidth: p.placeholderMaskWidth, caretClearance: p.caretClearance,
+    featherWidth: min(p.featherWidth, 1), fontSize: p.fontSize, ghostTextAlpha: p.ghostTextAlpha)
+}
+
+@MainActor final class GhostTextOverlayPanel {
+  private let panel = NSPanel(
+    contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
+    defer: false)
+  private let view = NSImageView()
+
+  init() {
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = false
+    panel.ignoresMouseEvents = true
+    panel.level = .floating
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+    panel.hidesOnDeactivate = false
+    panel.isReleasedWhenClosed = false
+    panel.contentView = view
+    view.imageScaling = .scaleAxesIndependently
+  }
+
+  @discardableResult
+  func show(_ c: AutospeakCoordinator, displays: [DisplayDescriptor]) -> GhostRenderResult {
+    let engine = PlaceholderMaskEngine()
+    guard let s = c.activeSnapshot, let app = c.activeApp, let text = c.activeGhostText,
+      let plan = try? engine.buildRenderPlan(
+        snapshot: s, app: app, profile: overlayProfile(for: app), displays: displays,
+        composerPatchImage: c.latestComposerPatch),
+      let rendered = try? engine.renderOverlayImageDetailed(
+        plan: plan, ghostText: text, composerPatchImage: c.latestComposerPatch),
+      rendered.didDrawText
+    else {
+      hide()
+      return .hidden
+    }
+    view.image = NSImage(cgImage: rendered.image, size: plan.overlayFrameAppKit.size)
+    panel.setFrame(plan.overlayFrameAppKit, display: true)
+    panel.orderFrontRegardless()
+    return .rendered(wasTruncated: rendered.wasTruncated)
+  }
+
+  func hide() {
+    view.image = nil
+    panel.orderOut(nil)
+  }
+}

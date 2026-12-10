@@ -1,0 +1,75 @@
+import Foundation
+
+public struct KeyboardStateMachine: Sendable {
+    public struct KeyModifiers: OptionSet, Sendable {
+        public let rawValue: Int
+        public init(rawValue: Int) { self.rawValue = rawValue }
+        public static let option = Self(rawValue: 1)
+        public static let command = Self(rawValue: 2)
+        public static let control = Self(rawValue: 4)
+        public static let shift = Self(rawValue: 8)
+    }
+
+    public enum KeyEvent: Equatable, Sendable {
+        case tab(modifiers: KeyModifiers), keyD(modifiers: KeyModifiers), keyR(modifiers: KeyModifiers)
+        case numberKey(Int, modifiers: KeyModifiers)
+        case escape, returnOrEnter, otherPrintableOrEditingKey, mouseClick, scrollOrWindowMoved
+    }
+
+    public enum KeyAction: Equatable, Sendable {
+        case passThrough
+        case consumeAndAcceptSuggestion(index: Int, text: String)
+        case consumeAndPreviewTruncated(index: Int, text: String)
+        case consumeAndCycleSuggestion(newIndex: Int, text: String)
+        case consumeAndToggleDetails
+        case consumeAndRefresh
+        case dismissGhostAndPassThrough
+    }
+
+    public var isAllowedContext = false
+    public var isComposerEmpty = false
+    public var isGhostVisible = false
+    /// True when the displayed inline ghost text was truncated with an ellipsis and cannot be fully read inline.
+    public var isGhostTruncated = false
+    public var isDetailsOpen = false
+    public var suggestions: [String] = []
+    public var selectedSuggestionIndex = 0
+    public init() {}
+
+    public mutating func handle(_ event: KeyEvent) -> KeyAction {
+        guard isAllowedContext else { return .passThrough }
+        switch event {
+        case .keyD(.option): return .consumeAndToggleDetails
+        case .keyR(.option): return .consumeAndRefresh
+        case .tab(let mods):
+            guard isGhostVisible, isComposerEmpty, suggestions.indices.contains(selectedSuggestionIndex) else { return .passThrough }
+            if mods.isEmpty {
+                // Never blindly insert unseen truncated text; open Details showing this exact full reply instead.
+                if isGhostTruncated {
+                    let fullText = suggestions[selectedSuggestionIndex]
+                    guard !fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .passThrough }
+                    isGhostVisible = false
+                    return .consumeAndPreviewTruncated(index: selectedSuggestionIndex, text: fullText)
+                }
+                return accept(selectedSuggestionIndex)
+            }
+            guard mods == .option, suggestions.count > 1 else { return .passThrough }
+            selectedSuggestionIndex = (selectedSuggestionIndex + 1) % suggestions.count
+            // Clear inline acceptance eligibility until the newly selected row has actually been rendered and measured.
+            isGhostVisible = false
+            return .consumeAndCycleSuggestion(newIndex: selectedSuggestionIndex, text: suggestions[selectedSuggestionIndex])
+        case .numberKey(let number, []) where isDetailsOpen && isComposerEmpty && (1...5).contains(number):
+            return accept(number - 1)
+        default:
+            guard isGhostVisible else { return .passThrough }
+            isGhostVisible = false
+            return .dismissGhostAndPassThrough
+        }
+    }
+
+    private mutating func accept(_ index: Int) -> KeyAction {
+        guard suggestions.indices.contains(index), !suggestions[index].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .passThrough }
+        isGhostVisible = false
+        return .consumeAndAcceptSuggestion(index: index, text: suggestions[index])
+    }
+}

@@ -1,0 +1,759 @@
+import Darwin
+import Foundation
+import os
+
+public protocol CodexProcessRunning: Sendable {
+    func run(executable: URL, arguments: [String], stdin: Data, directory: URL, timeout: TimeInterval) async throws -> (status: Int32, stderr: String)
+}
+
+private func scratchFile(in directory: URL) throws -> FileHandle {
+    let path = directory.appendingPathComponent(UUID().uuidString).path
+    let fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    guard unlink(path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    return file
+}
+
+/// Shared deadline box so the stderr drain switches to a short 250ms post-exit budget immediately after the child exits.
+private final class DrainDeadlineBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var deadline: ContinuousClock.Instant
+
+    init(_ initial: ContinuousClock.Instant) {
+        self.deadline = initial
+    }
+
+    func tighten(to candidate: ContinuousClock.Instant) {
+        lock.lock()
+        if candidate < deadline {
+            deadline = candidate
+        }
+        lock.unlock()
+    }
+
+    var current: ContinuousClock.Instant {
+        lock.lock()
+        defer { lock.unlock() }
+        return deadline
+    }
+}
+
+private enum ProcessExitOutcome: Sendable {
+    case exited(Int32)
+    case waitFailed(Int32)
+}
+
+/// Single-owner POSIX process-group lifecycle manager.
+/// Observes child exit with `waitid(..., WEXITED | WNOWAIT)` so the leader's PID/PGID remains reserved
+/// until ALL process-group signals complete, then reaps the leader exactly once with `waitpid`.
+private final class ManagedProcessGroup: @unchecked Sendable {
+    private let lock = NSLock()
+    private let pid: pid_t
+    private var reaped = false
+    private var outcome: ProcessExitOutcome?
+    private var continuations: [CheckedContinuation<ProcessExitOutcome, Never>] = []
+
+    init(pid: pid_t, drainDeadline: DrainDeadlineBox) {
+        self.pid = pid
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var info = siginfo_t()
+            var waitResult: Int32 = -1
+            var waitErr: Int32 = 0
+            while true {
+                waitResult = waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT)
+                if waitResult == -1 && errno == EINTR { continue }
+                waitErr = errno
+                break
+            }
+            guard let self else { return }
+            if waitResult == 0 {
+                // Only signal process group when waitid confirmed ownership of un-reaped pid.
+                self.killGroupWhileUnreaped(SIGKILL)
+                self.reapOnce()
+            } else {
+                self.markFailed(waitErr)
+            }
+            // Tighten stderr drain budget to 250ms after child exit so a stray writer cannot stall completion.
+            drainDeadline.tighten(to: ContinuousClock.now.advanced(by: .milliseconds(250)))
+        }
+    }
+
+    private func killGroupWhileUnreaped(_ sig: Int32) {
+        lock.lock()
+        defer { lock.unlock() }
+        if !reaped && pid > 0 {
+            _ = kill(-pid, sig)
+        }
+    }
+
+    private func markFailed(_ err: Int32) {
+        lock.lock()
+        guard outcome == nil else {
+            lock.unlock()
+            return
+        }
+        reaped = true
+        let result = ProcessExitOutcome.waitFailed(err)
+        outcome = result
+        let pending = continuations
+        continuations.removeAll()
+        lock.unlock()
+        for continuation in pending {
+            continuation.resume(returning: result)
+        }
+    }
+
+    private func reapOnce() {
+        lock.lock()
+        if reaped {
+            lock.unlock()
+            return
+        }
+        var rawStatus: Int32 = 0
+        var waited: pid_t = -1
+        var waitErr: Int32 = 0
+        while true {
+            waited = waitpid(pid, &rawStatus, 0)
+            if waited == -1 && errno == EINTR { continue }
+            waitErr = errno
+            break
+        }
+        reaped = true
+        let result: ProcessExitOutcome
+        if waited == pid {
+            let exitCode: Int32
+            if (rawStatus & 0x7f) == 0 {
+                exitCode = (rawStatus >> 8) & 0xff
+            } else {
+                exitCode = 128 + (rawStatus & 0x7f)
+            }
+            result = .exited(exitCode)
+        } else {
+            result = .waitFailed(waitErr)
+        }
+        outcome = result
+        let pending = continuations
+        continuations.removeAll()
+        lock.unlock()
+        for continuation in pending {
+            continuation.resume(returning: result)
+        }
+    }
+
+    var hasExited: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return outcome != nil
+    }
+
+    func terminateGroup() { killGroupWhileUnreaped(SIGTERM) }
+    func forceKillGroup() { killGroupWhileUnreaped(SIGKILL) }
+
+    func terminateAndReapGroup() {
+        terminateGroup()
+        Task.detached { [weak self] in
+            guard let self else { return }
+            let graceDeadline = ContinuousClock.now.advanced(by: .milliseconds(200))
+            while !self.hasExited && ContinuousClock.now < graceDeadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            self.forceKillGroup()
+        }
+    }
+
+    func waitForExit() async -> ProcessExitOutcome {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if let outcome {
+                lock.unlock()
+                continuation.resume(returning: outcome)
+            } else {
+                continuations.append(continuation)
+                lock.unlock()
+            }
+        }
+    }
+}
+
+public struct FoundationCodexProcessRunner: CodexProcessRunning {
+    private static let maxStderrBytes = 65_536
+
+    public init() {}
+
+    /// Rejects any extended macOS ACL that grants write/delete/owner-change access (fail closed on ACL inspection errors).
+    static func hasUnsafeExtendedACL(_ path: String) -> Bool {
+        guard let acl = acl_get_file(path, ACL_TYPE_EXTENDED) else {
+            // ENOENT / ENOTSUP means no extended ACL present; any other error fails closed.
+            let err = errno
+            return err != ENOENT && err != ENOTSUP && err != EINVAL
+        }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        var entry: acl_entry_t?
+        var tag = ACL_FIRST_ENTRY.rawValue
+        while acl_get_entry(acl, tag, &entry) == 0 {
+            tag = ACL_NEXT_ENTRY.rawValue
+            guard let entry else { continue }
+            var entryTag: acl_tag_t = ACL_UNDEFINED_TAG
+            guard acl_get_tag_type(entry, &entryTag) == 0 else { return true }
+            if entryTag == ACL_EXTENDED_ALLOW {
+                var permset: acl_permset_t?
+                guard acl_get_permset(entry, &permset) == 0, let permset else { return true }
+                let writePerms: [acl_perm_t] = [
+                    ACL_WRITE_DATA,
+                    ACL_ADD_FILE,
+                    ACL_ADD_SUBDIRECTORY,
+                    ACL_APPEND_DATA,
+                    ACL_DELETE,
+                    ACL_DELETE_CHILD,
+                    ACL_WRITE_ATTRIBUTES,
+                    ACL_WRITE_EXTATTRIBUTES,
+                    ACL_WRITE_SECURITY,
+                    ACL_CHANGE_OWNER
+                ]
+                for perm in writePerms {
+                    if acl_get_perm_np(permset, perm) == 1 {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Walks path component-by-component, resolving EVERY symlink hop explicitly (max 16 hops)
+    /// and checking owner, POSIX write bits, and extended ACLs at every directory and symlink hop!
+    static func resolveTrustedPathHopByHop(_ rawPath: String, expectDirectory: Bool) -> URL? {
+        guard rawPath.hasPrefix("/"),
+              rawPath.range(of: #"[^A-Za-z0-9._/ +@-]"#, options: .regularExpression) == nil
+        else { return nil }
+        let uid = getuid()
+
+        func isTrustedDir(_ path: String, statInfo st: stat) -> Bool {
+            guard (st.st_mode & S_IFMT) == S_IFDIR,
+                  st.st_uid == uid || st.st_uid == 0,
+                  (st.st_mode & 0o002) == 0
+            else { return false }
+            let isMacOSApplications = path == "/Applications" && st.st_uid == 0 && st.st_gid == 80
+            if !isMacOSApplications && (st.st_mode & 0o020) != 0 { return false }
+            if hasUnsafeExtendedACL(path) { return false }
+            return true
+        }
+
+        // Verify `/` first.
+        var rootStat = stat()
+        guard lstat("/", &rootStat) == 0, isTrustedDir("/", statInfo: rootStat) else { return nil }
+
+        var pending = rawPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var current = ""
+        var hops = 0
+        let maxHops = 16
+
+        while !pending.isEmpty {
+            let component = pending.removeFirst()
+            if component == "." { continue }
+            if component == ".." {
+                if !current.isEmpty {
+                    current = URL(fileURLWithPath: current).deletingLastPathComponent().path
+                    if current == "/" { current = "" }
+                }
+                continue
+            }
+            let nextPath = current + "/" + component
+            var st = stat()
+            guard lstat(nextPath, &st) == 0 else { return nil }
+            let fileType = st.st_mode & S_IFMT
+
+            if fileType == S_IFLNK {
+                // Verify the symlink itself is owned by current user or root before following.
+                guard st.st_uid == uid || st.st_uid == 0 else { return nil }
+                hops += 1
+                guard hops <= maxHops else { return nil }
+                var buf = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+                let len = readlink(nextPath, &buf, Int(PATH_MAX))
+                guard len > 0 else { return nil }
+                let target = String(decoding: buf[0..<len].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                guard target.range(of: #"[^A-Za-z0-9._/ +@-]"#, options: .regularExpression) == nil else { return nil }
+                let targetParts = target.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                if target.hasPrefix("/") {
+                    current = ""
+                }
+                pending.insert(contentsOf: targetParts, at: 0)
+            } else if !pending.isEmpty {
+                guard isTrustedDir(nextPath, statInfo: st) else { return nil }
+                current = nextPath
+            } else {
+                // Final resolved leaf!
+                if expectDirectory {
+                    guard (st.st_mode & S_IFMT) == S_IFDIR,
+                          st.st_uid == uid,
+                          (st.st_mode & 0o022) == 0,
+                          !hasUnsafeExtendedACL(nextPath)
+                    else { return nil }
+                } else {
+                    guard (st.st_mode & S_IFMT) == S_IFREG,
+                          st.st_uid == uid || st.st_uid == 0,
+                          (st.st_mode & 0o022) == 0,
+                          access(nextPath, X_OK) == 0,
+                          !hasUnsafeExtendedACL(nextPath)
+                    else { return nil }
+                }
+                return URL(fileURLWithPath: nextPath)
+            }
+        }
+        return nil
+    }
+
+    public static func resolveTrustedOwnedDirectory(_ rawPath: String) -> URL? {
+        resolveTrustedPathHopByHop(rawPath, expectDirectory: true)
+    }
+
+    private static func buildSanitizedEnvironment() throws -> [String] {
+        let env = ProcessInfo.processInfo.environment
+        var result: [String: String] = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"
+        ]
+        for key in ["HOME", "LANG", "LC_ALL", "TMPDIR", "USER"] {
+            if let value = env[key], !value.isEmpty {
+                result[key] = value
+            }
+        }
+        // Fail closed when CODEX_HOME is explicitly set to an untrusted path (never silently fall back to default HOME).
+        if let codexHome = env["CODEX_HOME"], !codexHome.isEmpty {
+            guard let canonical = resolveTrustedOwnedDirectory(codexHome) else {
+                throw AutospeakError.privacyBlocked("CODEX_HOME points to an untrusted or non-owner-protected directory.")
+            }
+            result["CODEX_HOME"] = canonical.path
+        }
+        return result.map { "\($0.key)=\($0.value)" }
+    }
+
+    /// Drains non-blocking stderr pipe strictly bounded by BOTH the inner read loop deadline and post-exit budget.
+    private static func drainPipeBounded(fd: Int32, deadlineBox: DrainDeadlineBox) -> String {
+        defer { close(fd) }
+        let curFlags = fcntl(fd, F_GETFL, 0)
+        guard curFlags >= 0, fcntl(fd, F_SETFL, curFlags | O_NONBLOCK) == 0 else {
+            return ""
+        }
+        var collected = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while ContinuousClock.now < deadlineBox.current {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+            let remaining = ContinuousClock.now.duration(to: deadlineBox.current)
+            let totalMs = remaining.components.seconds * 1000 + remaining.components.attoseconds / 1_000_000_000_000_000
+            guard totalMs > 0 else { break }
+            let ms = Int32(max(1, min(50, totalMs)))
+            let ready = poll(&pfd, 1, ms)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if ready == 0 { continue }
+            var hitEOF = false
+            while ContinuousClock.now < deadlineBox.current {
+                let n = read(fd, &chunk, chunk.count)
+                if n > 0 {
+                    let space = maxStderrBytes - collected.count
+                    if space > 0 {
+                        collected.append(contentsOf: chunk[0..<min(n, space)])
+                    }
+                } else if n == 0 {
+                    hitEOF = true
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                    break
+                } else {
+                    hitEOF = true
+                    break
+                }
+            }
+            if hitEOF || (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                break
+            }
+        }
+        return String(decoding: collected, as: UTF8.self)
+    }
+
+    public func run(executable: URL, arguments: [String], stdin: Data, directory: URL, timeout: TimeInterval) async throws -> (status: Int32, stderr: String) {
+        guard timeout.isFinite, timeout > 0 else { throw AutospeakError.codexTimedOut }
+        let clampedTimeout = min(timeout, 86400)
+        let overallDeadline = ContinuousClock.now.advanced(by: .seconds(clampedTimeout))
+        try Task.checkCancellation()
+
+        let envStrings = try Self.buildSanitizedEnvironment()
+
+        let inputFile = try scratchFile(in: directory)
+        try inputFile.write(contentsOf: stdin)
+        try inputFile.seek(toOffset: 0)
+
+        let devNull = open("/dev/null", O_WRONLY | O_CLOEXEC)
+        guard devNull >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { close(devNull) }
+
+        var stderrPipe: [Int32] = [-1, -1]
+        guard pipe(&stderrPipe) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        var readFDToClose: Int32 = stderrPipe[0]
+        var writeFDToClose: Int32 = stderrPipe[1]
+        defer {
+            if readFDToClose >= 0 { close(readFDToClose) }
+            if writeFDToClose >= 0 { close(writeFDToClose) }
+        }
+        guard fcntl(stderrPipe[0], F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(stderrPipe[1], F_SETFD, FD_CLOEXEC) == 0
+        else { throw CocoaError(.fileWriteUnknown) }
+
+        var fileActions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&fileActions) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        guard posix_spawn_file_actions_adddup2(&fileActions, inputFile.fileDescriptor, STDIN_FILENO) == 0,
+              posix_spawn_file_actions_adddup2(&fileActions, devNull, STDOUT_FILENO) == 0,
+              posix_spawn_file_actions_adddup2(&fileActions, stderrPipe[1], STDERR_FILENO) == 0,
+              posix_spawn_file_actions_addchdir_np(&fileActions, directory.path) == 0
+        else { throw CocoaError(.fileWriteUnknown) }
+
+        var spawnAttr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&spawnAttr) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { posix_spawnattr_destroy(&spawnAttr) }
+        let flags: Int16 = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        guard posix_spawnattr_setflags(&spawnAttr, flags) == 0,
+              posix_spawnattr_setpgroup(&spawnAttr, 0) == 0
+        else { throw CocoaError(.fileWriteUnknown) }
+
+        let argvStrings = [executable.path] + arguments
+        var cArgv: [UnsafeMutablePointer<CChar>?] = []
+        var cEnv: [UnsafeMutablePointer<CChar>?] = []
+        defer {
+            for ptr in cArgv { free(ptr) }
+            for ptr in cEnv { free(ptr) }
+        }
+        for s in argvStrings {
+            guard let dup = strdup(s) else { throw CocoaError(.fileWriteOutOfSpace) }
+            cArgv.append(dup)
+        }
+        cArgv.append(nil)
+        for s in envStrings {
+            guard let dup = strdup(s) else { throw CocoaError(.fileWriteOutOfSpace) }
+            cEnv.append(dup)
+        }
+        cEnv.append(nil)
+
+        try Task.checkCancellation()
+        var pid: pid_t = 0
+        let spawnErr = posix_spawn(&pid, executable.path, &fileActions, &spawnAttr, &cArgv, &cEnv)
+        close(writeFDToClose)
+        writeFDToClose = -1
+        guard spawnErr == 0, pid > 0 else {
+            throw AutospeakError.codexFailed(exitCode: spawnErr, stderr: "Failed to launch Codex CLI.")
+        }
+
+        let ownedReadFD = readFDToClose
+        readFDToClose = -1
+        let drainDeadlineBox = DrainDeadlineBox(overallDeadline.advanced(by: .milliseconds(250)))
+        let stderrTask = Task.detached(priority: .utility) { () -> String in
+            Self.drainPipeBounded(fd: ownedReadFD, deadlineBox: drainDeadlineBox)
+        }
+
+        let managed = ManagedProcessGroup(pid: pid, drainDeadline: drainDeadlineBox)
+        let outcome: ProcessExitOutcome
+        do {
+            outcome = try await withTaskCancellationHandler {
+                try await withThrowingTaskGroup(of: ProcessExitOutcome.self) { group in
+                    group.addTask {
+                        await withTaskCancellationHandler {
+                            await managed.waitForExit()
+                        } onCancel: {
+                            managed.terminateAndReapGroup()
+                        }
+                    }
+                    group.addTask {
+                        try await Task.sleep(for: .seconds(clampedTimeout))
+                        managed.terminateAndReapGroup()
+                        throw AutospeakError.codexTimedOut
+                    }
+                    let result = try await group.next()!
+                    group.cancelAll()
+                    return result
+                }
+            } onCancel: {
+                managed.terminateAndReapGroup()
+            }
+            try Task.checkCancellation()
+        } catch {
+            drainDeadlineBox.tighten(to: ContinuousClock.now.advanced(by: .milliseconds(250)))
+            managed.terminateGroup()
+            await Task.detached {
+                let graceDeadline = ContinuousClock.now.advanced(by: .milliseconds(200))
+                while !managed.hasExited && ContinuousClock.now < graceDeadline {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                managed.forceKillGroup()
+                let killDeadline = ContinuousClock.now.advanced(by: .seconds(1))
+                while !managed.hasExited && ContinuousClock.now < killDeadline {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+            }.value
+            _ = await stderrTask.value
+            throw error
+        }
+        let stderrText = await stderrTask.value
+        switch outcome {
+        case .exited(let status):
+            return (status, stderrText)
+        case .waitFailed(let err):
+            throw AutospeakError.codexFailed(exitCode: err, stderr: "Failed to observe Codex process lifecycle.")
+        }
+    }
+}
+
+public final class CodexBackend: SuggestionBackend, Sendable {
+    private static let tempDirPrefix = "autospeak-req-"
+    private static let stagingDirPrefix = ".autospeak-stage-"
+    private static let lockFileName = ".lock"
+    private static let nativeChatGPTCodexPath = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+
+    private let configLock: OSAllocatedUnfairLock<AutospeakConfig>
+    private let runner: any CodexProcessRunning
+    private let tempRoot: URL
+
+    public init(
+        config: AutospeakConfig = .init(),
+        runner: any CodexProcessRunning = FoundationCodexProcessRunner(),
+        tempRoot: URL = FileManager.default.temporaryDirectory
+    ) {
+        self.configLock = OSAllocatedUnfairLock(initialState: config)
+        self.runner = runner
+        self.tempRoot = tempRoot
+    }
+
+    public func updateConfig(_ newConfig: AutospeakConfig) {
+        configLock.withLock { $0 = newConfig }
+    }
+
+    private func currentConfig() -> AutospeakConfig {
+        configLock.withLock { $0 }
+    }
+
+    private static func isValidRequestDirectoryName(_ name: String) -> Bool {
+        guard name.hasPrefix(tempDirPrefix) else { return false }
+        let suffix = String(name.dropFirst(tempDirPrefix.count))
+        return UUID(uuidString: suffix) != nil
+    }
+
+    /// Reaps abandoned `autospeak-req-<UUID>` directories ONLY after opening `.lock` and acquiring a non-blocking exclusive `flock`.
+    /// Never races with active requests because new request directories are locked under a staging prefix BEFORE atomic rename.
+    public static func reapStaleTempDirectories(in root: URL = FileManager.default.temporaryDirectory) {
+        let fm = FileManager.default
+        let uid = getuid()
+        guard let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+        for entry in entries where isValidRequestDirectoryName(entry.lastPathComponent) {
+            let dirFD = open(entry.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard dirFD >= 0 else { continue }
+            var st = stat()
+            guard fstat(dirFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == uid else {
+                close(dirFD)
+                continue
+            }
+            let lockFD = openat(dirFD, lockFileName, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+            guard lockFD >= 0 else {
+                // Fail closed on unexpected openat errors (never assume missing lock means abandoned).
+                close(dirFD)
+                continue
+            }
+            guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
+                close(lockFD)
+                close(dirFD)
+                continue
+            }
+            unlinkAllEntriesRecursively(inDirectoryFD: dirFD, ownerUID: uid, depth: 0)
+            close(lockFD)
+            close(dirFD)
+            _ = rmdir(entry.path)
+        }
+    }
+
+    /// Recursively removes owned entries relative to a verified `O_DIRECTORY | O_NOFOLLOW` descriptor without overwriting hard-linked targets.
+    private static func unlinkAllEntriesRecursively(inDirectoryFD dirFD: Int32, ownerUID: uid_t, depth: Int) {
+        guard depth <= 8 else { return }
+        let dupFD = dup(dirFD)
+        guard dupFD >= 0, let dirStream = fdopendir(dupFD) else {
+            if dupFD >= 0 { close(dupFD) }
+            return
+        }
+        defer { closedir(dirStream) }
+        while let entryPtr = readdir(dirStream) {
+            let name = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            var childStat = stat()
+            if fstatat(dirFD, name, &childStat, AT_SYMLINK_NOFOLLOW) == 0,
+               (childStat.st_mode & S_IFMT) == S_IFDIR,
+               childStat.st_uid == ownerUID
+            {
+                let subFD = openat(dirFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                if subFD >= 0 {
+                    unlinkAllEntriesRecursively(inDirectoryFD: subFD, ownerUID: ownerUID, depth: depth + 1)
+                    close(subFD)
+                }
+                _ = unlinkat(dirFD, name, AT_REMOVEDIR)
+            } else {
+                if unlinkat(dirFD, name, 0) != 0 {
+                    _ = unlinkat(dirFD, name, AT_REMOVEDIR)
+                }
+            }
+        }
+    }
+
+    private static func removeLockedRequestDirectory(dir: URL, lockFD: Int32) {
+        let dirFD = open(dir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if dirFD >= 0 {
+            unlinkAllEntriesRecursively(inDirectoryFD: dirFD, ownerUID: getuid(), depth: 0)
+            close(dirFD)
+        }
+        close(lockFD)
+        _ = rmdir(dir.path)
+    }
+
+    /// Validates every symlink hop, directory owner/mode, and extended ACL along the full path to the executable.
+    public static func isTrustedExecutablePath(_ rawPath: String) -> URL? {
+        FoundationCodexProcessRunner.resolveTrustedPathHopByHop(rawPath, expectDirectory: false)
+    }
+
+    public func resolveAndValidateExecutablePath() throws -> URL {
+        let cfg = currentConfig()
+        let fm = FileManager.default
+        let candidates: [String]
+        if let custom = cfg.codexExecutablePath {
+            candidates = [custom]
+        } else {
+            candidates = [
+                Self.nativeChatGPTCodexPath,
+                fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/codex").path,
+                "/opt/homebrew/bin/codex",
+                "/usr/local/bin/codex"
+            ]
+        }
+        for candidate in candidates {
+            if let trusted = Self.isTrustedExecutablePath(candidate) {
+                return trusted
+            }
+        }
+        throw AutospeakError.codexNotFound("Choose a trusted, owner-protected Codex CLI executable.")
+    }
+
+    /// Creates & exclusively locks `.lock` inside a hidden staging directory BEFORE atomically renaming to `autospeak-req-<UUID>`.
+    private func createLockedPrivateDirectory() throws -> (dir: URL, lockFD: Int32) {
+        let id = UUID().uuidString
+        let stagingDir = tempRoot.appendingPathComponent(Self.stagingDirPrefix + id)
+        let finalDir = tempRoot.appendingPathComponent(Self.tempDirPrefix + id)
+        guard mkdir(stagingDir.path, 0o700) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        let lockPath = stagingDir.appendingPathComponent(Self.lockFileName).path
+        let lockFD = open(lockPath, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
+            if lockFD >= 0 { close(lockFD) }
+            _ = unlink(lockPath)
+            _ = rmdir(stagingDir.path)
+            throw CocoaError(.fileWriteUnknown)
+        }
+        guard rename(stagingDir.path, finalDir.path) == 0 else {
+            Self.removeLockedRequestDirectory(dir: stagingDir, lockFD: lockFD)
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return (finalDir, lockFD)
+    }
+
+    public func checkLoginStatus() async -> Bool {
+        let cfg = currentConfig()
+        do {
+            let executable = try resolveAndValidateExecutablePath()
+            let (dir, lockFD) = try createLockedPrivateDirectory()
+            defer { Self.removeLockedRequestDirectory(dir: dir, lockFD: lockFD) }
+            return try await runner.run(executable: executable, arguments: ["login", "status"], stdin: Data(), directory: dir, timeout: min(5, cfg.codexTimeoutSeconds)).status == 0
+        } catch { return false }
+    }
+
+    private static let schema = #"""
+    {"type":"object","additionalProperties":false,"required":["suggestions","topicSummary","terms","answerToUserQuestion"],"properties":{
+    "suggestions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["text","tone"],"properties":{"text":{"type":"string"},"tone":{"type":"string"}}}},
+    "topicSummary":{"type":"string"},"terms":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["term","explanation"],"properties":{"term":{"type":"string"},"explanation":{"type":"string"}}}},
+    "answerToUserQuestion":{"type":["string","null"]}}}
+    """#
+
+    public func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
+        try Task.checkCancellation()
+        let cfg = currentConfig()
+        let executable = try resolveAndValidateExecutablePath()
+        if let model = cfg.codexModel, model.isEmpty || model.hasPrefix("-") || model.range(of: #"[^A-Za-z0-9._:/-]"#, options: .regularExpression) != nil {
+            throw AutospeakError.codexFailed(exitCode: -1, stderr: "Invalid model name.")
+        }
+        let (dir, lockFD) = try createLockedPrivateDirectory()
+        defer { Self.removeLockedRequestDirectory(dir: dir, lockFD: lockFD) }
+
+        func writePrivateFile(_ name: String, _ data: Data) throws -> URL {
+            let url = dir.appendingPathComponent(name)
+            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            if !data.isEmpty {
+                try handle.write(contentsOf: data)
+            }
+            return url
+        }
+
+        let schema = try writePrivateFile("schema.json", Data(Self.schema.utf8))
+        let output = try writePrivateFile("out.json", Data())
+        var args = [
+            "exec",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--disable", "shell_tool",
+            "--disable", "apps",
+            "--disable", "browser_use",
+            "--disable", "computer_use",
+            "--disable", "sleep_tool",
+            "-c", #"web_search="disabled""#,
+            "-s", "read-only",
+            "--skip-git-repo-check",
+            "-C", dir.path,
+            "-c", #"model_reasoning_effort="low""#,
+            "--output-schema", schema.path,
+            "-o", output.path,
+            "--color", "never"
+        ]
+        if let model = cfg.codexModel { args += ["-m", model] }
+        if cfg.attachScreenshotForDetails, request.mode != .ambientGhost, let png = request.screenshotPNGData {
+            guard png.count <= 8 * 1024 * 1024, png.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) else {
+                throw AutospeakError.privacyBlocked("Invalid context image.")
+            }
+            args += ["-i", try writePrivateFile("context.png", png).path]
+        }
+        let prompt = PromptSanitizer.buildPrompt(for: request, customStylePrompt: cfg.customStylePrompt)
+        let result = try await runner.run(executable: executable, arguments: args + ["-"], stdin: Data(prompt.utf8), directory: dir, timeout: cfg.codexTimeoutSeconds)
+        try Task.checkCancellation()
+        guard result.status == 0 else {
+            let message = result.stderr.lowercased()
+            if ["login", "log in", "logged in", "auth", "sign in", "401"].contains(where: message.contains) {
+                throw AutospeakError.codexNotAuthenticated("Check Codex login status.")
+            }
+            throw AutospeakError.codexFailed(exitCode: result.status, stderr: "Suggestion request failed.")
+        }
+        let invalid = AutospeakError.invalidModelResponse("Expected a complete suggestion bundle.")
+        let fd = open(output.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw invalid }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 1_048_576,
+              let data = try handle.read(upToCount: 1_048_577), data.count <= 1_048_576,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(obj.keys) == ["suggestions", "terms", "topicSummary", "answerToUserQuestion"],
+              let replies = obj["suggestions"] as? [[String: Any]], replies.allSatisfy({ Set($0.keys) == ["text", "tone"] }),
+              let terms = obj["terms"] as? [[String: Any]], terms.allSatisfy({ Set($0.keys) == ["term", "explanation"] }),
+              let bundle = try? JSONDecoder().decode(SuggestionBundle.self, from: data) else { throw invalid }
+        return PromptSanitizer.sanitizeBundle(bundle, maxGhostCharacters: cfg.maxGhostTextCharacters)
+    }
+}

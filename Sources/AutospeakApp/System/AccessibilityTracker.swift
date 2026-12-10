@@ -1,0 +1,423 @@
+import AppKit
+import ApplicationServices
+import AutospeakCore
+import Carbon
+
+@MainActor final class AccessibilityTracker: NSObject {
+  var onSnapshotChange: ((FocusedComposerSnapshot?) -> Void)?
+  var onWindowMovedOrScrolled: (() -> Void)?
+
+  private let configProvider: () -> AutospeakConfig
+  private let privacy = PrivacyGuard()
+  private var previous: FocusedComposerSnapshot?
+  private var activeElement: AXUIElement?
+  private var activeFocusToken: UUID?
+  private var timer: Timer?
+  private var observer: AXObserver?
+  private var observedElement: AXUIElement?
+  private var observedWindow: AXUIElement?
+  private var enhancedPID: pid_t?
+  private var nextEnhanceRetryAt: Date = .distantPast
+
+  init(configProvider: @escaping () -> AutospeakConfig = { AutospeakConfig() }) {
+    self.configProvider = configProvider
+    super.init()
+  }
+
+  func requestAccessibilityPermissionIfNeeded() {
+    if !AXIsProcessTrusted() {
+      _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+  }
+
+  func start() {
+    stop()
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(refresh), name: NSWorkspace.didActivateApplicationNotification,
+      object: nil)
+    timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated { self?.refresh() }
+    }
+    refresh()
+  }
+
+  private func detach() {
+    if let observer {
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+    }
+    observer = nil
+    observedElement = nil
+    observedWindow = nil
+  }
+
+  func stop() {
+    NSWorkspace.shared.notificationCenter.removeObserver(self)
+    timer?.invalidate()
+    timer = nil
+    detach()
+    enhancedPID = nil
+    nextEnhanceRetryAt = .distantPast
+    clearCachedFocus()
+  }
+
+  func clearCachedFocus() {
+    previous = nil
+    activeElement = nil
+    activeFocusToken = nil
+  }
+
+  /// Verifies that `snapshot` still maps to the exact focused `AXUIElement`, conversation metadata, geometry, and (optionally) empty state.
+  func resolveVerifiedElement(for snapshot: FocusedComposerSnapshot, requireEmpty: Bool = true) -> AXUIElement? {
+    guard let expectedElement = activeElement,
+          activeFocusToken == snapshot.focusToken,
+          let (live, currentField, _) = read(),
+          CFEqual(currentField, expectedElement),
+          live.focusToken == snapshot.focusToken,
+          live.bundleIdentifier == snapshot.bundleIdentifier,
+          live.processID == snapshot.processID,
+          live.windowID == snapshot.windowID,
+          live.windowTitle == snapshot.windowTitle,
+          live.browserURL == snapshot.browserURL,
+          live.windowFrameAX == snapshot.windowFrameAX,
+          live.inputFrameAX == snapshot.inputFrameAX,
+          live.contentFrameAX == snapshot.contentFrameAX,
+          !live.isSecureField,
+          !live.isPrivateWindow,
+          !IsSecureEventInputEnabled()
+    else { return nil }
+    if requireEmpty && !live.isEmpty { return nil }
+    return currentField
+  }
+
+  func readLiveSnapshot() -> FocusedComposerSnapshot? {
+    read()?.0
+  }
+
+  static func attr(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else {
+      return nil
+    }
+    return value
+  }
+
+  static func element(_ object: CFTypeRef?) -> AXUIElement? {
+    guard let object, CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
+    return (object as! AXUIElement)
+  }
+
+  private func frame(_ e: AXUIElement) -> CGRect? {
+    var p = CGPoint.zero
+    var s = CGSize.zero
+    guard let a = Self.attr(e, "AXPosition"), let b = Self.attr(e, "AXSize"),
+      CFGetTypeID(a) == AXValueGetTypeID(), CFGetTypeID(b) == AXValueGetTypeID(),
+      AXValueGetValue(a as! AXValue, .cgPoint, &p), AXValueGetValue(b as! AXValue, .cgSize, &s),
+      s.width > 0, s.height > 0
+    else { return nil }
+    return CGRect(origin: p, size: s)
+  }
+
+  nonisolated static func distance(_ a: CGRect, _ b: CGRect) -> CGFloat {
+    abs(a.minX - b.minX) + abs(a.minY - b.minY) + abs(a.width - b.width) + abs(a.height - b.height)
+  }
+
+  private func resolveUnambiguousWindowID(pid: pid_t, bounds: CGRect, title: String) -> UInt32? {
+    let rows =
+      CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0)
+      as? [[String: Any]] ?? []
+    let closeMatches = rows.compactMap { row -> (id: UInt32, dist: CGFloat, name: String?)? in
+      guard row[kCGWindowOwnerPID as String] as? Int32 == pid,
+        row[kCGWindowLayer as String] as? Int == 0,
+        let number = row[kCGWindowNumber as String] as? UInt32,
+        let dict = row[kCGWindowBounds as String] as? NSDictionary,
+        let rect = CGRect(dictionaryRepresentation: dict)
+      else { return nil }
+      let dist = Self.distance(bounds, rect)
+      guard dist < 4 else { return nil }
+      let name = row[kCGWindowName as String] as? String
+      return (number, dist, name)
+    }
+    guard !closeMatches.isEmpty else { return nil }
+    if closeMatches.count == 1 {
+      return closeMatches[0].id
+    }
+    if !title.isEmpty {
+      let titled = closeMatches.filter { $0.name == title }
+      if titled.count == 1 { return titled[0].id }
+    }
+    return nil
+  }
+
+  private func detectPrivateWindow(window: AXUIElement, windowTitle: String, url: String?) -> Bool {
+    let privateMarkers = ["private browsing", "incognito", "inprivate", "private window"]
+    let candidates: [String] = [
+      windowTitle,
+      url ?? "",
+      Self.attr(window, "AXDescription") as? String ?? "",
+      Self.attr(window, "AXSubrole") as? String ?? "",
+      Self.attr(window, "AXIdentifier") as? String ?? ""
+    ]
+    let combined = candidates.joined(separator: " ").lowercased()
+    return privateMarkers.contains(where: { combined.contains($0) })
+  }
+
+  private static func documentURL(_ element: AXUIElement) -> String? {
+    let doc = attr(element, "AXDocument") ?? attr(element, "AXURL")
+    guard let raw = (doc as? URL)?.absoluteString ?? doc as? String, !raw.isEmpty else { return nil }
+    return raw
+  }
+
+  /// Resolves the OUTERMOST `AXWebArea` strictly through a COMPLETE ancestry walk to `window`.
+  /// Binds URL and viewport frame to the SAME outermost document and rejects cross-origin nested frames.
+  private func resolveTopLevelDocument(
+    from field: AXUIElement,
+    window: AXUIElement,
+    windowBounds: CGRect
+  ) -> (reachedWindow: Bool, url: String?, contentFrame: CGRect?) {
+    var webAreas: [(element: AXUIElement, url: String?)] = []
+    var ancestor: AXUIElement? = field
+    var reachedWindow = false
+    for _ in 0..<64 {
+      guard let e = ancestor else { break }
+      if Self.attr(e, "AXRole") as? String == "AXWebArea" {
+        webAreas.append((e, Self.documentURL(e)))
+      }
+      if CFEqual(e, window) {
+        reachedWindow = true
+        break
+      }
+      ancestor = Self.element(Self.attr(e, "AXParent"))
+    }
+    guard reachedWindow else { return (false, nil, nil) }
+
+    // Bind URL and viewport strictly to the SAME outermost AXWebArea (never mix inner URL with outer viewport).
+    guard let outermost = webAreas.last else {
+      return (true, Self.documentURL(window), nil)
+    }
+    guard let outerURL = outermost.url,
+          let outerOrigin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: outerURL)
+    else {
+      return (true, nil, nil)
+    }
+    // Reject if the focused element lives inside a nested iframe with a different or unverifiable origin.
+    if webAreas.count > 1 {
+      for inner in webAreas.dropLast() {
+        guard let innerURL = inner.url,
+              let innerOrigin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: innerURL),
+              innerOrigin.host == outerOrigin.host
+        else {
+          return (true, nil, nil)
+        }
+      }
+    }
+    let webFrame = frame(outermost.element)?.intersection(windowBounds)
+    let validWebFrame = webFrame.flatMap { (!$0.isNull && $0.width >= 40 && $0.height >= 40) ? $0 : nil }
+    return (true, outerURL, validWebFrame)
+  }
+
+  func read() -> (FocusedComposerSnapshot, AXUIElement, AXUIElement)? {
+    let config = configProvider()
+    guard AXIsProcessTrusted(),
+          !IsSecureEventInputEnabled(),
+          let app = NSWorkspace.shared.frontmostApplication,
+          let id = app.bundleIdentifier
+    else { return nil }
+
+    guard privacy.isSupportedBundle(id, config: config) else { return nil }
+
+    let pid = app.processIdentifier
+    let root = AXUIElementCreateApplication(pid)
+    let needsEnhancedAX = ["discord", "chrome", "brave", "edgemac", "thebrowser.browser", "chromium"].contains(
+      where: id.lowercased().contains)
+    if needsEnhancedAX, enhancedPID != pid, Date() >= nextEnhanceRetryAt {
+      var succeeded = false
+      for key in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
+        if AXUIElementSetAttributeValue(root, key as CFString, kCFBooleanTrue) == .success {
+          succeeded = true
+        }
+      }
+      if succeeded {
+        enhancedPID = pid
+      } else {
+        nextEnhanceRetryAt = Date().addingTimeInterval(2.0)
+      }
+    }
+
+    guard let field = Self.element(Self.attr(root, "AXFocusedUIElement")),
+          let window = Self.element(Self.attr(root, "AXFocusedWindow")),
+          let box = frame(field),
+          let bounds = frame(window)
+    else { return nil }
+
+    let windowTitle = Self.attr(window, "AXTitle") as? String ?? ""
+    let isBrowser = config.enabledBrowserBundleIDs.contains(where: { $0.lowercased() == id.lowercased() })
+    let docResult = resolveTopLevelDocument(from: field, window: window, windowBounds: bounds)
+    // Require a completed ancestry walk binding the focused field to the focused window.
+    guard docResult.reachedWindow else { return nil }
+    let url = docResult.url
+    let isPrivate = detectPrivateWindow(window: window, windowTitle: windowTitle, url: url)
+
+    // Evaluate FULL eligibility BEFORE reading AXNumberOfCharacters or AXValue.
+    let role = Self.attr(field, "AXRole") as? String ?? ""
+    let subrole = Self.attr(field, "AXSubrole") as? String
+    let rawDescription = Self.attr(field, "AXDescription") as? String
+    let fieldTitle = Self.attr(field, "AXTitle") as? String
+    let axDescription = [rawDescription, fieldTitle].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+    let placeholder = Self.attr(field, "AXPlaceholderValue") as? String
+    let secure =
+      IsSecureEventInputEnabled() || role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    guard case .allow = privacy.evaluateEligibility(
+      bundleIdentifier: id,
+      windowTitle: windowTitle,
+      browserURL: url,
+      isPrivateWindow: isPrivate,
+      axRole: role,
+      axSubrole: subrole,
+      axDescription: axDescription.isEmpty ? nil : axDescription,
+      placeholderValue: placeholder,
+      isSecureField: secure,
+      config: config
+    ) else { return nil }
+
+    let contentFrame: CGRect?
+    if let webContentFrame = docResult.contentFrame {
+      contentFrame = webContentFrame
+    } else if isBrowser {
+      return nil
+    } else {
+      let titleBarHeight: CGFloat = 38
+      let nativeContent = CGRect(
+        x: bounds.minX,
+        y: bounds.minY + min(titleBarHeight, bounds.height * 0.2),
+        width: bounds.width,
+        height: max(0, bounds.height - min(titleBarHeight, bounds.height * 0.2))
+      )
+      contentFrame = (nativeContent.height >= 40) ? nativeContent : nil
+    }
+
+    let windowID = resolveUnambiguousWindowID(pid: pid, bounds: bounds, title: windowTitle)
+
+    // Positive-evidence empty detection ONLY AFTER full eligibility approval.
+    let count = Self.attr(field, "AXNumberOfCharacters") as? Int
+    let empty: Bool
+    if let count {
+      if count == 0 {
+        let val = Self.attr(field, "AXValue") as? String
+        empty = (val == nil || val == "")
+      } else {
+        empty = false
+      }
+    } else if let val = Self.attr(field, "AXValue") as? String {
+      empty = val.isEmpty
+    } else {
+      empty = false
+    }
+
+    let token: UUID
+    if let prevElement = activeElement,
+       let prevToken = activeFocusToken,
+       let prev = previous,
+       CFEqual(prevElement, field),
+       prev.processID == pid,
+       prev.windowID == windowID,
+       prev.windowTitle == windowTitle,
+       prev.browserURL == url
+    {
+      token = prevToken
+    } else {
+      token = UUID()
+    }
+
+    var range = CFRange(location: 0, length: 0)
+    var out: CFTypeRef?
+    var caret = CGRect.zero
+    let hasCaret =
+      AXUIElementCopyParameterizedAttributeValue(
+        field, "AXBoundsForRange" as CFString, AXValueCreate(.cfRange, &range)!, &out) == .success
+      && out.map {
+        CFGetTypeID($0) == AXValueGetTypeID() && AXValueGetValue($0 as! AXValue, .cgRect, &caret)
+      } == true
+
+    let snapshot = FocusedComposerSnapshot(
+      focusToken: token,
+      bundleIdentifier: id,
+      appName: app.localizedName ?? id,
+      windowTitle: windowTitle,
+      browserURL: url,
+      windowID: windowID,
+      windowFrameAX: bounds,
+      inputFrameAX: box,
+      contentFrameAX: contentFrame,
+      caretFrameAX: hasCaret ? caret : nil,
+      axRole: role,
+      axSubrole: subrole,
+      axDescription: axDescription.isEmpty ? nil : axDescription,
+      isSecureField: false,
+      isPrivateWindow: isPrivate,
+      isEmpty: empty,
+      placeholderValue: placeholder,
+      processID: pid
+    )
+    return (snapshot, field, window)
+  }
+
+  @objc private func refresh() {
+    let result = read()
+    if let (s, field, window) = result {
+      activeElement = field
+      activeFocusToken = s.focusToken
+      if observedElement != field || observedWindow != window {
+        detach()
+        var newObserver: AXObserver?
+        if AXObserverCreate(
+          s.processID,
+          { _, _, _, context in
+            guard let context else { return }
+            let tracker = Unmanaged<AccessibilityTracker>.fromOpaque(context).takeUnretainedValue()
+            MainActor.assumeIsolated { tracker.refresh() }
+          }, &newObserver) == .success, let newObserver
+        {
+          observer = newObserver
+          observedElement = field
+          observedWindow = window
+          for (target, names) in [
+            (AXUIElementCreateApplication(s.processID), ["AXFocusedUIElementChanged"]),
+            (field, ["AXValueChanged", "AXSelectedTextChanged", "AXMoved", "AXResized"]),
+            (window, ["AXMoved", "AXResized"]),
+          ] {
+            for name in names {
+              AXObserverAddNotification(
+                newObserver, target, name as CFString, Unmanaged.passUnretained(self).toOpaque())
+            }
+          }
+          CFRunLoopAddSource(
+            CFRunLoopGetMain(), AXObserverGetRunLoopSource(newObserver), .commonModes)
+        }
+      }
+    } else {
+      detach()
+      activeElement = nil
+      activeFocusToken = nil
+    }
+    let next = result?.0
+    if next != previous {
+      if previous?.windowFrameAX != next?.windowFrameAX
+        || previous?.inputFrameAX != next?.inputFrameAX
+      {
+        onWindowMovedOrScrolled?()
+      }
+      previous = next
+      onSnapshotChange?(next)
+    }
+  }
+
+  func currentDisplayDescriptors() -> [DisplayDescriptor] {
+    NSScreen.screens.enumerated().compactMap { i, screen in
+      guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32
+      else { return nil }
+      return .init(
+        id: id, appKitFrame: screen.frame, scaleFactor: screen.backingScaleFactor, isPrimary: i == 0
+      )
+    }
+  }
+}

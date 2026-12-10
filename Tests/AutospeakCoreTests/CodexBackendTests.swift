@@ -1,0 +1,217 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import AutospeakCore
+
+private struct FixtureRunner: CodexProcessRunning {
+    let action: @Sendable ([String], Data, URL) throws -> (Int32, String)
+    func run(executable: URL, arguments: [String], stdin: Data, directory: URL, timeout: TimeInterval) async throws -> (status: Int32, stderr: String) {
+        try action(arguments, stdin, directory)
+    }
+}
+
+@MainActor
+final class CodexBackendTests: XCTestCase {
+    private let config = AutospeakConfig(attachScreenshotForDetails: true, codexExecutablePath: "/usr/bin/true")
+    private let png = Data([137, 80, 78, 71, 13, 10, 26, 10])
+    private func request(_ image: Data? = nil, mode: SuggestionRequestMode = .moreDetails) -> SuggestionRequest {
+        SuggestionRequest(generationID: 1, app: .discord, windowTitle: "", ocrTranscript: "nerfed secret", mode: mode, userSteeringPrompt: "what is nerfed?", screenshotPNGData: image)
+    }
+
+    func testInvocationAndCleanup() async throws {
+        let isolatedRoot = FileManager.default.temporaryDirectory.appendingPathComponent("autospeak-testroot-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: isolatedRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: isolatedRoot) }
+
+        for success in [true, false] {
+            let receipt = isolatedRoot.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: receipt) }
+            let backend = CodexBackend(config: config, runner: FixtureRunner { args, stdin, dir in
+                try dir.path.write(to: receipt, atomically: true, encoding: .utf8)
+                let schema = dir.appendingPathComponent("schema.json"), output = dir.appendingPathComponent("out.json"), image = dir.appendingPathComponent("context.png")
+                XCTAssertEqual(args, [
+                    "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+                    "--disable", "shell_tool", "--disable", "apps", "--disable", "browser_use", "--disable", "computer_use", "--disable", "sleep_tool",
+                    "-c", #"web_search="disabled""#,
+                    "-s", "read-only", "--skip-git-repo-check", "-C", dir.path,
+                    "-c", #"model_reasoning_effort="low""#,
+                    "--output-schema", schema.path, "-o", output.path, "--color", "never",
+                    "-i", image.path, "-"
+                ])
+                XCTAssertTrue(String(decoding: stdin, as: UTF8.self).contains("nerfed secret"))
+                for (url, mode) in [(dir, 0o700), (schema, 0o600), (image, 0o600), (output, 0o600)] {
+                    XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int, mode)
+                }
+                // Create nested diagnostic subdirectory to verify recursive descriptor-safe cleanup removes it!
+                let nested = dir.appendingPathComponent("diag/sub")
+                try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try Data("trace".utf8).write(to: nested.appendingPathComponent("log.txt"))
+
+                func inspect(_ object: [String: Any]) throws {
+                    if let props = object["properties"] as? [String: [String: Any]] {
+                        XCTAssertEqual(object["additionalProperties"] as? Bool, false)
+                        XCTAssertEqual(Set(try XCTUnwrap(object["required"] as? [String])), Set(props.keys))
+                        for value in props.values { try inspect(value) }
+                    }
+                    if let items = object["items"] as? [String: Any] { try inspect(items) }
+                }
+                try inspect(XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: schema)) as? [String: Any]))
+                try #"{"suggestions":[{"text":"hi\nthere","tone":"friendly"}],"topicSummary":"","terms":[],"answerToUserQuestion":null}"#.write(to: output, atomically: false, encoding: .utf8)
+                return success ? (0, "") : (1, "please login")
+            }, tempRoot: isolatedRoot)
+            do {
+                let bundle = try await backend.generateSuggestions(for: request(png))
+                XCTAssertTrue(success)
+                XCTAssertEqual(bundle.suggestions.first?.text, "hi there")
+            } catch AutospeakError.codexNotAuthenticated { XCTAssertFalse(success) }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: try String(contentsOf: receipt, encoding: .utf8)))
+        }
+    }
+
+    func testRejectedInputsAndHopByHopAncestorTrustValidation() async throws {
+        let runner = FixtureRunner { _, _, _ in XCTFail("Unexpected invocation"); return (1, "") }
+        for path in ["relative", "/etc/hosts", "/usr/bin/true;echo", "/does/not/exist"] {
+            XCTAssertThrowsError(try CodexBackend(config: .init(codexExecutablePath: path)).resolveAndValidateExecutablePath())
+        }
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("autospeak-gw-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let gwFile = tempDir.appendingPathComponent("fake-codex")
+        FileManager.default.createFile(atPath: gwFile.path, contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o775])
+        XCTAssertNil(CodexBackend.isTrustedExecutablePath(gwFile.path))
+
+        // Intermediate symlink hop inside a group-writable directory MUST be rejected even if outer & final paths are clean!
+        let gwHopDir = tempDir.appendingPathComponent("gw-hop")
+        try FileManager.default.createDirectory(at: gwHopDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o770])
+        let hopLink = gwHopDir.appendingPathComponent("hop-link")
+        try FileManager.default.createSymbolicLink(atPath: hopLink.path, withDestinationPath: "/usr/bin/true")
+        let cleanDir = tempDir.appendingPathComponent("clean")
+        try FileManager.default.createDirectory(at: cleanDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let outerLink = cleanDir.appendingPathComponent("entry")
+        try FileManager.default.createSymbolicLink(atPath: outerLink.path, withDestinationPath: hopLink.path)
+        XCTAssertNil(CodexBackend.isTrustedExecutablePath(outerLink.path))
+
+        let codexLeaf = gwHopDir.appendingPathComponent("home")
+        try FileManager.default.createDirectory(at: codexLeaf, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        XCTAssertNil(FoundationCodexProcessRunner.resolveTrustedOwnedDirectory(codexLeaf.path))
+
+        for image in [Data([0]), png + Data(count: 8 * 1024 * 1024)] {
+            do { _ = try await CodexBackend(config: config, runner: runner).generateSuggestions(for: request(image)); XCTFail() }
+            catch AutospeakError.privacyBlocked {}
+        }
+        var invalid = config
+        invalid.codexModel = "--dangerously-bypass"
+        do { _ = try await CodexBackend(config: invalid, runner: runner).generateSuggestions(for: request()); XCTFail() }
+        catch AutospeakError.codexFailed {}
+    }
+
+    func testRealRunnerTimeoutCancellationAndDeterministicDescendantReaping() async throws {
+        let runner = FoundationCodexProcessRunner()
+        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("autospeak-runtest-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        func sleep(_ timeout: TimeInterval) async throws {
+            _ = try await runner.run(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["20"], stdin: Data(), directory: workDir, timeout: timeout)
+        }
+        let started = ContinuousClock.now
+        do { try await sleep(0.05); XCTFail() } catch AutospeakError.codexTimedOut {}
+        let task = Task { try await sleep(10) }
+        try await Task.sleep(for: .milliseconds(40))
+        task.cancel()
+        do { try await task.value; XCTFail() } catch is CancellationError {}
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(3))
+
+        // Deterministic readiness handshake: require valid child PID before cancelling and verify disappearance within bounded wait.
+        let pidFile = workDir.appendingPathComponent("child.pid")
+        let tmpPidFile = workDir.appendingPathComponent("child.pid.tmp")
+        let script = "/bin/sleep 20 & echo $! > '\(tmpPidFile.path)' && mv '\(tmpPidFile.path)' '\(pidFile.path)'; wait"
+        let groupTask = Task {
+            _ = try await runner.run(executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script], stdin: Data(), directory: workDir, timeout: 10)
+        }
+        var childPid: Int32 = 0
+        let readyDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while ContinuousClock.now < readyDeadline {
+            if let raw = try? String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = Int32(raw), parsed > 0 {
+                childPid = parsed
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertGreaterThan(childPid, 0, "Child PID handshake failed — test did not verify descendant reaping!")
+        groupTask.cancel()
+        do { try await groupTask.value; XCTFail() } catch is CancellationError {}
+
+        var died = false
+        let deathDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while ContinuousClock.now < deathDeadline {
+            if kill(childPid, 0) != 0 {
+                died = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertTrue(died, "Descendant process \(childPid) survived process-group cancellation!")
+    }
+
+    func testStaleTempDirectoryReapingRespectsActiveLockHardLinksAndNestedDirs() throws {
+        let isolatedRoot = FileManager.default.temporaryDirectory.appendingPathComponent("autospeak-reaproot-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: isolatedRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: isolatedRoot) }
+
+        // 1. Unlocked stale directory (with valid UUID name, `.lock` file, nested dir, and hard-linked file) IS reaped cleanly without overwriting external file!
+        let externalFile = isolatedRoot.appendingPathComponent("preserved.txt")
+        try Data("keep-me-intact".utf8).write(to: externalFile)
+        let stale = isolatedRoot.appendingPathComponent("autospeak-req-" + UUID().uuidString)
+        XCTAssertEqual(mkdir(stale.path, 0o700), 0)
+        let staleLock = stale.appendingPathComponent(".lock").path
+        let staleLockFD = open(staleLock, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        XCTAssertGreaterThanOrEqual(staleLockFD, 0)
+        close(staleLockFD)
+        let nestedDir = stale.appendingPathComponent("nested")
+        XCTAssertEqual(mkdir(nestedDir.path, 0o700), 0)
+        try Data("nested-data".utf8).write(to: nestedDir.appendingPathComponent("child.txt"))
+        let linked = stale.appendingPathComponent("out.json")
+        XCTAssertEqual(link(externalFile.path, linked.path), 0)
+
+        // 2. Actively locked directory MUST NOT be deleted by reaper!
+        let active = isolatedRoot.appendingPathComponent("autospeak-req-" + UUID().uuidString)
+        XCTAssertEqual(mkdir(active.path, 0o700), 0)
+        let lockPath = active.appendingPathComponent(".lock").path
+        let lockFD = open(lockPath, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        XCTAssertGreaterThanOrEqual(lockFD, 0)
+        defer { if lockFD >= 0 { close(lockFD) } }
+        XCTAssertEqual(flock(lockFD, LOCK_EX | LOCK_NB), 0)
+
+        // 3. Directory with prefix but invalid non-UUID suffix MUST be untouched!
+        let nonUUID = isolatedRoot.appendingPathComponent("autospeak-req-not-a-uuid")
+        XCTAssertEqual(mkdir(nonUUID.path, 0o700), 0)
+
+        CodexBackend.reapStaleTempDirectories(in: isolatedRoot)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        XCTAssertEqual(try String(contentsOf: externalFile, encoding: .utf8), "keep-me-intact")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: active.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nonUUID.path))
+    }
+
+    func testMalformedOutput() async throws {
+        let runner = FixtureRunner { _, _, dir in
+            try #"{"suggestions":[],"topicSummary":"","terms":[]}"#.write(to: dir.appendingPathComponent("out.json"), atomically: false, encoding: .utf8)
+            return (0, "")
+        }
+        do { _ = try await CodexBackend(config: config, runner: runner).generateSuggestions(for: request()); XCTFail() }
+        catch AutospeakError.invalidModelResponse {}
+    }
+
+    func testMockModes() async throws {
+        let mock = MockSuggestionBackend()
+        for (mode, count) in [(SuggestionRequestMode.ambientGhost, 3), (.moreDetails, 5), (.steerOrAsk, 4)] {
+            let result = try await mock.generateSuggestions(for: request(mode: mode))
+            XCTAssertEqual(result.suggestions.count, count)
+            XCTAssertEqual(result.terms.first?.term, "nerfed")
+            XCTAssertEqual(result.answerToUserQuestion != nil, mode == .steerOrAsk)
+        }
+    }
+}
