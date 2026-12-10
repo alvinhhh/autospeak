@@ -72,7 +72,10 @@ private final class TapState: @unchecked Sendable {
           guard let context else { return original }
           let state = Unmanaged<TapState>.fromOpaque(context).takeUnretainedValue()
           if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let port = state.port { CGEvent.tapEnable(tap: port, enable: true) }
+            if let port = state.port {
+              CGEvent.tapEnable(tap: port, enable: true)
+              RuntimeDiagnostics.record("Keyboard", "Keyboard tap re-enabled")
+            }
             return original
           }
           if IsSecureEventInputEnabled() { return original }
@@ -106,7 +109,11 @@ private final class TapState: @unchecked Sendable {
           let outcome: (action: KeyboardStateMachine.KeyAction, token: DisplayedSuggestionToken?, truncated: Bool)? =
             state.locked.withLock { snap in
               guard snap.machine.isAllowedContext, snap.expectedPID > 0 else { return nil }
-              guard target > 0, target == Int64(snap.expectedPID) else { return nil }
+              guard KeyboardStateMachine.matchesDestination(
+                target: target, expected: snap.expectedPID,
+                active: target == 0 && type == .keyDown &&
+                  NSRunningApplication(processIdentifier: snap.expectedPID)?.isActive == true
+              ) else { return nil }
               let truncatedBefore = snap.machine.isGhostTruncated
               let action = snap.machine.handle(key)
               switch action {
@@ -156,16 +163,21 @@ private final class TapState: @unchecked Sendable {
           switch outcome.action {
           case .consumeAndAcceptSuggestion, .consumeAndPreviewTruncated, .consumeAndCycleSuggestion,
             .consumeAndToggleDetails, .consumeAndRefresh:
+            RuntimeDiagnostics.record("Shortcut", "Verified shortcut intercepted")
             return nil
           default:
             return original
           }
         }, userInfo: Unmanaged.passUnretained(state).toOpaque())
-    else { return }
+    else {
+      RuntimeDiagnostics.record("Keyboard", "Keyboard tap unavailable. Check Device Control and reopen Autospeak.", issue: true)
+      return
+    }
     state.port = port
     state.source = CFMachPortCreateRunLoopSource(nil, port, 0)
     CFRunLoopAddSource(CFRunLoopGetMain(), state.source, .commonModes)
     CGEvent.tapEnable(tap: port, enable: true)
+    RuntimeDiagnostics.record("Keyboard", "Keyboard tap enabled")
   }
 
   func stop() { state.stop() }

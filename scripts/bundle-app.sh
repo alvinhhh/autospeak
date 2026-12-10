@@ -97,7 +97,13 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_BUNDLE"
+# The designated requirement must stay stable across installs for macOS privacy grants.
+identity="$(security find-identity -v -p codesigning | awk '/"Apple Development:/ && !found {print $2; found=1}')"
+if [[ -z "$identity" ]]; then
+  echo "Apple Development identity unavailable. Using an ad-hoc signature." >&2
+  identity=-
+fi
+codesign --force --sign "$identity" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 echo "Built and signed: $APP_BUNDLE"
 

@@ -43,9 +43,7 @@ public struct ChangeDetector: Sendable {
             candidate = ""
             invalidate()
         }
-        let normalized = rawTranscript.lowercased()
-            .replacingOccurrences(of: #"(?m)^\s*(?:\d{1,2}:\d{2}(?:\s*[ap]m)?|typing[.…]*)\s*$"#, with: "", options: .regularExpression)
-            .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let normalized = Self.normalizedTranscript(rawTranscript)
         guard !normalized.isEmpty else { candidate = ""; return .waiting }
         if normalized != candidate && !(candidate.count >= 12 && Self.oneEdit(candidate, normalized)) {
             candidate = normalized
@@ -57,6 +55,16 @@ public struct ChangeDetector: Sendable {
               lastDispatch.map({ now.timeIntervalSince($0) >= config.minimumRequestIntervalSeconds }) ?? true else { return .waiting }
         invalidate()
         return .trigger(transcriptHash: hash)
+    }
+
+    mutating func restartDebounce() {
+        candidate = ""
+    }
+
+    static func normalizedTranscript(_ text: String) -> String {
+        text.lowercased()
+            .replacingOccurrences(of: #"(?m)^\s*(?:\d{1,2}:\d{2}(?:\s*[ap]m)?|typing[.…]*)\s*$"#, with: "", options: .regularExpression)
+            .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
     static func fingerprint(_ value: String) -> String {

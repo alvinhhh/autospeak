@@ -88,8 +88,10 @@ import Foundation
 
     public func setPermissionsRequired(accessibility: Bool, screenRecording: Bool) {
         if !accessibility || !screenRecording {
+            let required = AutospeakStatus.permissionsRequired(accessibility: accessibility, screenRecording: screenRecording)
+            guard status != required || activeSnapshot != nil else { return }
             clearMemory()
-            status = .permissionsRequired(accessibility: accessibility, screenRecording: screenRecording)
+            status = required
         } else if case .permissionsRequired = status {
             status = config.isEnabled ? .idle : .paused
         }
@@ -201,15 +203,7 @@ import Foundation
               case .allow = privacy.evaluate(snapshot: live, config: config)
         else { return false }
         if requireEmpty && !live.isEmpty { return false }
-        return live.focusToken == snapshot.focusToken &&
-            live.bundleIdentifier == snapshot.bundleIdentifier &&
-            live.windowID == snapshot.windowID &&
-            live.processID == snapshot.processID &&
-            live.windowTitle == snapshot.windowTitle &&
-            live.browserURL == snapshot.browserURL &&
-            live.windowFrameAX == snapshot.windowFrameAX &&
-            live.inputFrameAX == snapshot.inputFrameAX &&
-            live.contentFrameAX == snapshot.contentFrameAX
+        return live.matchesFocusTarget(snapshot)
     }
 
     public func pollCaptureIfNeeded() async {
@@ -269,12 +263,13 @@ import Foundation
                 }
                 let redacted = privacy.redactSensitivePatterns(in: capture.transcript)
                 let captureFingerprint = ChangeDetector.fingerprint(
-                    redacted.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                    ChangeDetector.normalizedTranscript(redacted)
                 )
                 // Revoke any existing bundle immediately if captured text changed or became empty!
                 if redacted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                     (bundleTranscriptFingerprint != nil && bundleTranscriptFingerprint != captureFingerprint)
                 {
+                    detector.restartDebounce()
                     revokeCurrentBundle()
                 }
                 transcript = redacted
@@ -286,7 +281,7 @@ import Foundation
             let now = clock()
             let hash: String
             if force {
-                hash = ChangeDetector.fingerprint(transcript.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " "))
+                hash = ChangeDetector.fingerprint(ChangeDetector.normalizedTranscript(transcript))
             } else {
                 guard case .trigger(let fingerprint) = detector.evaluateCapture(
                     conversationKey: key(snapshot),
@@ -314,6 +309,7 @@ import Foundation
                 personaStyle: config.personaStyle,
                 screenshotPNGData: data
             )
+            RuntimeDiagnostics.record("Coordinator", "Generating suggestions")
             isGenerating = true
             status = .generating(app)
             let bundle = try await backend.generateSuggestions(for: request)
@@ -328,9 +324,10 @@ import Foundation
             if let dispatchedHash {
                 detector.markRequestDispatched(transcriptHash: dispatchedHash, now: clock())
             }
+            RuntimeDiagnostics.record("Coordinator", "Suggestions received")
             currentBundle = bundle
             bundleGenerationID = generation
-            bundleTranscriptFingerprint = dispatchedHash
+            bundleTranscriptFingerprint = ChangeDetector.fingerprint(ChangeDetector.normalizedTranscript(transcript))
             selectedSuggestionIndex = 0
             isGhostVisible = (activeSnapshot?.isEmpty == true) && !(bundle.suggestions.first?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             updateStatus()
@@ -346,6 +343,11 @@ import Foundation
                 nextAllowedCaptureAt = clock().addingTimeInterval(config.minimumRequestIntervalSeconds)
             }
             detector.markRequestFailed(now: clock())
+            if wasCapturing {
+                RuntimeDiagnostics.record("Coordinator", "Capture failed. Refocus the chat and check Screen Recording.", issue: true)
+            } else {
+                RuntimeDiagnostics.record("Coordinator", "Suggestion request failed. Check Codex in Settings.", issue: true)
+            }
             lastErrorMessage = error.localizedDescription
             status = .error(error.localizedDescription)
         }
@@ -399,6 +401,9 @@ import Foundation
         // Hide ghost immediately while attempting strictly element-bound AX insertion, preserving the reply for recovery if unsupported.
         isGhostVisible = false
         let ok = await inserter.insertText(text, into: snapshot)
+        guard activeSnapshot?.focusToken == snapshot.focusToken,
+              matchesLiveFocus(snapshot, requireEmpty: false)
+        else { return ok }
         if ok {
             dismiss()
             return true

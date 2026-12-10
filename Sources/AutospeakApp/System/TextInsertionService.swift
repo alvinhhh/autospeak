@@ -29,28 +29,31 @@ final class TextInsertionService: TextInserting {
           let field = tracker.resolveVerifiedElement(for: snapshot, requireEmpty: true)
     else { return false }
 
-    // Strategy 1: Direct element-bound AXValue assignment.
-    if AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, clean as CFString) == .success,
-       AccessibilityTracker.attr(field, "AXValue") as? String == clean
-    {
-      return true
-    }
-
-    // Re-verify the exact AXUIElement is still focused & empty before trying AXSelectedText.
-    guard let verifiedField = tracker.resolveVerifiedElement(for: snapshot, requireEmpty: true),
-          CFEqual(verifiedField, field)
-    else { return false }
-
-    // Strategy 2: Direct element-bound AXSelectedText insertion (strictly bound to `field`, cannot land in another control).
-    if AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, clean as CFString) == .success {
-      if let value = AccessibilityTracker.attr(field, "AXValue") as? String, value == clean {
+    // Chromium can acknowledge an AX write before the editor commits (or rejects) it.
+    // Wait for readback on the original element before attempting a second strategy.
+    for key in [kAXValueAttribute, kAXSelectedTextAttribute] {
+      guard let verified = tracker.resolveVerifiedElement(for: snapshot, requireEmpty: true),
+            CFEqual(verified, field) else { return false }
+      if key == kAXSelectedTextAttribute {
+        var selection = CFRange()
+        if let raw = AccessibilityTracker.attr(field, "AXSelectedTextRange") {
+          guard CFGetTypeID(raw) == AXValueGetTypeID(),
+                AXValueGetValue(raw as! AXValue, .cfRange, &selection),
+                selection.length == 0 else { return false }
+        }
+      }
+      guard AXUIElementSetAttributeValue(field, key as CFString, clean as CFString) == .success else { continue }
+      do { try await Task.sleep(for: .milliseconds(100)) } catch { return false }
+      guard let live = tracker.resolveVerifiedElement(for: snapshot, requireEmpty: false),
+            CFEqual(live, field) else { return false }
+      let value = AccessibilityTracker.attr(field, "AXValue") as? String
+      if value == clean || (snapshot.axRole == "AXTextArea" && value == clean + "\n") {
+        RuntimeDiagnostics.record("Insertion", "Draft insertion verified")
         return true
       }
-      if let count = AccessibilityTracker.attr(field, "AXNumberOfCharacters") as? Int, count == clean.utf16.count {
-        return true
-      }
     }
 
+    RuntimeDiagnostics.record("Insertion", "The composer did not confirm insertion. Use Copy in Details.", issue: true)
     // Fail closed: do not post process-wide keyboard events or touch the user's clipboard.
     // Coordinator preserves the exact reply in Details for explicit one-click Copy.
     return false

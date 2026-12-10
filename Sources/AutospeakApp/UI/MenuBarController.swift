@@ -37,7 +37,7 @@ private enum ConfigStore {
     case .mouseClick, .scrollOrWindowMoved, .otherPrintableOrEditingKey, .escape, .returnOrEnter:
       break
     default:
-      guard self.tracker.readLiveSnapshot() == self.c.activeSnapshot else { return }
+      guard self.tracker.readLiveSnapshot()?.matchesComposer(self.c.activeSnapshot) == true else { return }
     }
     Task {
       await self.c.handleKeyEvent(
@@ -134,7 +134,7 @@ private enum ConfigStore {
       }.store(in: &subscriptions)
     }
 
-    if c.config.isEnabled { tracker.start() }
+    RuntimeDiagnostics.record("Startup", "Menu controller started")
     tick()
     if requestPermissionsOnLaunch {
       if !AXIsProcessTrusted() {
@@ -162,9 +162,28 @@ private enum ConfigStore {
     }
   }
 
+  private var tracking = false
+  private var permissionState: [Bool] = []
+
   private func tick() {
     let ax = AXIsProcessTrusted()
     let sc = capture.hasScreenRecordingPermission()
+    let shouldTrack = ax && sc && c.config.isEnabled
+    if shouldTrack != tracking {
+      tracking = shouldTrack
+      if shouldTrack {
+        tracker.start()
+      } else {
+        tracker.stop()
+        latest = nil
+        ghost.hide()
+      }
+    }
+    if permissionState != [ax, sc] {
+      permissionState = [ax, sc]
+      RuntimeDiagnostics.record("DeviceControl", ax ? "Device Control granted" : "Enable Device Control (Accessibility) in System Settings.", issue: !ax)
+      RuntimeDiagnostics.record("ScreenRecording", sc ? "Screen Recording granted" : "Enable Screen & System Audio Recording in System Settings.", issue: !sc)
+    }
     c.setPermissionsRequired(accessibility: ax, screenRecording: sc)
     guard ax, sc, c.config.isEnabled else {
       keyboard.stop()
@@ -203,12 +222,16 @@ private enum ConfigStore {
       case .idle: status = "Active"
       case .permissionsRequired: status = "Missing Permissions"
       case .watching(let app): status = "Watching " + app.displayName
-      case .showingGhost: status = "Ready"
+      case .showingGhost:
+        if case .rendered = lastRenderResult { status = "Ready" } else { status = "Waiting for inline text" }
       case .generating: status = "Generating"
       case .error(let message): status = message
       }
     }
     menu.addItem(withTitle: status, action: nil, keyEquivalent: "")
+    if let issue = RuntimeDiagnostics.shared.lastIssue {
+      menu.addItem(withTitle: "Last diagnostic · " + issue, action: nil, keyEquivalent: "")
+    }
     for (title, action) in [
       (c.config.isEnabled ? "Pause" : "Enable", #selector(toggle)),
       ("More Details (⌥D)", #selector(showDetails)),
@@ -224,10 +247,7 @@ private enum ConfigStore {
 
   @objc func toggle() {
     c.config.isEnabled.toggle()
-    if c.config.isEnabled {
-      tracker.start()
-    } else {
-      tracker.stop()
+    if !c.config.isEnabled {
       latest = nil
       lastRenderResult = .hidden
       ghost.hide()

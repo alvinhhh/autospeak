@@ -40,6 +40,15 @@ final class PlaceholderMaskEngineTests: XCTestCase {
         return try XCTUnwrap(ctx.makeImage())
     }
 
+    func testSingleLineWebComposerPreservesTextHeight() throws {
+        let box = CGRect(x: 430, y: 974, width: 1162, height: 15)
+        let snapshot = composerFixture("com.google.Chrome", inputFrameAX: box)
+        let plan = try engine.buildRenderPlan(snapshot: snapshot, app: .instagram, displays: [
+            DisplayDescriptor(id: 1, appKitFrame: CGRect(x: 0, y: 0, width: 1710, height: 1112), scaleFactor: 2, isPrimary: true)
+        ])
+        XCTAssertEqual(plan.textRectLocal.height, 15)
+    }
+
     func testErasureAndGhost() throws {
         for app in [SupportedChatApp.discord, .instagram, .messages] {
             let dirty = try scene(app, placeholder: true), clean = try scene(app, placeholder: false)

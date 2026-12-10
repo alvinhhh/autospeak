@@ -2,6 +2,14 @@ import XCTest
 @testable import AutospeakCore
 
 final class KeyboardStateMachineTests: XCTestCase {
+    func testUnaddressedKeyRequiresActiveExpectedProcess() {
+        XCTAssertTrue(KeyboardStateMachine.matchesDestination(target: 0, expected: 42, active: true))
+        XCTAssertFalse(KeyboardStateMachine.matchesDestination(target: 0, expected: 42, active: false))
+        XCTAssertFalse(KeyboardStateMachine.matchesDestination(target: 21, expected: 42, active: true))
+        XCTAssertFalse(KeyboardStateMachine.matchesDestination(target: 0, expected: 0, active: true))
+        XCTAssertTrue(KeyboardStateMachine.matchesDestination(target: 42, expected: 42, active: false))
+    }
+
     func testKeys() {
         var keys = KeyboardStateMachine()
         keys.isAllowedContext = true

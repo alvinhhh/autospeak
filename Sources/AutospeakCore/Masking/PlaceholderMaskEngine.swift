@@ -92,7 +92,8 @@ public struct PlaceholderMaskEngine: Sendable {
             left = max(left, caret.maxX - box.minX + max(0, p.caretClearance))
         }
         guard right > left else { throw AutospeakError.invalidGeometry("No space after caret") }
-        let inset = min(max(0, p.verticalInset), (box.height - 1) / 2)
+        // Web contenteditables may expose only the text line as their AX bounds.
+        let inset = min(max(0, p.verticalInset), max(0, (box.height - p.fontSize - 2) / 2))
         let text = CGRect(x: left, y: inset, width: right - left, height: box.height - 2 * inset)
         var mask = text
         mask.size.width = min(text.width, max(0, p.placeholderMaskWidth))

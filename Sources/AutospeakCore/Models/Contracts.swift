@@ -165,7 +165,7 @@ public struct FocusedComposerSnapshot: Equatable, Sendable {
     /// Verified conversation / web-document container frame in AX top-left coordinates (excludes browser tab bar / address bar).
     public let contentFrameAX: CGRect?
     /// Caret bounding rect in AX top-left global coordinates if available.
-    public let caretFrameAX: CGRect?
+    public private(set) var caretFrameAX: CGRect?
     /// Accessibility role (e.g., AXTextArea, AXTextField, AXSecureTextField).
     public let axRole: String
     public let axSubrole: String?
@@ -180,6 +180,23 @@ public struct FocusedComposerSnapshot: Equatable, Sendable {
     public let placeholderValue: String?
     /// Window process identifier.
     public let processID: Int32
+
+    /// Messages resizes an edited composer when its Send button appears. Only post-write
+    /// readback may allow that reflow. The focused element, conversation and viewport stay bound.
+    public func matchesFocusTarget(_ other: Self, allowInputReflow: Bool = false) -> Bool {
+        focusToken == other.focusToken && bundleIdentifier == other.bundleIdentifier &&
+        processID == other.processID && windowID == other.windowID &&
+        windowTitle == other.windowTitle && browserURL == other.browserURL &&
+        windowFrameAX == other.windowFrameAX && contentFrameAX == other.contentFrameAX &&
+        (inputFrameAX == other.inputFrameAX || allowInputReflow)
+    }
+
+    /// Caret geometry is a drawing hint. A blinking caret must not invalidate a verified action.
+    public func matchesComposer(_ other: Self?) -> Bool {
+        guard var other else { return false }
+        other.caretFrameAX = caretFrameAX
+        return self == other
+    }
 
     public init(
         focusToken: UUID = UUID(),

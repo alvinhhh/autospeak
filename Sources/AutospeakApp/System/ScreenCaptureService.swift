@@ -141,6 +141,7 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
       }
     }
 
+    RuntimeDiagnostics.record("Capture", joined.isEmpty ? "No text recognized above the composer." : "Window capture and OCR succeeded", issue: joined.isEmpty)
     return CapturedWindowContext(
       transcript: joined,
       screenshotPNGData: png,

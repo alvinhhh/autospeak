@@ -5,6 +5,7 @@ struct SettingsView: View {
   @ObservedObject var c: AutospeakCoordinator
   let tracker: AccessibilityTracker
   let capture: ScreenCaptureService
+  @ObservedObject private var diagnostics = RuntimeDiagnostics.shared
   @State private var login = "Unchecked"
   @State private var loginCheckGeneration = 0
 
@@ -90,9 +91,12 @@ struct SettingsView: View {
           }
         }
       }
+      if let reason = diagnostics.lastIssue {
+        Section("Last diagnostic") { Text(reason) }
+      }
       Section("macOS Permissions") {
         HStack {
-          Button(AXIsProcessTrusted() ? "Accessibility granted" : "Request Accessibility") {
+          Button(AXIsProcessTrusted() ? "Device Control (Accessibility) granted" : "Request Device Control (Accessibility)") {
             tracker.requestAccessibilityPermissionIfNeeded()
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
               NSWorkspace.shared.open(url)

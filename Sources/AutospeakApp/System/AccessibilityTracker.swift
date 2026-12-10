@@ -72,15 +72,7 @@ import Carbon
           activeFocusToken == snapshot.focusToken,
           let (live, currentField, _) = read(),
           CFEqual(currentField, expectedElement),
-          live.focusToken == snapshot.focusToken,
-          live.bundleIdentifier == snapshot.bundleIdentifier,
-          live.processID == snapshot.processID,
-          live.windowID == snapshot.windowID,
-          live.windowTitle == snapshot.windowTitle,
-          live.browserURL == snapshot.browserURL,
-          live.windowFrameAX == snapshot.windowFrameAX,
-          live.inputFrameAX == snapshot.inputFrameAX,
-          live.contentFrameAX == snapshot.contentFrameAX,
+          live.matchesFocusTarget(snapshot, allowInputReflow: !requireEmpty),
           !live.isSecureField,
           !live.isPrivateWindow,
           !IsSecureEventInputEnabled()
@@ -121,11 +113,11 @@ import Carbon
     abs(a.minX - b.minX) + abs(a.minY - b.minY) + abs(a.width - b.width) + abs(a.height - b.height)
   }
 
-  private func resolveUnambiguousWindowID(pid: pid_t, bounds: CGRect, title: String) -> UInt32? {
+  private func resolveUnambiguousWindowID(pid: pid_t, bounds: CGRect, title: String, window: AXUIElement) -> UInt32? {
     let rows =
       CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0)
       as? [[String: Any]] ?? []
-    let closeMatches = rows.compactMap { row -> (id: UInt32, dist: CGFloat, name: String?)? in
+    let closeMatches = rows.compactMap { row -> (id: UInt32, name: String?)? in
       guard row[kCGWindowOwnerPID as String] as? Int32 == pid,
         row[kCGWindowLayer as String] as? Int == 0,
         let number = row[kCGWindowNumber as String] as? UInt32,
@@ -135,17 +127,40 @@ import Carbon
       let dist = Self.distance(bounds, rect)
       guard dist < 4 else { return nil }
       let name = row[kCGWindowName as String] as? String
-      return (number, dist, name)
+      return (number, name)
     }
-    guard !closeMatches.isEmpty else { return nil }
-    if closeMatches.count == 1 {
-      return closeMatches[0].id
+    return Self.chooseWindowID(matches: closeMatches, title: title) {
+      verifiedHit(on: window, bounds: bounds)
     }
+  }
+
+  nonisolated static func chooseWindowID(matches: [(id: UInt32, name: String?)], title: String, verifiedHit: () -> UInt32?) -> UInt32? {
+    guard !matches.isEmpty else { return nil }
+    if matches.count == 1 { return matches[0].id }
     if !title.isEmpty {
-      let titled = closeMatches.filter { $0.name == title }
+      let titled = matches.filter { $0.name == title }
       if titled.count == 1 { return titled[0].id }
     }
-    return nil
+    guard let hit = verifiedHit(), matches.contains(where: { $0.id == hit }) else { return nil }
+    return hit
+  }
+
+  private func verifiedHit(on window: AXUIElement, bounds: CGRect) -> UInt32? {
+    // Equal-sized Chrome windows can expose different AX and WindowServer titles.
+    // Bind both hit tests to the same point and ensure the ordering stayed stable.
+    guard let primary = NSScreen.screens.first else { return nil }
+    let point = CGPoint(x: bounds.midX, y: bounds.midY)
+    let appKitPoint = CGPoint(x: point.x, y: primary.frame.maxY - point.y)
+    let hit = NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: 0)
+    guard hit > 0, let number = UInt32(exactly: hit)
+    else { return nil }
+    var element: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &element) == .success,
+          let element,
+          CFEqual(element, window) || Self.element(Self.attr(element, "AXWindow")).map({ CFEqual($0, window) }) == true,
+          NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: 0) == hit
+    else { return nil }
+    return number
   }
 
   private func detectPrivateWindow(window: AXUIElement, windowTitle: String, url: String?) -> Bool {
@@ -197,7 +212,7 @@ import Carbon
     guard let outerURL = outermost.url,
           let outerOrigin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: outerURL)
     else {
-      return (true, nil, nil)
+      return (false, nil, nil)
     }
     // Reject if the focused element lives inside a nested iframe with a different or unverifiable origin.
     if webAreas.count > 1 {
@@ -206,7 +221,7 @@ import Carbon
               let innerOrigin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: innerURL),
               innerOrigin.host == outerOrigin.host
         else {
-          return (true, nil, nil)
+          return (false, nil, nil)
         }
       }
     }
@@ -215,18 +230,74 @@ import Carbon
     return (true, outerURL, validWebFrame)
   }
 
+  // Discord and Instagram expose structural characters in their empty editors.
+  // Verify the single empty line's structure before treating either representation as blank.
+  nonisolated static func isEmptyEditor<Node>(
+    _ field: Node, bundleID: String, url: String?, role: String,
+    attribute: (Node, String) -> Any?
+  ) -> Bool {
+    let count = attribute(field, "AXNumberOfCharacters") as? Int
+    if count == 0 || count == nil {
+      let value = attribute(field, "AXValue") as? String
+      return value == "" || (value == nil && count == 0)
+    }
+    guard count == 1 || count == 2, role == "AXTextArea", let url,
+          let origin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: url),
+          let lines = attribute(field, "AXChildren") as? [Node], lines.count == 1,
+          attribute(lines[0], "AXRole") as? String == "AXGroup",
+          attribute(lines[0], "AXValue") as? String == "",
+          let leaves = attribute(lines[0], "AXChildren") as? [Node]
+    else { return false }
+    if origin.host == "www.instagram.com" || origin.host == "instagram.com" {
+      return origin.segments.first == "direct" && count == 1 && leaves.isEmpty &&
+        attribute(field, "AXValue") as? String == "\n" &&
+        !(attribute(field, "AXPlaceholderValue") as? String ?? "").isEmpty
+    }
+    guard count == 2,
+          ["com.hnc.discord", "com.hnc.discordcanary", "com.hnc.discordptb"].contains(bundleID.lowercased()),
+          origin.host == "discord.com", origin.segments.first == "channels",
+          attribute(field, "AXValue") as? String == "\u{feff}\n",
+          leaves.count == 1, attribute(leaves[0], "AXRole") as? String == "AXStaticText",
+          attribute(leaves[0], "AXValue") as? String == "\u{feff}"
+    else { return false }
+    return true
+  }
+
+  nonisolated static func matchesFocusedProcess(workspacePID: pid_t, focusedPID: pid_t, bundleID: String, focusedBundleID: String?) -> Bool {
+    focusedPID > 0 && (workspacePID == -1 || workspacePID == focusedPID) && focusedBundleID == bundleID
+  }
+
   func read() -> (FocusedComposerSnapshot, AXUIElement, AXUIElement)? {
     let config = configProvider()
-    guard AXIsProcessTrusted(),
-          !IsSecureEventInputEnabled(),
-          let app = NSWorkspace.shared.frontmostApplication,
+    guard AXIsProcessTrusted() else { return nil }
+    guard !IsSecureEventInputEnabled() else {
+      RuntimeDiagnostics.record("Focus", "Secure input is active")
+      return nil
+    }
+    guard let app = NSWorkspace.shared.frontmostApplication,
           let id = app.bundleIdentifier
     else { return nil }
 
-    guard privacy.isSupportedBundle(id, config: config) else { return nil }
+    guard privacy.isSupportedBundle(id, config: config) else {
+      RuntimeDiagnostics.record("Focus", "Outside enabled applications")
+      return nil
+    }
 
-    let pid = app.processIdentifier
-    let root = AXUIElementCreateApplication(pid)
+    // Electron can register a frontmost Launch Services record with PID -1.
+    // Resolve the actual focused process through AX and require both identities to agree.
+    guard let root = Self.element(Self.attr(AXUIElementCreateSystemWide(), "AXFocusedApplication"))
+    else {
+      RuntimeDiagnostics.record("Focus", "Unable to identify the focused application. Refocus the chat.", issue: true)
+      return nil
+    }
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(root, &pid) == .success, Self.matchesFocusedProcess(
+            workspacePID: app.processIdentifier, focusedPID: pid, bundleID: id,
+            focusedBundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier)
+    else {
+      RuntimeDiagnostics.record("Focus", "Unable to confirm the foreground process. Refocus the chat.", issue: true)
+      return nil
+    }
     let needsEnhancedAX = ["discord", "chrome", "brave", "edgemac", "thebrowser.browser", "chromium"].contains(
       where: id.lowercased().contains)
     if needsEnhancedAX, enhancedPID != pid, Date() >= nextEnhanceRetryAt {
@@ -247,13 +318,19 @@ import Carbon
           let window = Self.element(Self.attr(root, "AXFocusedWindow")),
           let box = frame(field),
           let bounds = frame(window)
-    else { return nil }
+    else {
+      RuntimeDiagnostics.record("Focus", "Focus a visible composer in the chat window.", issue: true)
+      return nil
+    }
 
     let windowTitle = Self.attr(window, "AXTitle") as? String ?? ""
     let isBrowser = config.enabledBrowserBundleIDs.contains(where: { $0.lowercased() == id.lowercased() })
     let docResult = resolveTopLevelDocument(from: field, window: window, windowBounds: bounds)
     // Require a completed ancestry walk binding the focused field to the focused window.
-    guard docResult.reachedWindow else { return nil }
+    guard docResult.reachedWindow else {
+      RuntimeDiagnostics.record("Focus", "Unable to verify the focused window. Refocus the composer.", issue: true)
+      return nil
+    }
     let url = docResult.url
     let isPrivate = detectPrivateWindow(window: window, windowTitle: windowTitle, url: url)
 
@@ -277,12 +354,16 @@ import Carbon
       placeholderValue: placeholder,
       isSecureField: secure,
       config: config
-    ) else { return nil }
+    ) else {
+      RuntimeDiagnostics.record("Focus", "Focus an eligible chat composer in a regular window.", issue: true)
+      return nil
+    }
 
     let contentFrame: CGRect?
     if let webContentFrame = docResult.contentFrame {
       contentFrame = webContentFrame
     } else if isBrowser {
+      RuntimeDiagnostics.record("Focus", "Unable to verify the browser conversation bounds.", issue: true)
       return nil
     } else {
       let titleBarHeight: CGFloat = 38
@@ -295,23 +376,13 @@ import Carbon
       contentFrame = (nativeContent.height >= 40) ? nativeContent : nil
     }
 
-    let windowID = resolveUnambiguousWindowID(pid: pid, bounds: bounds, title: windowTitle)
+    guard let windowID = resolveUnambiguousWindowID(pid: pid, bounds: bounds, title: windowTitle, window: window) else {
+      RuntimeDiagnostics.record("Focus", "Unable to identify the chat window. Bring it to the front.", issue: true)
+      return nil
+    }
 
     // Positive-evidence empty detection ONLY AFTER full eligibility approval.
-    let count = Self.attr(field, "AXNumberOfCharacters") as? Int
-    let empty: Bool
-    if let count {
-      if count == 0 {
-        let val = Self.attr(field, "AXValue") as? String
-        empty = (val == nil || val == "")
-      } else {
-        empty = false
-      }
-    } else if let val = Self.attr(field, "AXValue") as? String {
-      empty = val.isEmpty
-    } else {
-      empty = false
-    }
+    let empty = Self.isEmptyEditor(field, bundleID: id, url: url, role: role, attribute: Self.attr)
 
     let token: UUID
     if let prevElement = activeElement,
@@ -348,7 +419,7 @@ import Carbon
       windowFrameAX: bounds,
       inputFrameAX: box,
       contentFrameAX: contentFrame,
-      caretFrameAX: hasCaret ? caret : nil,
+      caretFrameAX: hasCaret && caret.height > 0 && box.contains(caret) ? caret : nil,
       axRole: role,
       axSubrole: subrole,
       axDescription: axDescription.isEmpty ? nil : axDescription,
@@ -358,6 +429,7 @@ import Carbon
       placeholderValue: placeholder,
       processID: pid
     )
+    RuntimeDiagnostics.record("Focus", empty ? "Verified empty composer" : "Composer contains a draft or has unknown length")
     return (snapshot, field, window)
   }
 
@@ -400,6 +472,7 @@ import Carbon
       activeFocusToken = nil
     }
     let next = result?.0
+    if next?.matchesComposer(previous) == true { return }
     if next != previous {
       if previous?.windowFrameAX != next?.windowFrameAX
         || previous?.inputFrameAX != next?.inputFrameAX

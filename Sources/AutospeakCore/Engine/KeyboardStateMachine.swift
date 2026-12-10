@@ -36,6 +36,11 @@ public struct KeyboardStateMachine: Sendable {
     public var selectedSuggestionIndex = 0
     public init() {}
 
+    /// A zero target at the session tap is usable only with independent foreground confirmation.
+    public static func matchesDestination(target: Int64, expected: Int32, active: Bool) -> Bool {
+        expected > 0 && (target == Int64(expected) || (target == 0 && active))
+    }
+
     public mutating func handle(_ event: KeyEvent) -> KeyAction {
         guard isAllowedContext else { return .passThrough }
         switch event {

@@ -11,6 +11,7 @@ import XCTest
     var shouldFailNextInsert = false
     var onRequest: (() -> Void)?
     var onCapture: (() -> Void)?
+    var onInsert: (() -> Void)?
     var suspended: CheckedContinuation<Void, Never>?
 
     func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
@@ -32,6 +33,7 @@ import XCTest
     }
 
     func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
+        onInsert?()
         if shouldFailNextInsert {
             shouldFailNextInsert = false
             return false
@@ -42,6 +44,56 @@ import XCTest
 }
 
 final class ChangeDetectorAndCoordinatorTests: XCTestCase {
+    @MainActor func testStableTimestampedCaptureKeepsDisplayedReply() async {
+        let chat = ChatFixture()
+        chat.transcriptToReturn = "Dinner tonight?\n12:34"
+        let coordinator = AutospeakCoordinator(config: .init(debounceSeconds: 0), backend: chat, capturer: chat, inserter: chat)
+        await coordinator.handleFocusUpdate(composerFixture())
+        await coordinator.pollCaptureIfNeeded()
+        let token = coordinator.activeDisplayedToken
+        XCTAssertNotNil(token)
+        chat.transcriptToReturn = "Dinner tonight?\n12:35\nTyping..."
+        await coordinator.pollCaptureIfNeeded()
+        XCTAssertEqual(coordinator.activeDisplayedToken, token)
+        XCTAssertEqual(chat.requests.count, 1)
+    }
+
+    @MainActor func testSingleCharacterChangeAfterDispatchCanGenerateFreshReply() async {
+        let chat = ChatFixture()
+        let coordinator = AutospeakCoordinator(config: .init(debounceSeconds: 0, minimumRequestIntervalSeconds: 0), backend: chat, capturer: chat, inserter: chat)
+        await coordinator.handleFocusUpdate(composerFixture())
+        chat.transcriptToReturn = "Are you free at 5?"
+        await coordinator.pollCaptureIfNeeded()
+        chat.transcriptToReturn = "Are you free at 6?"
+        await coordinator.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 2)
+        XCTAssertNotNil(coordinator.activeDisplayedToken)
+    }
+
+    @MainActor func testFailedInsertionAfterFocusLossDoesNotExposeCopyPanel() async {
+        let chat = ChatFixture()
+        let coordinator = AutospeakCoordinator(config: .init(debounceSeconds: 0), backend: chat, capturer: chat, inserter: chat)
+        var live: FocusedComposerSnapshot? = composerFixture()
+        coordinator.focusRevalidator = { live }
+        await coordinator.handleFocusUpdate(live)
+        await coordinator.pollCaptureIfNeeded()
+        chat.shouldFailNextInsert = true
+        chat.onInsert = { live = nil }
+        await coordinator.acceptSuggestion(at: 0)
+        XCTAssertNil(coordinator.pendingManualCopyReply)
+        XCTAssertFalse(coordinator.isDetailsOpen)
+    }
+
+    func testEditorReflowOnlyRelaxesReadbackForSameConversation() {
+        let token = UUID()
+        let initial = composerFixture(focusToken: token)
+        let resized = composerFixture(focusToken: token, empty: false, inputFrameAX: CGRect(x: 200, y: 520, width: 609, height: 48))
+        XCTAssertFalse(initial.matchesFocusTarget(resized))
+        XCTAssertTrue(initial.matchesFocusTarget(resized, allowInputReflow: true))
+        XCTAssertFalse(initial.matchesFocusTarget(composerFixture(), allowInputReflow: true))
+        XCTAssertFalse(initial.matchesFocusTarget(composerFixture(focusToken: token, title: "Another Chat"), allowInputReflow: true))
+    }
+
     func testTimingJitterRetryAndBoundedHistory() {
         var detector = ChangeDetector()
         let config = AutospeakConfig(debounceSeconds: 1, minimumRequestIntervalSeconds: 5)

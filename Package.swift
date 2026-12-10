@@ -43,6 +43,10 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "AutospeakAppTests",
+            dependencies: ["AutospeakApp"]
+        ),
+        .testTarget(
             name: "AutospeakCoreTests",
             dependencies: ["AutospeakCore"],
             path: "Tests/AutospeakCoreTests"

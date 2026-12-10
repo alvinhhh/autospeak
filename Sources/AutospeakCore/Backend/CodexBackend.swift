@@ -733,6 +733,7 @@ public final class CodexBackend: SuggestionBackend, Sendable {
             args += ["-i", try writePrivateFile("context.png", png).path]
         }
         let prompt = PromptSanitizer.buildPrompt(for: request, customStylePrompt: cfg.customStylePrompt)
+        RuntimeDiagnostics.record("Codex", "Starting suggestion request")
         let result = try await runner.run(executable: executable, arguments: args + ["-"], stdin: Data(prompt.utf8), directory: dir, timeout: cfg.codexTimeoutSeconds)
         try Task.checkCancellation()
         guard result.status == 0 else {
@@ -754,6 +755,7 @@ public final class CodexBackend: SuggestionBackend, Sendable {
               let replies = obj["suggestions"] as? [[String: Any]], replies.allSatisfy({ Set($0.keys) == ["text", "tone"] }),
               let terms = obj["terms"] as? [[String: Any]], terms.allSatisfy({ Set($0.keys) == ["term", "explanation"] }),
               let bundle = try? JSONDecoder().decode(SuggestionBundle.self, from: data) else { throw invalid }
+        RuntimeDiagnostics.record("Codex", "Validated suggestion response")
         return PromptSanitizer.sanitizeBundle(bundle, maxGhostCharacters: cfg.maxGhostTextCharacters)
     }
 }

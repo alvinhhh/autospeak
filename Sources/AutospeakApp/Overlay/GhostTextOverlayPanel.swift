@@ -29,7 +29,7 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
     panel.hasShadow = false
     panel.ignoresMouseEvents = true
     panel.level = .floating
-    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+    panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .transient, .ignoresCycle]
     panel.hidesOnDeactivate = false
     panel.isReleasedWhenClosed = false
     panel.contentView = view
@@ -47,12 +47,14 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
         plan: plan, ghostText: text, composerPatchImage: c.latestComposerPatch),
       rendered.didDrawText
     else {
+      RuntimeDiagnostics.record("Overlay", "Inline text could not be drawn. Check composer size and display geometry.", issue: true)
       hide()
       return .hidden
     }
     view.image = NSImage(cgImage: rendered.image, size: plan.overlayFrameAppKit.size)
     panel.setFrame(plan.overlayFrameAppKit, display: true)
     panel.orderFrontRegardless()
+    RuntimeDiagnostics.record("Overlay", "Inline text displayed")
     return .rendered(wasTruncated: rendered.wasTruncated)
   }
 
