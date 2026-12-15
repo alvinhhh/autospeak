@@ -37,15 +37,18 @@ private enum ConfigStore {
     case .mouseClick, .scrollOrWindowMoved, .otherPrintableOrEditingKey, .escape, .returnOrEnter:
       break
     default:
-      guard self.tracker.readLiveSnapshot()?.matchesComposer(self.c.activeSnapshot) == true else { return }
+      // The coordinator checks the live target again before accepting a token.
+      if delivery.acceptedKey == nil {
+        guard self.tracker.readLiveSnapshot()?.matchesComposer(self.c.activeSnapshot) == true else { return }
+      }
     }
-    Task {
-      await self.c.handleKeyEvent(
-        delivery.event,
-        expectedToken: delivery.expectedToken,
-        isGhostTruncated: delivery.isGhostTruncated
-      )
-    }
+    let edit = delivery.acceptedKey.map { TextInsertionService(tracker: self.tracker, acceptedKey: $0) }
+    await self.c.handleKeyEvent(
+      delivery.event,
+      expectedToken: delivery.expectedToken,
+      isGhostTruncated: delivery.isGhostTruncated,
+      via: edit
+    )
   }
 
   private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)

@@ -2,6 +2,31 @@ import XCTest
 @testable import AutospeakApp
 
 final class FocusTests: XCTestCase {
+    func testMessagesBubbleCanPreviewOnlyTheUniqueSiblingEditor() {
+        var nodes: [[String: Any]] = [
+            ["AXRole": "AXTextArea", "AXIdentifier": "CKBalloonTextView"],
+            ["AXIdentifier": "TranscriptCollectionView"],
+            ["AXChildren": [1, 3]],
+            ["AXIdentifier": "MessageEntryView", "AXChildren": [4, 5]],
+            ["AXRole": "AXButton"],
+            ["AXRole": "AXTextField"]
+        ]
+        func find(_ path: [Int] = [0, 1, 2]) -> Int? {
+            AccessibilityTracker.messagesPreview(path: path) { node, key in
+                XCTAssertNotEqual(key, "AXValue")
+                return nodes[node][key]
+            }
+        }
+        XCTAssertEqual(find(), 5)
+        XCTAssertNil(find([0, 2]))
+        XCTAssertNil(find([0, 1]))
+        nodes[4]["AXRole"] = "AXTextArea"
+        XCTAssertNil(find())
+        nodes[3]["AXChildren"] = [5]
+        nodes[2]["AXChildren"] = [1, 3, 3]
+        XCTAssertNil(find())
+    }
+
     func testEqualGeometryRequiresUniqueTitleOrVerifiedWindowHit() {
         let matches: [(id: UInt32, name: String?)] = [(7, "one"), (9, "two")]
         func resolve(_ title: String, _ hit: UInt32?) -> UInt32? {

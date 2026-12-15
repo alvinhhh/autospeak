@@ -7,6 +7,7 @@ struct InterceptedKeyDelivery: Sendable {
   let event: KeyboardStateMachine.KeyEvent
   let expectedToken: DisplayedSuggestionToken?
   let isGhostTruncated: Bool
+  let acceptedKey: AcceptedKeyText?
 }
 
 private struct LockedTapSnapshot: Sendable {
@@ -15,6 +16,7 @@ private struct LockedTapSnapshot: Sendable {
   var frontmostPID: Int32 = 0
   var expectedBundle: String?
   var isBusy = false
+  var usesEditorInput = false
   /// All valid suggestion tokens for the current generation, indexed identically to `machine.suggestions`.
   var tokens: [DisplayedSuggestionToken] = []
 }
@@ -58,10 +60,10 @@ private final class TapThread: @unchecked Sendable {
 
 private final class TapState: @unchecked Sendable {
   let locked = OSAllocatedUnfairLock(initialState: LockedTapSnapshot())
-  let deliver: @MainActor @Sendable (InterceptedKeyDelivery) -> Void
+  let deliver: @MainActor @Sendable (InterceptedKeyDelivery) async -> Void
   let driver = OSAllocatedUnfairLock<TapThread?>(initialState: nil)
 
-  init(_ deliver: @escaping @MainActor @Sendable (InterceptedKeyDelivery) -> Void) {
+  init(_ deliver: @escaping @MainActor @Sendable (InterceptedKeyDelivery) async -> Void) {
     self.deliver = deliver
   }
 
@@ -81,7 +83,7 @@ private final class TapState: @unchecked Sendable {
   private let state: TapState
   private var workspaceObserver: NSObjectProtocol?
 
-  init(_ deliver: @escaping @MainActor @Sendable (InterceptedKeyDelivery) -> Void) {
+  init(_ deliver: @escaping @MainActor @Sendable (InterceptedKeyDelivery) async -> Void) {
     state = TapState(deliver)
     let initialPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
     state.locked.withLock { $0.frontmostPID = initialPID }
@@ -117,11 +119,13 @@ private final class TapState: @unchecked Sendable {
     let frontmostBundle = frontmost?.bundleIdentifier
     let expectedBundle = c.activeSnapshot?.bundleIdentifier
     let isBusy = c.isBusy
+    let usesEditorInput = c.usesEditorInput
     state.locked.withLock { snap in
       snap.machine = machine
       snap.expectedPID = pid
       snap.expectedBundle = expectedBundle
       snap.isBusy = isBusy
+      snap.usesEditorInput = usesEditorInput
       snap.frontmostPID = activeWorkspacePID == -1 && frontmostBundle == expectedBundle ? pid : activeWorkspacePID
       snap.tokens = tokens
     }
@@ -182,9 +186,10 @@ func handleKeyboardEvent(
 
   let target = event.getIntegerValueField(.eventTargetUnixProcessID)
   let key = keyboardAction(for: event, type: type)
+  let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
   // Pure in-memory lock check — ZERO IPC (never call NSRunningApplication inside CGEventTap!).
-  let outcome: (action: KeyboardStateMachine.KeyAction, token: DisplayedSuggestionToken?, truncated: Bool, shouldDeliver: Bool)? =
+  let outcome: (action: KeyboardStateMachine.KeyAction, token: DisplayedSuggestionToken?, truncated: Bool, shouldDeliver: Bool, editorPID: Int32?)? =
     state.locked.withLock { snap in
       guard snap.machine.isAllowedContext, snap.expectedPID > 0 else { return nil }
       let isFrontmost = snap.frontmostPID == snap.expectedPID
@@ -199,43 +204,65 @@ func handleKeyboardEvent(
       switch action {
       case .consumeAndAcceptSuggestion(let index, let text):
         guard snap.tokens.indices.contains(index), snap.tokens[index].text == text else {
-          return (.passThrough, nil, truncatedBefore, false)
+          return (.passThrough, nil, truncatedBefore, false, nil)
         }
         let matchedToken = snap.tokens[index]
+        if snap.usesEditorInput {
+          guard isFrontmost, !isRepeat else {
+            return (.passThrough, nil, truncatedBefore, false, nil)
+          }
+        }
         snap.tokens = []
-        return (action, matchedToken, truncatedBefore, true)
+        return (action, matchedToken, truncatedBefore, true, snap.usesEditorInput ? snap.expectedPID : nil)
       case .consumeAndPreviewTruncated(let index, let text):
         guard snap.tokens.indices.contains(index), snap.tokens[index].text == text else {
-          return (.passThrough, nil, truncatedBefore, false)
+          return (.passThrough, nil, truncatedBefore, false, nil)
         }
         let token = snap.tokens[index]
         snap.tokens = []
-        return (action, token, truncatedBefore, true)
+        return (action, token, truncatedBefore, true, nil)
       case .consumeAndCycleSuggestion(let index, _):
-        guard snap.tokens.indices.contains(index) else { return (.passThrough, nil, truncatedBefore, false) }
+        guard snap.tokens.indices.contains(index) else { return (.passThrough, nil, truncatedBefore, false, nil) }
         let token = snap.tokens[index]
         snap.tokens = []
         snap.machine.isGhostVisible = false
-        return (action, token, true, true)
+        return (action, token, true, true, nil)
       case .consumeAndToggleDetails, .consumeAndRefresh:
-        return (action, nil, truncatedBefore, true)
+        return (action, nil, truncatedBefore, true, nil)
       case .dismissGhostAndPassThrough:
         snap.tokens = []
-        return (action, nil, truncatedBefore, true)
+        return (action, nil, truncatedBefore, true, nil)
       case .passThrough:
         // Only wake MainActor on passthrough keys (Backspace/typing/clicks) if an active ghost/request needs dismissal.
-        return (action, nil, truncatedBefore, hadActiveWork)
+        return (action, nil, truncatedBefore, hadActiveWork, nil)
       }
     }
 
   guard let outcome else { return original }
+  let acceptedKey = outcome.editorPID.map { AcceptedKeyText(processID: $0) }
   if outcome.shouldDeliver {
     let delivery = InterceptedKeyDelivery(
       event: key,
       expectedToken: outcome.token,
-      isGhostTruncated: outcome.truncated
+      isGhostTruncated: outcome.truncated,
+      acceptedKey: acceptedKey
     )
-    Task { @MainActor in state.deliver(delivery) }
+    Task { @MainActor in
+      defer { delivery.acceptedKey?.cancel() }
+      await state.deliver(delivery)
+    }
+  }
+  if let acceptedKey {
+    guard let text = acceptedKey.waitForText(), !IsSecureEventInputEnabled(),
+          state.locked.withLock({ snapshot in
+            snapshot.machine.isAllowedContext && snapshot.usesEditorInput &&
+              snapshot.expectedPID == acceptedKey.processID && snapshot.frontmostPID == acceptedKey.processID
+          }),
+          AcceptedKeyText.apply(text, to: event) else {
+      RuntimeDiagnostics.record("Shortcut", "Edit expired or focus changed before insertion")
+      return nil
+    }
+    return original
   }
   switch outcome.action {
   case .consumeAndAcceptSuggestion, .consumeAndPreviewTruncated, .consumeAndCycleSuggestion,

@@ -285,19 +285,37 @@ import Carbon
     focusedPID > 0 && (workspacePID == -1 || workspacePID == focusedPID) && focusedBundleID == bundleID
   }
 
+  /// Messages exposes the selected bubble as a text area too. Look alongside the
+  /// transcript for the actual editor without reading or focusing the bubble.
+  nonisolated static func messagesPreview<Node>(
+    path: [Node], attribute: (Node, String) -> Any?
+  ) -> Node? {
+    guard let index = path.firstIndex(where: { attribute($0, "AXIdentifier") as? String == "TranscriptCollectionView" }),
+          path.indices.contains(index + 1),
+          let siblings = attribute(path[index + 1], "AXChildren") as? [Node], siblings.count <= 12
+    else { return nil }
+    let entries = siblings.filter { attribute($0, "AXIdentifier") as? String == "MessageEntryView" }
+    guard entries.count == 1, let entry = entries.first,
+          let controls = attribute(entry, "AXChildren") as? [Node], controls.count <= 16 else { return nil }
+    let editors = controls.filter { ["AXTextField", "AXTextArea"].contains(attribute($0, "AXRole") as? String ?? "") }
+    return editors.count == 1 ? editors.first : nil
+  }
+
   // A click can leave focus on the selected thread or on a message action.
   // An empty composer can preview a reply there, but cannot intercept keys.
   private func previewComposer(root: AXUIElement, focused: AXUIElement, path: [AXUIElement],
                                url: String?, bounds: CGRect, bundleID: String, config: AutospeakConfig) -> AXUIElement? {
-    guard let role = Self.attr(focused, "AXRole") as? String,
-          ["AXCheckBox", "AXLink", "AXRow", "AXButton", "AXGroup", "AXCell"].contains(role) else { return nil }
+    guard let role = Self.attr(focused, "AXRole") as? String else { return nil }
+    let isNavigation = ["AXCheckBox", "AXLink", "AXRow", "AXButton", "AXGroup", "AXCell"].contains(role)
     if bundleID.lowercased() == "com.apple.mobilesms" {
-      guard config.enabledApps.contains(.messages),
-            path.contains(where: {
-              ["CKConversationListCollectionView", "TranscriptCollectionView"].contains(Self.attr($0, "AXIdentifier") as? String ?? "")
-            }) else { return nil }
+      let isBubble = role == "AXTextArea" && Self.attr(focused, "AXIdentifier") as? String == "CKBalloonTextView"
+      guard config.enabledApps.contains(.messages), isNavigation || isBubble else { return nil }
+      if let editor = Self.messagesPreview(path: path, attribute: Self.attr) { return editor }
+      guard isNavigation, path.contains(where: {
+        Self.attr($0, "AXIdentifier") as? String == "CKConversationListCollectionView"
+      }) else { return nil }
     } else {
-      guard let url, let origin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: url),
+      guard isNavigation, let url, let origin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: url),
             origin.segments.count >= 3,
             (config.enabledApps.contains(.instagram) && ["instagram.com", "www.instagram.com"].contains(origin.host)
              && origin.segments.prefix(2) == ["direct", "t"]) ||
@@ -464,6 +482,9 @@ import Carbon
       field = preview
       docResult = document
     }
+    if lowerID == "com.apple.mobilesms", docResult.path.contains(where: {
+      Self.attr($0, "AXIdentifier") as? String == "TranscriptCollectionView"
+    }) { return nil }
     guard let box = frame(field) else { return nil }
     let hasKeyboardFocus = CFEqual(field, focused)
 

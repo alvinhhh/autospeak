@@ -39,6 +39,11 @@ import Foundation
 
     public var isBusy: Bool { isCapturing || isGenerating || isInserting }
 
+    /// These rich text editors need the user's accepting key to deliver an input event.
+    public var usesEditorInput: Bool {
+        (activeApp == .instagram || activeApp == .discord) && activeSnapshot?.axRole == "AXTextArea"
+    }
+
     public var activeGhostText: String? {
         guard isGhostVisible, !isBusy,
               bundleGenerationID == currentGenerationID,
@@ -111,6 +116,7 @@ import Foundation
     private let privacy = PrivacyGuard()
     private var detector = ChangeDetector()
     private var history = ConversationHistory()
+    private var verifyCurrentPage: (@Sendable () async -> Bool)?
     private var dismissedFingerprint: String?
     private var isInserting = false
     private var consecutiveFailures = 0
@@ -144,6 +150,7 @@ import Foundation
     }
 
     private func revokeCurrentBundle() {
+        verifyCurrentPage = nil
         currentBundle = nil
         bundleGenerationID = 0
         bundleTranscriptFingerprint = nil
@@ -286,7 +293,14 @@ import Foundation
             detector.restartDebounce()
             revokeCurrentBundle()
         }
+        verifyCurrentPage = capture.page?.verifyUnchanged
         return hash
+    }
+
+    private func samePage(as generation: UInt64) async -> Bool {
+        guard bundleGenerationID == generation, currentBundle != nil, history.canReusePage(at: clock()),
+              let verifyCurrentPage, await verifyCurrentPage() else { return false }
+        return generation == detector.generationID && !Task.isCancelled && history.canReusePage(at: clock())
     }
 
     private func runOperation(_ mode: SuggestionRequestMode, force: Bool, prompt: String? = nil) async {
@@ -328,6 +342,18 @@ import Foundation
         var generation = detector.generationID
         var dispatchedHash: String?
         do {
+            try Task.checkCancellation()
+            if !force, await samePage(as: generation) {
+                isCapturing = false
+                activeOperationTask = nil
+                guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
+                    clearMemory()
+                    return
+                }
+                awaitingDebounce = false
+                updateStatus()
+                return
+            }
             try Task.checkCancellation()
             let png = mode != .ambientGhost && config.attachScreenshotForDetails
             let needsImage = png || (latestComposerPatch == nil && !cachedBundles.isEmpty && snapshot.isEmpty)
@@ -437,7 +463,8 @@ import Foundation
                 screenshotPNGData: png ? capture.screenshotPNGData : nil
             )
             RuntimeDiagnostics.record("Coordinator", "Generating suggestions")
-            detector.markRequestStarted(now: clock())
+            let startedAt = clock()
+            detector.markRequestStarted(now: startedAt)
             requestCount += 1
             isGenerating = true
             status = .generating(app)
@@ -472,7 +499,8 @@ import Foundation
                 return
             }
             if let dispatchedHash {
-                detector.markRequestDispatched(transcriptHash: dispatchedHash, now: clock())
+                // The model's runtime already counts toward the minimum interval.
+                detector.markRequestDispatched(transcriptHash: dispatchedHash, now: startedAt)
             }
             if mode == .ambientGhost && snapshot.draft == nil {
                 storeCachedBundle(bundle, for: cacheKey)
@@ -533,7 +561,7 @@ import Foundation
     }
 
     @discardableResult
-    public func acceptDisplayedSuggestion(_ token: DisplayedSuggestionToken) async -> Bool {
+    public func acceptDisplayedSuggestion(_ token: DisplayedSuggestionToken, via edit: (any TextInserting)? = nil) async -> Bool {
         guard !isBusy,
               token.generationID == currentGenerationID,
               token.generationID == bundleGenerationID,
@@ -549,6 +577,11 @@ import Foundation
         guard matchesBundle || matchesPreview else { return false }
         isInserting = true
         defer { isInserting = false }
+        if await samePage(as: token.generationID) {
+            guard matchesLiveFocus(snapshot, requireInlineTarget: true) else { return false }
+            return await insert(token.text, into: snapshot, via: edit ?? inserter)
+        }
+        guard token.generationID == currentGenerationID, !Task.isCancelled else { return false }
         do {
             let fresh = try await capturer.recheckText(for: snapshot)
             guard token.generationID == currentGenerationID, matchesLiveFocus(snapshot, requireInlineTarget: true) else { return false }
@@ -566,7 +599,7 @@ import Foundation
             }
             return false
         }
-        return await insert(token.text, into: snapshot)
+        return await insert(token.text, into: snapshot, via: edit ?? inserter)
     }
 
     public func acceptSuggestion(at index: Int) async {
@@ -574,12 +607,27 @@ import Foundation
         _ = await acceptDisplayedSuggestion(token)
     }
 
+    /// Clicking in the panel can't supply a key event. Put the selected row back
+    /// into the composer for a normal, fully verified Tab acceptance.
+    public func previewInline(_ token: DisplayedSuggestionToken, at index: Int) {
+        guard isDetailsOpen, usesEditorInput, displayedToken(forSuggestionAt: index) == token,
+              let snapshot = activeSnapshot, matchesLiveFocus(snapshot, requireInlineTarget: true)
+        else { return }
+        selectedSuggestionIndex = index
+        pendingManualCopyReply = nil
+        previewedTruncatedSuggestion = nil
+        lastErrorMessage = nil
+        isDetailsOpen = false
+        isGhostVisible = true
+        updateStatus()
+    }
+
     @discardableResult
-    private func insert(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
+    private func insert(_ text: String, into snapshot: FocusedComposerSnapshot, via edit: any TextInserting) async -> Bool {
         guard snapshot.canSuggestInline, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        // Hide ghost immediately while attempting strictly element-bound AX insertion, preserving the reply for recovery if unsupported.
+        // Preserve the exact displayed text if this editor does not confirm the edit.
         isGhostVisible = false
-        let ok = await inserter.insertText(text, into: snapshot)
+        let ok = await edit.insertText(text, into: snapshot)
         guard activeSnapshot?.focusToken == snapshot.focusToken,
               matchesLiveFocus(snapshot, requireInlineTarget: false)
         else { return ok }
@@ -587,11 +635,10 @@ import Foundation
             dismiss()
             return true
         }
-        // Preserve the reply and open Details with a one-click Copy banner instead of silently losing the reply!
         pendingManualCopyReply = text
         isDetailsOpen = true
-        lastErrorMessage = "Direct insertion isn't supported by this composer — use Copy below."
-        status = .error("Direct insertion unsupported — use Copy in Details")
+        lastErrorMessage = "Couldn’t confirm the edit. Check the textbox before pasting."
+        status = .error("Check the draft or copy the suggestion in More Details")
         return false
     }
 
@@ -615,29 +662,27 @@ import Foundation
     public func handleKeyEvent(
         _ event: KeyboardStateMachine.KeyEvent,
         expectedToken: DisplayedSuggestionToken? = nil,
-        isGhostTruncated: Bool = false
+        isGhostTruncated: Bool = false,
+        via edit: (any TextInserting)? = nil
     ) async -> KeyboardStateMachine.KeyAction {
         if case .tab = event, let expectedToken {
             if isCapturing && isGhostVisible { await activeOperationTask?.value }
-            guard isGhostVisible, currentDisplayedTokens.contains(expectedToken),
-                  let snapshot = activeSnapshot, matchesLiveFocus(snapshot, requireInlineTarget: true)
-            else { return .passThrough }
+            guard isGhostVisible, currentDisplayedTokens.contains(expectedToken) else { return .passThrough }
         }
         let action = keyAction(for: event, isGhostTruncated: isGhostTruncated)
         switch action {
         case .consumeAndAcceptSuggestion(let index, let text):
             if let expectedToken {
-                guard expectedToken.text == text else { return .passThrough }
-                _ = await acceptDisplayedSuggestion(expectedToken)
+                guard expectedToken.text == text, displayedToken(forSuggestionAt: index) == expectedToken else { return .passThrough }
+                _ = await acceptDisplayedSuggestion(expectedToken, via: edit)
             } else if let token = displayedToken(forSuggestionAt: index), token.text == text {
-                _ = await acceptDisplayedSuggestion(token)
+                _ = await acceptDisplayedSuggestion(token, via: edit)
             }
         case .consumeAndPreviewTruncated(let index, let text):
-            // Validate expectedToken when provided so preview always matches the exact displayed row.
+            guard let snapshot = activeSnapshot, matchesLiveFocus(snapshot, requireInlineTarget: true)
+            else { return .passThrough }
             if let expectedToken {
-                guard expectedToken.generationID == bundleGenerationID,
-                      expectedToken.focusToken == activeSnapshot?.focusToken,
-                      expectedToken.text == text
+                guard displayedToken(forSuggestionAt: index) == expectedToken, expectedToken.text == text
                 else { return .passThrough }
             }
             if let suggestions = currentBundle?.suggestions, suggestions.indices.contains(index), suggestions[index].text == text {
@@ -649,6 +694,8 @@ import Foundation
             isDetailsOpen = true
             updateStatus()
         case .consumeAndCycleSuggestion(let index, _):
+            guard let snapshot = activeSnapshot, matchesLiveFocus(snapshot, requireInlineTarget: true)
+            else { return .passThrough }
             if let expectedToken, displayedToken(forSuggestionAt: index) != expectedToken { return .passThrough }
             selectedSuggestionIndex = index
             updateStatus()

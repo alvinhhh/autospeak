@@ -1,5 +1,6 @@
 import ApplicationServices
 import AutospeakCore
+import CryptoKit
 import Foundation
 
 /// Immutable references to the ancestry already verified by AccessibilityTracker.
@@ -61,7 +62,43 @@ private struct Node {
   }
 }
 
-struct ConversationReader {
+/// Compare the actual message list, including edits that preserve all row IDs.
+/// Only the list's own range is requested. A document range could include other chats.
+private struct TranscriptRevision: @unchecked Sendable {
+  let element: AXUIElement
+  let children: [AXUIElement]
+  let digest: SHA256.Digest
+
+  private static func content(_ list: AXUIElement) -> String? {
+    var range: CFTypeRef?
+    var value: CFTypeRef?
+    guard !Task.isCancelled,
+          AXUIElementCopyParameterizedAttributeValue(list, "AXTextMarkerRangeForUIElement" as CFString,
+                                                      list, &range) == .success,
+          let range, CFGetTypeID(range) == AXTextMarkerRangeGetTypeID(),
+          AXUIElementCopyParameterizedAttributeValue(list, "AXStringForTextMarkerRange" as CFString,
+                                                      range, &value) == .success,
+          let string = value as? String, !string.isEmpty, string.utf8.count <= 2_097_152 else { return nil }
+    return string
+  }
+
+  init?(_ list: Node, messages: [ChatMessage]) {
+    guard let text = Self.content(list.element),
+          ConversationReader.coversMessages(text, messages: messages) else { return nil }
+    element = list.element
+    children = list.children
+    digest = SHA256.hash(data: Data(text.utf8))
+  }
+
+  func matches(_ list: Node) -> Bool {
+    guard CFEqual(element, list.element), children.count == list.children.count,
+          zip(children, list.children).allSatisfy({ CFEqual($0, $1) }),
+          let text = Self.content(list.element) else { return false }
+    return SHA256.hash(data: Data(text.utf8)) == digest
+  }
+}
+
+struct ConversationReader: Sendable {
   private let anchor: ConversationAnchor
   private let snapshot: FocusedComposerSnapshot
   private let dates: MessageTimestamps
@@ -172,6 +209,36 @@ struct ConversationReader {
     return nil
   }
 
+  // Chromium joins nested text nodes without consistently inserting a space.
+  // For coverage only, ignore whitespace. The comparison digest uses the original UTF-8.
+  static func coversMessages(_ text: String, messages: [ChatMessage]) -> Bool {
+    guard !messages.isEmpty else { return false }
+    let content = text.filter { !$0.isWhitespace }
+    var start = content.startIndex
+    for message in messages {
+      let value = message.text.filter { !$0.isWhitespace }
+      guard !Task.isCancelled, !value.isEmpty,
+            let match = content.range(of: value, options: .literal, range: start..<content.endIndex)
+      else { return false }
+      start = match.upperBound
+    }
+    return true
+  }
+
+  private func webPage(_ rows: [ChatMessage], list: Node) -> ConversationPage {
+    let capped = list.children.count > limit
+    guard !capped, rows.count >= 12, anchor.settings.window > 0,
+          rows.allSatisfy({ $0.sentAt != nil }),
+          let revision = TranscriptRevision(list, messages: rows) else {
+      return ConversationPage(messages: rows, reachedReadLimit: capped)
+    }
+    return ConversationPage(messages: rows) { [self, revision] in
+      guard !Task.isCancelled, CGPreflightScreenCaptureAccess(),
+            let current = transcriptPane(discord: anchor.app == .discord) else { return false }
+      return revision.matches(current)
+    }
+  }
+
   private func discord() -> ConversationRead {
     guard let raw = snapshot.browserURL, let origin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: raw),
           origin.host == "discord.com" || origin.host.hasSuffix(".discord.com"),
@@ -181,6 +248,9 @@ struct ConversationReader {
     var rows: [ChatMessage] = []
     var author = ChatMessage.Author.unknown
     var matched = false
+    var previous: (node: Node, id: String, sentAt: Date, visible: Bool)?
+    var candidates: [(node: Node, id: String, sentAt: Date, visible: Bool)] = []
+    let cutoff = dates.now.addingTimeInterval(-anchor.settings.window)
     for element in list.children.suffix(limit) {
       if Task.isCancelled { return unavailable }
       let row = Node(element)
@@ -188,7 +258,18 @@ struct ConversationReader {
       matched = true
       let visible = row.frame.height > 1 && row.frame.intersects(list.frame)
       if anchor.settings.window == 0 && !visible { continue }
-      if anchor.settings.window > 0 && info.sentAt < dates.now.addingTimeInterval(-anchor.settings.window) { continue }
+      if anchor.settings.window > 0 && info.sentAt < cutoff {
+        previous = (row, info.id, info.sentAt, visible)
+        continue
+      }
+      // Keep a preceding label for split sensitive values. The history filter
+      // removes this out-of-window row after cross-message redaction.
+      if let previous, candidates.isEmpty { candidates.append(previous) }
+      candidates.append((row, info.id, info.sentAt, visible))
+    }
+    for info in candidates {
+      if Task.isCancelled { return unavailable }
+      let row = info.node
       guard let article = row.children.lazy.map(Node.init).first(where: { $0.subrole == "AXDocumentArticle" }) else { continue }
       var value = ""
       for child in article.children.prefix(15) {
@@ -205,13 +286,13 @@ struct ConversationReader {
         }
       }
       guard !value.isEmpty else { continue }
-      rows.append(ChatMessage(value, author: author, sentAt: info.sentAt, id: info.id, visible: visible))
+      rows.append(ChatMessage(value, author: author, sentAt: info.sentAt, id: info.id, visible: info.visible))
     }
     // A pending route transition must never fall back to a screenshot of the previous channel.
     if !matched && list.children.suffix(12).contains(where: { Node($0).identifier.hasPrefix("chat-messages-") }) {
       return ConversationRead(page: .init(messages: []), pane: nil)
     }
-    return ConversationRead(page: matched ? .init(messages: rows, reachedReadLimit: list.children.count > limit) : nil,
+    return ConversationRead(page: matched ? webPage(rows, list: list) : nil,
                             pane: list.frame)
   }
 
@@ -235,7 +316,7 @@ struct ConversationReader {
       let author: ChatMessage.Author = article.frame.midX > list.frame.midX ? .me : .other
       rows.append(ChatMessage(value, author: author, sentAt: groupTime, visible: visible))
     }
-    return ConversationRead(page: rows.isEmpty ? nil : .init(messages: rows, reachedReadLimit: list.children.count > limit),
+    return ConversationRead(page: rows.isEmpty ? nil : webPage(rows, list: list),
                             pane: list.frame)
   }
 }

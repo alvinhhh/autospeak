@@ -3,12 +3,18 @@ import AutospeakCore
 
 let args = Array(CommandLine.arguments.dropFirst())
 if args.first == "--simulate-render", args.count == 2 {
-  do {
-    try await VisualSimulationHarness.run(URL(fileURLWithPath: args[1], isDirectory: true))
-  } catch {
-    FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
-    exit(1)
+  let directory = URL(fileURLWithPath: args[1], isDirectory: true)
+  // Keep the app entry point synchronous. Only the visual check needs an async task.
+  Task { @MainActor in
+    do {
+      try await VisualSimulationHarness.run(directory)
+      exit(0)
+    } catch {
+      FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+      exit(1)
+    }
   }
+  dispatchMain()
 } else if args.isEmpty || args == ["--simulate-live"] || args == ["--request-permissions"]
             || args == ["--settings"] || args == ["--simulate-live", "--settings"] {
   let app = NSApplication.shared

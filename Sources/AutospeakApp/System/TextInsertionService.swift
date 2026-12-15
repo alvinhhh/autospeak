@@ -2,15 +2,16 @@ import AppKit
 import AutospeakCore
 import Carbon
 
-/// Performs strictly element-bound Accessibility insertion into the exact verified `AXUIElement`.
-/// NEVER touches `NSPasteboard.general`, NEVER posts process-wide `CGEvent`s (`postToPid`), and NEVER sends Return/Enter.
-/// If a composer does not support element-bound AX writing, returns `false` so Details preserves the reply for explicit user Copy.
+/// Recheck the focused field immediately before an edit and verify its value afterward.
+/// No synthetic keystrokes, clipboard changes or send actions.
 @MainActor
 final class TextInsertionService: TextInserting {
   private weak var tracker: AccessibilityTracker?
+  private let acceptedKey: AcceptedKeyText?
   private var isInserting = false
 
-  init(tracker: AccessibilityTracker) {
+  init(tracker: AccessibilityTracker, acceptedKey: AcceptedKeyText? = nil) {
+    self.acceptedKey = acceptedKey
     self.tracker = tracker
   }
 
@@ -29,15 +30,17 @@ final class TextInsertionService: TextInserting {
           let field = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: true)
     else { return false }
 
-    // Never write kAXValueAttribute directly onto Electron/Chromium contenteditable AXTextAreas (e.g., Discord Slate.js),
-    // which can desync the editor's internal model and break Backspace; use kAXSelectedTextAttribute there instead.
+    // Direct AXValue changes can leave a web editor's document out of sync with
+    // its internal model. Prefer the accepting key's original input path.
     let expected = (snapshot.draft ?? "") + clean
     let strategies: [String] = snapshot.axRole == "AXTextArea" || snapshot.browserURL != nil
       ? [kAXSelectedTextAttribute]
       : [kAXValueAttribute, kAXSelectedTextAttribute]
     for key in strategies {
-      guard let verified = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: true),
-            CFEqual(verified, field) else { return false }
+      if key != strategies.first {
+        guard let verified = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: true),
+              CFEqual(verified, field) else { return false }
+      }
       let selection = AccessibilityTracker.selection(field)
       if let draft = snapshot.draft {
         guard let selection, let live = AccessibilityTracker.attr(field, "AXValue") as? String,
@@ -46,8 +49,14 @@ final class TextInsertionService: TextInserting {
       } else if let selection, selection.length != 0 {
         return false
       }
-      let insertion = key == kAXSelectedTextAttribute ? clean : expected
-      guard AXUIElementSetAttributeValue(field, key as CFString, insertion as CFString) == .success else { continue }
+      if let acceptedKey {
+        guard snapshot.axRole == "AXTextArea", key == kAXSelectedTextAttribute,
+              let selection, selection.length == 0,
+              acceptedKey.authorize(clean, processID: snapshot.processID) else { return false }
+      } else {
+        let insertion = key == kAXSelectedTextAttribute ? clean : expected
+        guard AXUIElementSetAttributeValue(field, key as CFString, insertion as CFString) == .success else { continue }
+      }
       do { try await Task.sleep(for: .milliseconds(100)) } catch { return false }
       guard let live = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: false),
             CFEqual(live, field) else { return false }

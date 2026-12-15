@@ -3,6 +3,17 @@ import AutospeakCore
 @testable import AutospeakApp
 
 final class ConversationReaderTests: XCTestCase {
+  func testFastVerificationRequiresEveryMessageInOrderIncludingRepeats() {
+    let rows = [ChatMessage("can we meet?"), ChatMessage("yes"), ChatMessage("yes"), ChatMessage("📚 tomorrow")]
+    XCTAssertTrue(ConversationReader.coversMessages("A 8:41 can we meet?B yes A yes B 📚tomorrow", messages: rows))
+    for other in ["", "can we meet? yes 📚tomorrow", "can we meet? yes yes 📚today",
+                  "can we meet? yes 📚tomorrow yes", "can we Meet? yes yes 📚tomorrow"] {
+      XCTAssertFalse(ConversationReader.coversMessages(other, messages: rows))
+    }
+    XCTAssertFalse(ConversationReader.coversMessages("metadata", messages: []))
+    XCTAssertFalse(ConversationReader.coversMessages("metadata", messages: [ChatMessage("  ")]))
+  }
+
   func testChannelAndSnowflakeMustAgree() throws {
     let milliseconds: UInt64 = 1_800_000_000_000
     let id = String(((milliseconds - 1_420_070_400_000) << 22) + 15)

@@ -40,10 +40,15 @@ public struct ChatMessage: Equatable, Sendable {
 public struct ConversationPage: Sendable {
     public let messages: [ChatMessage]
     public let reachedReadLimit: Bool
+    /// Recheck the same transcript without exposing or retaining the original page text.
+    /// A false result always requires a new read.
+    public let verifyUnchanged: (@Sendable () async -> Bool)?
 
-    public init(messages: [ChatMessage], reachedReadLimit: Bool = false) {
+    public init(messages: [ChatMessage], reachedReadLimit: Bool = false,
+                verifyUnchanged: (@Sendable () async -> Bool)? = nil) {
         self.messages = messages
         self.reachedReadLimit = reachedReadLimit
+        self.verifyUnchanged = verifyUnchanged
     }
 }
 
@@ -78,7 +83,12 @@ struct ConversationHistory {
     private var rows: [Row] = []
     private var identity: String?
     private var lastScreenText: (hash: String, firstSeen: Date)?
+    private var verifiedInterval: ClosedRange<Date>?
     private let privacy = PrivacyGuard()
+
+    func canReusePage(at date: Date) -> Bool {
+        verifiedInterval?.contains(date) == true
+    }
 
     mutating func read(
         _ capture: CapturedWindowContext, identity key: String,
@@ -91,6 +101,7 @@ struct ConversationHistory {
         let onlyVisible = settings.window == 0
         let cutoff = now.addingTimeInterval(-settings.window)
         let limit = settings.characterLimit
+        verifiedInterval = nil
         guard let page = capture.page else {
             rows.removeAll()
             let raw = privacy.redactSensitivePatterns(in: capture.transcript).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -161,6 +172,12 @@ struct ConversationHistory {
         }
         rows = Array((prefix + incoming).suffix(Self.rowLimit))
         let eligible = rows.filter { onlyVisible || ($0.sentAt ?? $0.firstSeen) >= cutoff }
+        if !onlyVisible, page.verifyUnchanged != nil,
+           pageRows.allSatisfy({ $0.sentAt.map { $0 <= now.addingTimeInterval(60) } == true }),
+           let oldest = eligible.compactMap(\.sentAt).min() {
+            // An unchanged page can still age out of the requested interval.
+            verifiedInterval = now...max(now, oldest.addingTimeInterval(settings.window))
+        }
         var participants: [String: Int] = [:]
         var parts: [String] = []
         var left = limit

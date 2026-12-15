@@ -10,6 +10,7 @@ import SwiftUI
   init(_ c: AutospeakCoordinator) {
     panel.title = "More Details (⌥D)"
     panel.level = .floating
+    panel.becomesKeyOnlyIfNeeded = true
     panel.hidesOnDeactivate = false
     panel.isReleasedWhenClosed = false
     panel.contentView = NSHostingView(rootView: DetailsView(c: c))
@@ -91,12 +92,19 @@ private struct DetailsView: View {
                     focusToken: snap.focusToken
                   )
                 }
-                Button("Insert Full Reply") {
-                  if let previewToken {
-                    Task { _ = await c.acceptDisplayedSuggestion(previewToken) }
+                if c.usesEditorInput {
+                  if previewToken != nil, c.selectedSuggestionIndex < 5 {
+                    Text("Press \(c.selectedSuggestionIndex + 1) in the chat to insert.")
+                      .font(.caption).foregroundStyle(.secondary)
                   }
+                } else {
+                  Button("Insert Full Reply") {
+                    if let previewToken {
+                      Task { _ = await c.acceptDisplayedSuggestion(previewToken) }
+                    }
+                  }
+                  .disabled(previewToken == nil)
                 }
-                .disabled(previewToken == nil)
                 Button("Copy") {
                   NSPasteboard.general.clearContents()
                   NSPasteboard.general.setString(preview.text, forType: .string)
@@ -127,7 +135,11 @@ private struct DetailsView: View {
               HStack(spacing: 6) {
                 Button {
                   if let token {
-                    Task { _ = await c.acceptDisplayedSuggestion(token) }
+                    if c.usesEditorInput {
+                      c.previewInline(token, at: i)
+                    } else {
+                      Task { _ = await c.acceptDisplayedSuggestion(token) }
+                    }
                   }
                 } label: {
                   HStack {
@@ -138,6 +150,7 @@ private struct DetailsView: View {
                   }
                 }
                 .disabled(c.isBusy || token == nil)
+                .help(c.usesEditorInput ? "Show in the textbox" : "Insert into the textbox")
                 Button {
                   NSPasteboard.general.clearContents()
                   NSPasteboard.general.setString(s.text, forType: .string)
@@ -159,7 +172,10 @@ private struct DetailsView: View {
           Task { await c.submitSteeringPrompt(input) }
         }.disabled(c.isBusy || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       }
-      Text("Choose a suggestion to insert it as a draft.").font(.caption).foregroundStyle(.secondary)
+      if c.usesEditorInput && c.currentBundle?.suggestions.isEmpty == false {
+        Text("Press a reply’s number in the chat to insert it, or click the reply to preview it inline.")
+          .font(.caption).foregroundStyle(.secondary)
+      }
     }
     .padding()
     .background(.regularMaterial)

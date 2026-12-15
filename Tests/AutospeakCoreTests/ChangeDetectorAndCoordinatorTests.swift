@@ -7,6 +7,7 @@ import XCTest
     var inserts: [String] = []
     var captures: [Bool] = []
     var transcriptToReturn = "OTP: 123456"
+    var page: ConversationPage?
     var shouldFailNextCapture = false
     var shouldFailNextInsert = false
     var onRequest: (() -> Void)?
@@ -33,7 +34,7 @@ import XCTest
             shouldFailNextCapture = false
             throw AutospeakError.captureUnavailable("Simulated capture failure")
         }
-        return .init(transcript: transcriptToReturn, screenshotPNGData: Data([1]))
+        return .init(transcript: transcriptToReturn, page: page, screenshotPNGData: Data([1]))
     }
 
     func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
@@ -48,6 +49,82 @@ import XCTest
 }
 
 final class ChangeDetectorAndCoordinatorTests: XCTestCase {
+    @MainActor func testPageVerificationReusesStableRowsButRejectsEditsAndExpiredHistoryOnTab() async throws {
+        for condition in ["unchanged", "edited", "expired", "changed focus"] {
+            let chat = ChatFixture()
+            let snapshot = composerFixture("com.google.Chrome", url: "https://www.instagram.com/direct/t/123/",
+                                           placeholder: "Message…")
+            let now = Date(timeIntervalSince1970: 10_000)
+            let time = OSAllocatedUnfairLock(initialState: now)
+            let checks = OSAllocatedUnfairLock(initialState: 0)
+            let sameRows = OSAllocatedUnfairLock(initialState: true)
+            chat.page = .init(messages: [.init("today?", sentAt: now)]) {
+                checks.withLock { $0 += 1 }
+                return sameRows.withLock { $0 }
+            }
+            var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+            config.conversation.historyMinutes = 1
+            let coordinator = AutospeakCoordinator(config: config, backend: chat, capturer: chat,
+                                                   inserter: chat, clock: { time.withLock { $0 } })
+            await coordinator.handleFocusUpdate(snapshot)
+            await coordinator.pollCaptureIfNeeded()
+            let token = try XCTUnwrap(coordinator.activeDisplayedToken)
+            let count = chat.captures.count
+            await coordinator.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.captures.count, count)
+            XCTAssertEqual(checks.withLock { $0 }, 1)
+            switch condition {
+            case "edited":
+                sameRows.withLock { $0 = false }
+                chat.page = .init(messages: [.init("tomorrow?", sentAt: now)])
+            case "expired":
+                time.withLock { $0 = now.addingTimeInterval(61) }
+            case "changed focus":
+                coordinator.focusRevalidator = { checks.withLock { $0 } == 1 ? snapshot : nil }
+            default: break
+            }
+            await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
+            XCTAssertEqual(chat.requests.count, 1)
+            XCTAssertEqual(chat.inserts, condition == "unchanged" ? [token.text] : [])
+            XCTAssertEqual(chat.captures.count, count + (["edited", "expired"].contains(condition) ? 1 : 0))
+            XCTAssertEqual(checks.withLock { $0 }, condition == "expired" ? 1 : 2)
+        }
+    }
+
+    @MainActor func testWebDetailsPreviewDoesNotEditUntilTheUserChoosesAnExactRow() async throws {
+        for (id, url) in [("com.hnc.Discord", "https://discord.com/channels/@me/123"),
+                          ("com.google.Chrome", "https://www.instagram.com/direct/t/123/")] {
+            let chat = ChatFixture()
+            let snapshot = composerFixture(id, url: url, placeholder: "Message…")
+            let coordinator = AutospeakCoordinator(config: .init(debounceSeconds: 0, minimumRequestIntervalSeconds: 0),
+                                                   backend: chat, capturer: chat, inserter: chat)
+            await coordinator.handleFocusUpdate(snapshot)
+            await coordinator.handleKeyEvent(.keyD(modifiers: .option))
+            XCTAssertTrue(coordinator.usesEditorInput)
+            let first = try XCTUnwrap(coordinator.displayedToken(forSuggestionAt: 0))
+            let second = try XCTUnwrap(coordinator.displayedToken(forSuggestionAt: 1))
+            coordinator.previewInline(first, at: 1)
+            XCTAssertTrue(coordinator.isDetailsOpen)
+            coordinator.focusRevalidator = { nil }
+            coordinator.previewInline(second, at: 1)
+            XCTAssertTrue(coordinator.isDetailsOpen)
+            coordinator.focusRevalidator = { snapshot }
+            coordinator.previewInline(second, at: 1)
+            XCTAssertFalse(coordinator.isDetailsOpen)
+            XCTAssertEqual(coordinator.activeGhostText, second.text)
+            await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: first)
+            XCTAssertTrue(chat.inserts.isEmpty)
+            await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: second, isGhostTruncated: true)
+            XCTAssertTrue(chat.inserts.isEmpty)
+            XCTAssertEqual(coordinator.previewedTruncatedSuggestion?.id, second.suggestionID)
+            let keyEditor = ChatFixture()
+            await coordinator.handleKeyEvent(.numberKey(2, modifiers: []), expectedToken: second, via: keyEditor)
+            XCTAssertEqual(keyEditor.inserts, [second.text])
+            XCTAssertTrue(chat.inserts.isEmpty)
+            XCTAssertEqual(chat.requests.count, 1)
+        }
+    }
+
     @MainActor func testNewMessageWhileGeneratingDoesNotFlashObsoleteReply() async {
         let chat = ChatFixture()
         chat.transcriptToReturn = "Where is the park?"
@@ -68,6 +145,35 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         await coordinator.pollCaptureIfNeeded()
         XCTAssertEqual(chat.requests.last?.ocrTranscript, chat.transcriptToReturn)
         XCTAssertNotNil(coordinator.activeGhostText)
+    }
+
+    @MainActor func testSlowReplyDoesNotAddAnotherCooldownBeforeFollowingANewDraft() async {
+        let chat = ChatFixture()
+        let time = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 100))
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 3)
+        config.conversation.continueWhileTyping = true
+        let coordinator = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat,
+                                               clock: { time.withLock { $0 } })
+        let id = UUID()
+        await coordinator.handleFocusUpdate(draftSnapshot(nil, id: id))
+        chat.onRequest = {}
+        let initial = Task { await coordinator.pollCaptureIfNeeded() }
+        while chat.suspended == nil { await Task.yield() }
+        time.withLock { $0.addTimeInterval(5) }
+        chat.onRequest = nil
+        chat.suspended?.resume()
+        await initial.value
+        chat.modelReply = "would next weekend work?"
+        await coordinator.handleFocusUpdate(draftSnapshot("would next", id: id))
+        await coordinator.pollCaptureIfNeeded()
+        XCTAssertEqual(coordinator.activeGhostText, " weekend work?")
+        XCTAssertEqual(chat.requests.count, 2)
+        await coordinator.handleFocusUpdate(draftSnapshot("actually", id: id))
+        await coordinator.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 2)
+        time.withLock { $0.addTimeInterval(3) }
+        await coordinator.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 3)
     }
 
     @MainActor func testMessageChangedBeforeTabRevokesEvenWhenBetweenPolls() async throws {
