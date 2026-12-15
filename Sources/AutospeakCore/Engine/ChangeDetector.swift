@@ -17,6 +17,7 @@ public struct ChangeDetector: Sendable {
     private var dispatched: [String: [String]] = [:]
     private var conversationOrder: [String] = []
     private var lastDispatch: Date?
+    private(set) var readyAt: Date = .distantPast
 
     public init() {}
 
@@ -44,21 +45,53 @@ public struct ChangeDetector: Sendable {
             invalidate()
         }
         let normalized = Self.normalizedTranscript(rawTranscript)
-        guard !normalized.isEmpty else { candidate = ""; return .waiting }
+        guard !normalized.isEmpty else { candidate = ""; readyAt = .distantFuture; return .waiting }
         if normalized != candidate && !(candidate.count >= 12 && Self.oneEdit(candidate, normalized)) {
             candidate = normalized
             since = now
         }
-        let hash = Self.fingerprint(candidate)
+        return decision(hash: Self.fingerprint(candidate), key: hashedKey, now: now, config: config)
+    }
+
+    /// Accessibility text and drafts have exact boundaries, so even a one-character edit matters.
+    mutating func evaluateFingerprint(_ hash: String, conversationKey: String, now: Date, config: AutospeakConfig) -> ChangeDecision {
+        let hashedKey = Self.fingerprint(conversationKey)
+        if keyHash != hashedKey { onConversationChanged(conversationKey) }
+        if candidate != hash {
+            candidate = hash
+            since = now
+        }
+        return decision(hash: hash, key: hashedKey, now: now, config: config)
+    }
+
+    /// Begin the pause at the edit, not after rereading the entire page.
+    /// A different transcript hash on the next read starts a new pause.
+    mutating func beginDraft(_ hash: String, now: Date, config: AutospeakConfig) {
+        candidate = hash
+        since = now
+        readyAt = earliestRequest(config)
+    }
+
+    private func earliestRequest(_ config: AutospeakConfig) -> Date {
+        max(since.addingTimeInterval(config.debounceSeconds),
+            lastDispatch?.addingTimeInterval(config.minimumRequestIntervalSeconds) ?? .distantPast)
+    }
+
+    private mutating func decision(hash: String, key hashedKey: String, now: Date, config: AutospeakConfig) -> ChangeDecision {
         guard dispatched[hashedKey]?.contains(hash) != true else { return .unchanged }
-        guard now.timeIntervalSince(since) >= config.debounceSeconds,
-              lastDispatch.map({ now.timeIntervalSince($0) >= config.minimumRequestIntervalSeconds }) ?? true else { return .waiting }
+        readyAt = earliestRequest(config)
+        guard now >= readyAt else { return .waiting }
         invalidate()
         return .trigger(transcriptHash: hash)
     }
 
     mutating func restartDebounce() {
         candidate = ""
+    }
+
+    mutating func forgetCandidate(conversationKey: String, isScreenText: Bool) {
+        forgetDispatched(conversationKey: conversationKey,
+                         transcriptHash: isScreenText ? Self.fingerprint(candidate) : candidate)
     }
 
     static func normalizedTranscript(_ text: String) -> String {

@@ -12,8 +12,16 @@ final class ConversationHistoryTests: XCTestCase {
         var loaded = try JSONDecoder().decode(AutospeakConfig.self, from: data)
         XCTAssertEqual(legacy, loaded)
         XCTAssertFalse(loaded.conversation.continueWhileTyping)
+        XCTAssertTrue(loaded.conversation.matchMyStyle)
+        XCTAssertTrue(loaded.conversation.instantSuggestions)
+        XCTAssertEqual(loaded.conversation.emptyEditorDelay, 0.15)
+        XCTAssertTrue(loaded.conversation.discordDisplayNames.isEmpty)
         XCTAssertEqual(loaded.conversation.window, 86_400)
         loaded.conversation.historyMinutes = 27
+        loaded.conversation.matchMyStyle = false
+        loaded.conversation.instantSuggestions = false
+        loaded.conversation.emptyEditorDelay = 0.8
+        loaded.conversation.discordDisplayNames = ["Example"]
         loaded.conversation.continueWhileTyping = true
         loaded.conversation.automaticSuggestions = false
         loaded.conversation.refreshSeconds = 5
@@ -21,6 +29,10 @@ final class ConversationHistoryTests: XCTestCase {
         let updated = try JSONDecoder().decode(AutospeakConfig.self, from: JSONEncoder().encode(loaded))
         XCTAssertEqual(updated, loaded)
         XCTAssertEqual(updated.conversation.window, 1_620)
+        XCTAssertFalse(updated.conversation.matchMyStyle)
+        XCTAssertFalse(updated.conversation.instantSuggestions)
+        XCTAssertEqual(updated.conversation.emptyEditorDelay, 0.8)
+        XCTAssertEqual(updated.conversation.discordDisplayNames, ["Example"])
         XCTAssertEqual(updated.codexModel, "chosen-model")
         XCTAssertEqual(updated.enabledApps, [.messages])
         XCTAssertFalse(updated.isEnabled)

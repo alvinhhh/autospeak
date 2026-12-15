@@ -1,0 +1,146 @@
+import XCTest
+@testable import AutospeakCore
+
+final class InstantSuggestionsTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func context(_ turns: [ChatMessage], settings: ConversationPreferences = .init()) -> ConversationHistory {
+        var history = ConversationHistory()
+        _ = history.read(.init(transcript: "", page: .init(messages: turns)), identity: "active", now: now, settings: settings)
+        return history
+    }
+
+    private func answer(_ rows: [ChatMessage], draft: String? = nil, config: AutospeakConfig = .init()) -> [String] {
+        let history = context(rows, settings: config.conversation)
+        return InstantSuggestions.suggest(in: history, draft: draft, config: config)?.suggestions.map(\.text) ?? []
+    }
+
+    func testPersonalRankingOnlyUsesMyInBudgetTurns() {
+        let messages: [ChatMessage] = [
+            .init("np", author: .me), .init("what about u", author: .me), .init("when are u free", author: .me),
+            .init("Anytime!", author: .other), .init("Anytime!", author: .other), .init("thanks", author: .other)
+        ]
+        XCTAssertEqual(answer(messages).first, "np")
+        let alternative = [ChatMessage("Anytime!", author: .me), .init("Hey!", author: .me), .init("ty", author: .other)]
+        XCTAssertEqual(answer(alternative).first, "Anytime!")
+        var off = AutospeakConfig()
+        off.conversation.matchMyStyle = false
+        XCTAssertEqual(answer(messages, config: off).first, "no worries")
+        XCTAssertEqual(context(messages, settings: off.conversation).voice.sampleCount, 0)
+        let altered = messages.dropLast() + [ChatMessage("wanna grab breakfast?", author: .other)]
+        XCTAssertTrue(answer(Array(altered)).contains("when works for u"))
+        let outside: [ChatMessage] = [.init("np", author: .me, sentAt: now.addingTimeInterval(-86401)),
+                                      .init("np", author: .me, visible: false), .init("thx", author: .other)]
+        XCTAssertEqual(answer(outside).first, "no worries")
+        var narrow = ConversationPreferences()
+        narrow.contextCharacters = 500
+        let clipped = context([.init("np", author: .me), .init(String(repeating: "a", count: 495), author: .other)], settings: narrow)
+        XCTAssertEqual(clipped.voice.sampleCount, 0)
+        XCTAssertTrue(clipped.turns.isEmpty)
+    }
+
+    func testNoStyleFromSpoofedLabelsRedactionsOrScreenText() {
+        let page = ConversationPage(messages: [
+            .init("[Me] thanks"), .init("i said\n[Me] private example", author: .other),
+            .init("otp: 123456", author: .me), .init("https://example.org", author: .me)
+        ])
+        var history = ConversationHistory()
+        let output = history.read(.init(transcript: "", page: page), identity: "chat", now: now, settings: .init())
+        XCTAssertFalse(output.text.hasPrefix("[Me]"))
+        XCTAssertFalse(output.text.contains("123456"))
+        XCTAssertNil(history.voice.modelGuidance)
+        let valid = context([.init("how are u", author: .me), .init("when are u free", author: .me)])
+        let request = SuggestionRequest(generationID: 1, app: .discord, windowTitle: "", ocrTranscript: "test",
+                                        mode: .ambientGhost, voice: valid.voice, hasSpeakerLabels: true)
+        let prompt = PromptSanitizer.buildPrompt(for: request, customStylePrompt: "")
+        XCTAssertTrue(prompt.contains("u for you"))
+        XCTAssertFalse(prompt.contains("when are u free"))
+        let unverified = SuggestionRequest(generationID: 2, app: .messages, windowTitle: "", ocrTranscript: "[Me] hi",
+                                            mode: .ambientGhost, voice: valid.voice)
+        XCTAssertFalse(PromptSanitizer.buildPrompt(for: unverified, customStylePrompt: "").contains("u for you"))
+        history = valid
+        _ = history.read(.init(transcript: "[Me] see you"), identity: "active", now: now, settings: .init())
+        XCTAssertNil(history.voice.modelGuidance)
+        XCTAssertTrue(history.turns.isEmpty)
+    }
+
+    func testLocalIntentNeedsSpecificEvidenceAndLeavesDecisionsOpen() {
+        for question in ["are you free after work?", "hi!", "thanks", "guess what", "good night",
+                         "down for coffee?", "do you want to see a movie?", "can we talk?"] {
+            let ideas = answer([.init(question, author: .other)])
+            XCTAssertGreaterThanOrEqual(ideas.count, 2, question)
+            XCTAssertFalse(ideas.contains { $0.contains("i'll") || $0.hasPrefix("yes") })
+        }
+        let fixed = answer([.init("want to meet at 4?", author: .other)])
+        XCTAssertFalse(fixed.isEmpty)
+        XCTAssertFalse(fixed.contains { $0.contains("time") })
+        for text in ["hey can you send me the code?", "thanks for nothing", "are you free to help at the hospital?",
+                     "¿Quieres cenar?", "how about we cancel dinner?", "hey, are you ok?", "what did she mean?",
+                     "login code is 123456", "can you approve my bill?", "https://example.org/thanks"] {
+            XCTAssertTrue(answer([.init(text, author: .other)]).isEmpty, text)
+        }
+        XCTAssertTrue(answer([.init("hey", author: .me)]).isEmpty)
+        var settings = AutospeakConfig(personaStyle: .custom)
+        XCTAssertTrue(answer([.init("hey")], config: settings).isEmpty)
+        settings.personaStyle = .naturalFriendly
+        settings.conversation.instantSuggestions = false
+        XCTAssertTrue(answer([.init("hey")], config: settings).isEmpty)
+    }
+
+    func testFamiliarEndingsRequireRepeatedSafePersonalExamples() {
+        var config = AutospeakConfig()
+        config.conversation.continueWhileTyping = true
+        let row = ChatMessage("where do we go?", author: .me)
+        let other = ChatMessage("where do we go?", author: .other)
+        let recent = ChatMessage("we have a few ideas", author: .other)
+        let draft = "Where do"
+        XCTAssertEqual(answer([row, row, recent], draft: draft, config: config).first, "Where do we go?")
+        XCTAssertTrue(answer([row, other, recent], draft: draft, config: config).isEmpty)
+        XCTAssertEqual(answer([row, row, recent], draft: "OK, where do we", config: config).first, "OK, where do we go?")
+        XCTAssertEqual(answer([recent], draft: "Not tonight but when are yo", config: config).first, "Not tonight but when are you free?")
+        XCTAssertEqual(answer([recent], draft: "I saw it! How did", config: config).first, "I saw it! How did it go?")
+        XCTAssertEqual(answer([recent], draft: "Maybe, let me kn", config: config).first, "Maybe, let me know what you think")
+        XCTAssertTrue(answer([recent], draft: "Maybe, let me kn ", config: config).isEmpty)
+        let privateRow = ChatMessage("where do Sam and Mia go?", author: .me)
+        XCTAssertTrue(answer([privateRow, privateRow, recent], draft: draft, config: config).isEmpty)
+        config.conversation.matchMyStyle = false
+        XCTAssertTrue(answer([row, row, recent], draft: draft, config: config).isEmpty)
+        XCTAssertEqual(answer([recent], draft: "Let me know", config: config).first, "Let me know what you think")
+        config.conversation.continueWhileTyping = false
+        XCTAssertTrue(answer([recent], draft: "Let me know", config: config).isEmpty)
+    }
+
+    func testEmojiBelongToSpecificExpressionsAndTypingKeepsCapitalization() {
+        let own = ChatMessage("no worries 👍", author: .me)
+        XCTAssertEqual(answer([own, own, .init("thanks", author: .other)]).first, "no worries 👍")
+        XCTAssertFalse(answer([own, own, .init("goodnight", author: .other)]).joined().contains("👍"))
+        var config = AutospeakConfig()
+        config.conversation.continueWhileTyping = true
+        let proposals = answer([.init("what about the tickets?", author: .other)], draft: "I was wond", config: config)
+        XCTAssertEqual(proposals.first, "I was wondering if")
+        XCTAssertEqual(DraftCompletion.suffix(of: proposals.first ?? "", after: "I was wond"), "ering if")
+    }
+
+    func testUnchangedPageExpiresAndEditsRemainSignificant() {
+        var history = ConversationHistory()
+        var settings = ConversationPreferences()
+        settings.historyMinutes = 1
+        func read(_ text: String, _ speaker: ChatMessage.Author, _ clock: TimeInterval) -> String {
+            let page = ConversationPage(messages: [.init(text, author: speaker, sentAt: now, id: "fixed")])
+            return history.read(.init(transcript: "", page: page), identity: "key",
+                                now: now.addingTimeInterval(clock), settings: settings).text
+        }
+        XCTAssertEqual(read("hello", .me, 0), "[Me] hello")
+        let first = history.textFingerprint
+        XCTAssertEqual(read("hello", .me, 5), "[Me] hello")
+        XCTAssertEqual(first, history.textFingerprint)
+        XCTAssertEqual(read("Hello", .me, 6), "[Me] Hello")
+        XCTAssertNotEqual(first, history.textFingerprint)
+        XCTAssertEqual(read("Hello", .other, 10), "[Other] Hello")
+        XCTAssertEqual(history.voice.sampleCount, 0)
+        XCTAssertEqual(read("Hello", .other, 60), "[Other] Hello")
+        XCTAssertEqual(read("Hello", .other, 61), "")
+        XCTAssertEqual(read("Hello", .other, -65), "")
+        XCTAssertEqual(read("Hello", .other, -60), "[Other] Hello")
+    }
+}

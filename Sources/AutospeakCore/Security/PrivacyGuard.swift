@@ -6,10 +6,10 @@ public struct PrivacyGuard: Sendable {
         case block(reason: String)
     }
 
-    private static let nonComposerPattern =
-        #"(?i)\b(?:search|filter|find|password|passwd|passcode|pin|verification|2fa|otp|email|username|address|url)\b"#
-    private static let positiveComposerPattern =
-        #"(?i)\b(?:message|imessage|sms|reply|chat|text\s+message|dm|write\s+a\s+message|send\s+a\s+message)\b"#
+    private static let nonComposerPattern = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:search|filter|find|password|passwd|passcode|pin|verification|2fa|otp|email|username|address|url)\b"#)
+    private static let positiveComposerPattern = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:message|imessage|sms|reply|chat|text\s+message|dm|write\s+a\s+message|send\s+a\s+message)\b"#)
 
     private static let secretPatterns: [String] = [
         // PEM private key headers/blocks
@@ -132,7 +132,8 @@ public struct PrivacyGuard: Sendable {
         let description = axDescription ?? ""
         let fieldMetadata = placeholder + " " + description
         // Match security/search labels on whole word boundaries so e.g. "Message #shopping" is never blocked by "pin".
-        if fieldMetadata.range(of: Self.nonComposerPattern, options: .regularExpression) != nil {
+        let labels = NSRange(location: 0, length: fieldMetadata.utf16.count)
+        if Self.nonComposerPattern.firstMatch(in: fieldMetadata, range: labels) != nil {
             return .block(reason: "Non-composer input field")
         }
 
@@ -140,8 +141,7 @@ public struct PrivacyGuard: Sendable {
         guard ["AXTextArea", "AXTextField", "AXGroup"].contains(axRole) else {
             return .block(reason: "Focus is outside a chat composer")
         }
-        let hasPositiveComposerLabel =
-            fieldMetadata.range(of: Self.positiveComposerPattern, options: .regularExpression) != nil
+        let hasPositiveComposerLabel = Self.positiveComposerPattern.firstMatch(in: fieldMetadata, range: labels) != nil
         guard hasPositiveComposerLabel else {
             return .block(reason: "Unlabeled field is not a verified chat composer")
         }
@@ -202,7 +202,8 @@ public struct PrivacyGuard: Sendable {
     }
 
     public func containsSensitivePatterns(in text: String) -> Bool {
-        !sensitiveRanges(in: text).isEmpty
+        let range = NSRange(location: 0, length: text.utf16.count)
+        return Self.secretRegexes.contains { $0.firstMatch(in: text, range: range) != nil }
     }
 
     public func redactSensitivePatterns(in text: String) -> String {

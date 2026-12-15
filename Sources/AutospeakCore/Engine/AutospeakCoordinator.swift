@@ -24,6 +24,9 @@ import Foundation
     @Published public private(set) var awaitingDebounce = false
     @Published public private(set) var contextSummary: ContextSummary?
     @Published public private(set) var requestCount = 0
+    @Published public private(set) var localSuggestionCount = 0
+    @Published public private(set) var personalMessageCount = 0
+    public var nextRequestDate: Date { max(detector.readyAt, retryBackendAt, nextAllowedCaptureAt) }
     @Published public private(set) var lastErrorMessage: String?
     @Published public private(set) var latestComposerPatch: CGImage?
     @Published public private(set) var currentGenerationID: UInt64 = 0
@@ -119,18 +122,30 @@ import Foundation
     private var verifyCurrentPage: (@Sendable () async -> Bool)?
     private var dismissedFingerprint: String?
     private var isInserting = false
+    private var checkingIncoming = false
     private var consecutiveFailures = 0
     private var retryBackendAt = Date.distantPast
     // Retain only the current reply candidates for a brief typing burst. A matching
     // prefix can be extended locally after the conversation is rechecked.
-    private var typingCandidates: (focus: UUID, transcript: String, responses: SuggestionBundle, expires: Date, patch: CGImage?)?
+    private var typingCandidates: (focus: UUID, transcript: String, responses: SuggestionBundle, expires: Date)?
+    // One empty editor only. This avoids another window capture after Backspace.
+    private var emptyAppearance: (snapshot: FocusedComposerSnapshot, patch: CGImage, expires: Date)?
+    // Never retain a draft to match the appearance. The focus check above
+    // and the current conversation own this swatch, even during a slow request.
+    private var draftAppearance: (focus: UUID, window: CGRect, patch: CGImage, expires: Date)?
     private var transcript = ""
     private var bundleTranscriptFingerprint: String?
     private var nextAllowedCaptureAt: Date = .distantPast
+    private var nextDraftRead: Date = .distantPast
     private var activeOperationTask: Task<Void, Never>?
     /// Bounded in-memory cache (keyed by opaque SHA-256 conversation+transcript hash) so returning to an unanswered chat
     /// restores suggestions immediately instead of staying silent. Wiped completely on `clearMemory()`, pause, quit, or secure/excluded focus.
-    private var cachedBundles: [String: SuggestionBundle] = [:]
+    private struct Cached {
+        let bundle: SuggestionBundle
+        let expires: Date
+        let draftFocus: UUID?
+    }
+    private var cachedBundles: [String: Cached] = [:]
     private var cachedBundleOrder: [String] = []
     private static let maxCachedBundles = 8
 
@@ -150,7 +165,6 @@ import Foundation
     }
 
     private func revokeCurrentBundle() {
-        verifyCurrentPage = nil
         currentBundle = nil
         bundleGenerationID = 0
         bundleTranscriptFingerprint = nil
@@ -160,6 +174,7 @@ import Foundation
     }
 
     private func invalidate() {
+        nextDraftRead = .distantPast
         detector.invalidate()
         currentGenerationID = detector.generationID
         activeOperationTask?.cancel()
@@ -188,16 +203,24 @@ import Foundation
         cachedBundles.removeAll()
         cachedBundleOrder.removeAll()
         history = ConversationHistory()
+        verifyCurrentPage = nil
+        personalMessageCount = 0
         contextSummary = nil
         typingCandidates = nil
+        emptyAppearance = nil
+        draftAppearance = nil
         dismissedFingerprint = nil
         detector.reset()
         dismiss()
         memoryClearEpoch &+= 1
     }
 
-    private func storeCachedBundle(_ bundle: SuggestionBundle, for cacheKey: String) {
-        cachedBundles[cacheKey] = bundle
+    private func storeCachedBundle(_ bundle: SuggestionBundle, for cacheKey: String, snapshot: FocusedComposerSnapshot) {
+        guard !bundle.suggestions.isEmpty else { return }
+        // Draft entries contain only endings. Bind them to this exact field for a short edit burst.
+        let draftFocus = snapshot.draft == nil ? nil : snapshot.focusToken
+        cachedBundles[cacheKey] = Cached(bundle: bundle, expires: clock().addingTimeInterval(draftFocus == nil ? 300 : 30),
+                                        draftFocus: draftFocus)
         cachedBundleOrder.removeAll { $0 == cacheKey }
         cachedBundleOrder.append(cacheKey)
         while cachedBundleOrder.count > Self.maxCachedBundles {
@@ -232,9 +255,15 @@ import Foundation
             old?.placeholderValue != snapshot.placeholderValue
         if old?.focusToken != snapshot.focusToken || old.map(key) != key(snapshot) {
             history = ConversationHistory()
+            personalMessageCount = 0
             contextSummary = nil
             typingCandidates = nil
+            emptyAppearance = nil
+            draftAppearance = nil
+            cachedBundles = cachedBundles.filter { $0.value.draftFocus == nil }
+            cachedBundleOrder.removeAll { cachedBundles[$0] == nil }
         }
+        if changed { verifyCurrentPage = nil }
         activeSnapshot = snapshot
         activeApp = app
         if changed || old?.isEmpty != snapshot.isEmpty || old?.hasKeyboardFocus != snapshot.hasKeyboardFocus || old?.draft != snapshot.draft {
@@ -243,8 +272,24 @@ import Foundation
             nextAllowedCaptureAt = .distantPast
             detector.onConversationChanged(key(snapshot))
             currentGenerationID = detector.generationID
+            prepareDraftRead(snapshot)
             memoryClearEpoch &+= 1
         }
+    }
+
+    /// Consult only the current chat to decide when to read again. Nothing can
+    /// be displayed, accepted or sent until that read verifies the actual draft.
+    private func prepareDraftRead(_ snapshot: FocusedComposerSnapshot) {
+        guard config.conversation.automaticSuggestions, config.debounceSeconds > 0,
+              config.conversation.continueWhileTyping, contextSummary != nil,
+              snapshot.canSuggestInline, let draft = snapshot.draft, !canReuseTypingCandidates else { return }
+        let hash = fingerprint(snapshot)
+        let cacheKey = bundleCacheKey(conversationKey: key(snapshot), transcriptFingerprint: hash)
+        guard cachedBundles[cacheKey] == nil,
+              InstantSuggestions.suggest(in: history, draft: draft, config: config) == nil else { return }
+        let now = clock()
+        detector.beginDraft(hash, now: now, config: config)
+        nextDraftRead = now.addingTimeInterval(min(config.debounceSeconds, config.conversation.checkInterval))
     }
 
     private func key(_ snapshot: FocusedComposerSnapshot) -> String {
@@ -261,10 +306,46 @@ import Foundation
         return live.matchesFocusTarget(snapshot)
     }
 
-    public func pollCaptureIfNeeded() async {
+    public func pollCaptureIfNeeded(incomingHint: Bool = false) async {
         guard config.conversation.automaticSuggestions || isGhostVisible, !isBusy, !isDetailsOpen else { return }
-        guard clock() >= nextAllowedCaptureAt, clock() >= retryBackendAt else { return }
+        let now = clock()
+        if let expiry = typingCandidates?.expires, expiry < now { typingCandidates = nil }
+        if let expiry = emptyAppearance?.expires, expiry < now { emptyAppearance = nil }
+        if let expiry = draftAppearance?.expires, expiry < now { draftAppearance = nil }
+        if cachedBundles.values.contains(where: { $0.expires <= now }) {
+            cachedBundles = cachedBundles.filter { $0.value.expires > now }
+            cachedBundleOrder.removeAll { cachedBundles[$0] == nil }
+        }
+        guard now >= nextAllowedCaptureAt else { return }
+        if !incomingHint && now < nextDraftRead {
+            awaitingDebounce = true
+            return
+        }
+        nextDraftRead = .distantPast
+        if now < retryBackendAt && !config.conversation.instantSuggestions { return }
         await runOperation(.ambientGhost, force: false)
+    }
+
+    /// AX change notifications are hints. Only a verified change to the in-window
+    /// transcript can cancel an in-flight model request.
+    public func checkIncomingWhileGenerating() async {
+        guard isGenerating, !isCapturing, !isDetailsOpen, !checkingIncoming,
+              let snapshot = activeSnapshot, config.conversation.automaticSuggestions,
+              matchesLiveFocus(snapshot, requireInlineTarget: true) else { return }
+        checkingIncoming = true
+        defer { checkingIncoming = false }
+        let generation = currentGenerationID
+        let previous = fingerprint(snapshot)
+        if await samePage(as: generation) { return }
+        guard generation == currentGenerationID, isGenerating, !isCapturing, !Task.isCancelled,
+              let fresh = try? await capturer.recheckText(for: snapshot),
+              generation == currentGenerationID, isGenerating, !isCapturing, !Task.isCancelled,
+              matchesLiveFocus(snapshot, requireInlineTarget: true),
+              ingest(fresh, for: snapshot) != previous else { return }
+        invalidate()
+        revokeCurrentBundle()
+        detector.restartDebounce()
+        RuntimeDiagnostics.record("Coordinator", "New message superseded the pending reply")
     }
 
     public var canReuseTypingCandidates: Bool {
@@ -274,9 +355,9 @@ import Foundation
         return candidates.responses.suggestions.contains { DraftCompletion.suffix(of: $0.text, after: draft) != nil }
     }
 
-    private func inputForChangeDetection(_ snapshot: FocusedComposerSnapshot) -> String {
-        guard let draft = snapshot.draft else { return transcript }
-        return transcript + "\n" + ChangeDetector.fingerprint(draft)
+    private func fingerprint(_ snapshot: FocusedComposerSnapshot) -> String {
+        guard let draft = snapshot.draft else { return history.textFingerprint }
+        return ChangeDetector.fingerprint(history.textFingerprint + "\u{0}" + draft)
     }
 
     /// Apply the same time, size and redaction policy on first read, after generation and on Tab.
@@ -285,9 +366,19 @@ import Foundation
         let result = history.read(capture, identity: ChangeDetector.fingerprint(key(snapshot)),
                                   now: clock(), settings: config.conversation)
         if result.summary != contextSummary { contextSummary = result.summary }
+        if personalMessageCount != history.voice.sampleCount { personalMessageCount = history.voice.sampleCount }
         transcript = result.text
-        if let patch = capture.composerBackgroundPatch { latestComposerPatch = patch }
-        let hash = ChangeDetector.fingerprint(ChangeDetector.normalizedTranscript(inputForChangeDetection(snapshot)))
+        if let patch = capture.composerBackgroundPatch {
+            latestComposerPatch = patch
+            if capture.page != nil {
+                let expires = clock().addingTimeInterval(30)
+                if snapshot.isEmpty { emptyAppearance = (snapshot, patch, expires) }
+                if config.conversation.continueWhileTyping {
+                    draftAppearance = (snapshot.focusToken, snapshot.windowFrameAX, patch, expires)
+                }
+            }
+        }
+        let hash = fingerprint(snapshot)
         if dismissedFingerprint != hash { dismissedFingerprint = nil }
         if (transcript.isEmpty && snapshot.draft == nil) || (bundleTranscriptFingerprint != nil && bundleTranscriptFingerprint != hash) {
             detector.restartDebounce()
@@ -298,9 +389,26 @@ import Foundation
     }
 
     private func samePage(as generation: UInt64) async -> Bool {
-        guard bundleGenerationID == generation, currentBundle != nil, history.canReusePage(at: clock()),
+        guard history.canReusePage(at: clock()),
               let verifyCurrentPage, await verifyCurrentPage() else { return false }
         return generation == detector.generationID && !Task.isCancelled && history.canReusePage(at: clock())
+    }
+
+    private func display(_ bundle: SuggestionBundle, for snapshot: FocusedComposerSnapshot, hash: String, local: Bool) {
+        activeOperationTask = nil
+        if local {
+            detector.invalidate()
+            currentGenerationID = detector.generationID
+            localSuggestionCount += 1
+        }
+        lastErrorMessage = nil
+        currentBundle = bundle
+        bundleGenerationID = currentGenerationID
+        bundleTranscriptFingerprint = hash
+        selectedSuggestionIndex = 0
+        isGhostVisible = snapshot.canSuggestInline && !bundle.suggestions.isEmpty
+        awaitingDebounce = false
+        updateStatus()
     }
 
     private func runOperation(_ mode: SuggestionRequestMode, force: Bool, prompt: String? = nil) async {
@@ -329,6 +437,7 @@ import Foundation
         }
         activeOperationTask = op
         await op.value
+        if activeOperationTask == op { activeOperationTask = nil }
     }
 
     private func executeRequest(
@@ -343,29 +452,54 @@ import Foundation
         var dispatchedHash: String?
         do {
             try Task.checkCancellation()
-            if !force, await samePage(as: generation) {
+            // The visible bundle already owns its patch. A successful revision
+            // check needs no fingerprints, candidate lookup or status change.
+            let checkingBundle = !force && currentBundle != nil && bundleGenerationID == generation
+            if checkingBundle, await samePage(as: generation) {
                 isCapturing = false
-                activeOperationTask = nil
-                guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
-                    clearMemory()
-                    return
-                }
-                awaitingDebounce = false
-                updateStatus()
+                if !matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) { clearMemory() }
                 return
             }
             try Task.checkCancellation()
             let png = mode != .ambientGhost && config.attachScreenshotForDetails
-            let needsImage = png || (latestComposerPatch == nil && !cachedBundles.isEmpty && snapshot.isEmpty)
-            let capture = try await (needsImage ? capturer.captureContext(for: snapshot, includePNGData: png)
-                                                : capturer.recheckText(for: snapshot))
-            guard generation == detector.generationID, !Task.isCancelled else { return }
-            isCapturing = false
-            guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
-                clearMemory()
-                return
+            let candidatePatch: CGImage?
+            if latestComposerPatch != nil || force {
+                candidatePatch = nil
+            } else if let appearance = emptyAppearance, snapshot.matchesComposer(appearance.snapshot),
+               appearance.expires > clock() {
+                candidatePatch = appearance.patch
+            } else if snapshot.draft != nil, let appearance = draftAppearance,
+                      appearance.focus == snapshot.focusToken, appearance.window == snapshot.windowFrameAX,
+                      appearance.expires > clock() {
+                candidatePatch = appearance.patch
+            } else {
+                candidatePatch = nil
             }
-            let normalizedFingerprint = ingest(capture, for: snapshot)
+            let needsImage = png || (latestComposerPatch == nil && candidatePatch == nil && currentBundle == nil && !force &&
+                                     (config.conversation.instantSuggestions || !cachedBundles.isEmpty))
+            let normalizedFingerprint: String
+            var screenshot: Data?
+            if !force, !checkingBundle, !needsImage, await samePage(as: generation), let verified = history.verifiedText {
+                guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
+                    clearMemory()
+                    return
+                }
+                transcript = verified
+                normalizedFingerprint = fingerprint(snapshot)
+            } else {
+                try Task.checkCancellation()
+                let capture = try await (needsImage ? capturer.captureContext(for: snapshot, includePNGData: png)
+                                                    : capturer.recheckText(for: snapshot))
+                guard generation == detector.generationID, !Task.isCancelled else { return }
+                guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
+                    clearMemory()
+                    return
+                }
+                normalizedFingerprint = ingest(capture, for: snapshot)
+                screenshot = capture.screenshotPNGData
+            }
+            isCapturing = false
+            if latestComposerPatch == nil, let candidatePatch { latestComposerPatch = candidatePatch }
             if !force && (!config.conversation.automaticSuggestions ||
                           (currentBundle != nil && bundleTranscriptFingerprint == normalizedFingerprint)) {
                 awaitingDebounce = false
@@ -382,54 +516,59 @@ import Foundation
             try Task.checkCancellation()
             let now = clock()
             let convKey = key(snapshot)
-            let baseHash = ChangeDetector.fingerprint(ChangeDetector.normalizedTranscript(transcript))
-            if !force, let draft = snapshot.draft, canReuseTypingCandidates,
-               let candidates = typingCandidates, candidates.transcript == baseHash {
-                let predictions = DraftCompletion.continuations(candidates.responses, after: draft)
-                currentBundle = predictions
-                bundleGenerationID = currentGenerationID
-                bundleTranscriptFingerprint = normalizedFingerprint
-                latestComposerPatch = candidates.patch
-                selectedSuggestionIndex = 0
-                isGhostVisible = true
-                awaitingDebounce = false
-                updateStatus()
-                return
-            }
+            let baseHash = history.textFingerprint
             let cacheKey = bundleCacheKey(conversationKey: convKey, transcriptFingerprint: normalizedFingerprint)
             let hash: String
             if force {
                 awaitingDebounce = false
                 hash = normalizedFingerprint
             } else {
-                var decision = detector.evaluateCapture(
-                    conversationKey: convKey,
-                    rawTranscript: inputForChangeDetection(snapshot),
-                    now: now,
-                    config: config
-                )
-                // If user returned to an unanswered chat whose bundle was dismissed on focus switch,
-                // restore from in-memory cache instantly (0ms, zero extra quota) or re-trigger instead of staying silent!
-                if case .unchanged = decision, currentBundle == nil {
-                    if let cached = cachedBundles[cacheKey] {
-                        awaitingDebounce = false
-                        currentGenerationID = detector.generationID
-                        currentBundle = cached
-                        bundleGenerationID = currentGenerationID
-                        bundleTranscriptFingerprint = normalizedFingerprint
-                        selectedSuggestionIndex = 0
-                        isGhostVisible = snapshot.canSuggestInline && !cached.suggestions.isEmpty
-                        updateStatus()
-                        return
-                    } else {
-                        detector.forgetDispatched(conversationKey: convKey, transcriptHash: normalizedFingerprint)
-                        decision = detector.evaluateCapture(
-                            conversationKey: convKey,
-                            rawTranscript: inputForChangeDetection(snapshot),
-                            now: now,
-                            config: config
-                        )
+                if let draft = snapshot.draft, canReuseTypingCandidates,
+                   let candidates = typingCandidates, candidates.transcript == baseHash {
+                    let predictions = DraftCompletion.continuations(candidates.responses, after: draft)
+                    display(predictions, for: snapshot, hash: normalizedFingerprint, local: true)
+                    return
+                }
+                if let cached = cachedBundles[cacheKey], cached.expires > now,
+                   cached.draftFocus == (snapshot.draft == nil ? nil : snapshot.focusToken) {
+                    if config.conversation.continueWhileTyping {
+                        let response = snapshot.draft.map { prefix in
+                            SuggestionBundle(suggestions: cached.bundle.suggestions.map {
+                                ReplySuggestion(text: prefix + $0.text, tone: $0.tone)
+                            })
+                        } ?? cached.bundle
+                        typingCandidates = (snapshot.focusToken, baseHash, response, now.addingTimeInterval(30))
                     }
+                    display(cached.bundle, for: snapshot, hash: normalizedFingerprint, local: true)
+                    return
+                }
+                if let response = InstantSuggestions.suggest(in: history, draft: snapshot.draft, config: config) {
+                    let bundle = snapshot.draft.map { DraftCompletion.continuations(response, after: $0) } ?? response
+                    if config.conversation.continueWhileTyping {
+                        typingCandidates = (snapshot.focusToken, baseHash, response, now.addingTimeInterval(30))
+                    }
+                    storeCachedBundle(bundle, for: cacheKey, snapshot: snapshot)
+                    display(bundle, for: snapshot, hash: normalizedFingerprint, local: true)
+                    return
+                }
+                guard now >= retryBackendAt else { updateStatus(); return }
+                let screenText = contextSummary?.isScreenText == true && snapshot.draft == nil
+                func evaluate() -> ChangeDecision {
+                    if screenText {
+                        // A single OCR substitution shouldn't restart the timer on every read.
+                        return detector.evaluateCapture(conversationKey: convKey, rawTranscript: transcript, now: now, config: config)
+                    }
+                    var timing = config
+                    if snapshot.isEmpty, snapshot.draft == nil, config.conversation.instantSuggestions, config.personaStyle != .custom,
+                       config.debounceSeconds > 0 {
+                        timing.debounceSeconds = config.conversation.emptyEditorDelay
+                    }
+                    return detector.evaluateFingerprint(normalizedFingerprint, conversationKey: convKey, now: now, config: timing)
+                }
+                var decision = evaluate()
+                if case .unchanged = decision, currentBundle == nil {
+                    detector.forgetCandidate(conversationKey: convKey, isScreenText: screenText)
+                    decision = evaluate()
                 }
                 switch decision {
                 case .trigger(let fingerprint):
@@ -460,7 +599,9 @@ import Foundation
                 mode: mode,
                 userSteeringPrompt: prompt.map(privacy.redactSensitivePatterns),
                 personaStyle: config.personaStyle,
-                screenshotPNGData: png ? capture.screenshotPNGData : nil
+                voice: config.conversation.matchMyStyle ? history.voice : nil,
+                hasSpeakerLabels: contextSummary?.isScreenText == false,
+                screenshotPNGData: png ? screenshot : nil
             )
             RuntimeDiagnostics.record("Coordinator", "Generating suggestions")
             let startedAt = clock()
@@ -477,7 +618,8 @@ import Foundation
             }
             // Incoming messages can arrive while the model is running, without a focus change.
             isCapturing = true
-            let fresh = try await capturer.captureContext(for: snapshot, includePNGData: false)
+            let fresh = try await (latestComposerPatch == nil ? capturer.captureContext(for: snapshot, includePNGData: false)
+                                                              : capturer.recheckText(for: snapshot))
             guard generation == detector.generationID, !Task.isCancelled else { return }
             guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
                 clearMemory()
@@ -502,19 +644,14 @@ import Foundation
                 // The model's runtime already counts toward the minimum interval.
                 detector.markRequestDispatched(transcriptHash: dispatchedHash, now: startedAt)
             }
-            if mode == .ambientGhost && snapshot.draft == nil {
-                storeCachedBundle(bundle, for: cacheKey)
+            if mode == .ambientGhost {
+                storeCachedBundle(bundle, for: cacheKey, snapshot: snapshot)
             }
             if config.conversation.continueWhileTyping && mode == .ambientGhost {
-                typingCandidates = (snapshot.focusToken, baseHash, response, clock().addingTimeInterval(30), latestComposerPatch)
+                typingCandidates = (snapshot.focusToken, baseHash, response, clock().addingTimeInterval(30))
             }
             RuntimeDiagnostics.record("Coordinator", "Suggestions received")
-            currentBundle = bundle
-            bundleGenerationID = generation
-            bundleTranscriptFingerprint = normalizedFingerprint
-            selectedSuggestionIndex = 0
-            isGhostVisible = snapshot.canSuggestInline && !bundle.suggestions.isEmpty
-            updateStatus()
+            display(bundle, for: snapshot, hash: normalizedFingerprint, local: false)
         } catch {
             guard generation == detector.generationID, !Task.isCancelled else { return }
             let wasCapturing = isCapturing
@@ -523,6 +660,9 @@ import Foundation
             isGenerating = false
             // Revoke stale replies on capture failure so old ghosts cannot re-activate after isCapturing clears.
             if wasCapturing {
+                verifyCurrentPage = nil
+                emptyAppearance = nil
+                draftAppearance = nil
                 revokeCurrentBundle()
                 nextAllowedCaptureAt = clock().addingTimeInterval(config.minimumRequestIntervalSeconds)
             } else {

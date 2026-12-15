@@ -365,6 +365,8 @@ public struct SuggestionRequest: Equatable, Sendable {
     public let mode: SuggestionRequestMode
     public let userSteeringPrompt: String?
     public let personaStyle: ReplyPersonaStyle
+    public let voice: PersonalVoice?
+    public let hasSpeakerLabels: Bool
     /// Optional PNG-encoded window screenshot (only attached for `moreDetails` / `steerOrAsk` when enabled).
     public let screenshotPNGData: Data?
 
@@ -378,6 +380,8 @@ public struct SuggestionRequest: Equatable, Sendable {
         mode: SuggestionRequestMode,
         userSteeringPrompt: String? = nil,
         personaStyle: ReplyPersonaStyle = .casualLowercase,
+        voice: PersonalVoice? = nil,
+        hasSpeakerLabels: Bool = false,
         screenshotPNGData: Data? = nil
     ) {
         self.generationID = generationID
@@ -389,6 +393,8 @@ public struct SuggestionRequest: Equatable, Sendable {
         self.mode = mode
         self.userSteeringPrompt = userSteeringPrompt
         self.personaStyle = personaStyle
+        self.voice = voice
+        self.hasSpeakerLabels = hasSpeakerLabels
         self.screenshotPNGData = screenshotPNGData
     }
 }

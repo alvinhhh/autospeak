@@ -6,12 +6,27 @@ public protocol CodexProcessRunning: Sendable {
     func run(executable: URL, arguments: [String], stdin: Data, directory: URL, timeout: TimeInterval) async throws -> (status: Int32, stderr: String)
 }
 
-private func scratchFile(in directory: URL) throws -> FileHandle {
+/// Fill a private pipe before spawning. There is no writer task to block on
+/// cancellation. A prompt larger than the pipe uses an unlinked file instead.
+private func requestInput(_ data: Data, in directory: URL) throws -> FileHandle {
+    var descriptors: [Int32] = [-1, -1]
+    if pipe(&descriptors) == 0 {
+        let readFD = descriptors[0], writeFD = descriptors[1]
+        defer { close(writeFD) }
+        if fcntl(readFD, F_SETFD, FD_CLOEXEC) == 0, fcntl(writeFD, F_SETFD, FD_CLOEXEC) == 0,
+           fcntl(writeFD, F_SETFL, O_NONBLOCK) == 0,
+           data.isEmpty || data.withUnsafeBytes({ write(writeFD, $0.baseAddress, $0.count) }) == data.count {
+            return FileHandle(fileDescriptor: readFD, closeOnDealloc: true)
+        }
+        close(readFD)
+    }
     let path = directory.appendingPathComponent(UUID().uuidString).path
     let fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
     guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
     let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     guard unlink(path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    try file.write(contentsOf: data)
+    try file.seek(toOffset: 0)
     return file
 }
 
@@ -342,7 +357,7 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
             let remaining = ContinuousClock.now.duration(to: deadlineBox.current)
             let totalMs = remaining.components.seconds * 1000 + remaining.components.attoseconds / 1_000_000_000_000_000
             guard totalMs > 0 else { break }
-            let ms = Int32(max(1, min(50, totalMs)))
+            let ms = Int32(max(1, min(200, totalMs)))
             let ready = poll(&pfd, 1, ms)
             if ready < 0 {
                 if errno == EINTR { continue }
@@ -384,9 +399,7 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
 
         let envStrings = try Self.buildSanitizedEnvironment()
 
-        let inputFile = try scratchFile(in: directory)
-        try inputFile.write(contentsOf: stdin)
-        try inputFile.seek(toOffset: 0)
+        let inputFile = try requestInput(stdin, in: directory)
 
         let devNull = open("/dev/null", O_WRONLY | O_CLOEXEC)
         guard devNull >= 0 else { throw CocoaError(.fileWriteUnknown) }
@@ -441,7 +454,10 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
 
         try Task.checkCancellation()
         var pid: pid_t = 0
-        let spawnErr = posix_spawn(&pid, executable.path, &fileActions, &spawnAttr, &cArgv, &cEnv)
+        let spawnErr = withExtendedLifetime(inputFile) {
+            posix_spawn(&pid, executable.path, &fileActions, &spawnAttr, &cArgv, &cEnv)
+        }
+        try? inputFile.close()
         close(writeFDToClose)
         writeFDToClose = -1
         guard spawnErr == 0, pid > 0 else {
@@ -544,11 +560,25 @@ public final class CodexBackend: SuggestionBackend, Sendable {
     /// Reaps abandoned `autospeak-req-<UUID>` directories ONLY after opening `.lock` and acquiring a non-blocking exclusive `flock`.
     /// Never races with active requests because new request directories are locked under a staging prefix BEFORE atomic rename.
     public static func reapStaleTempDirectories(in root: URL = FileManager.default.temporaryDirectory) {
-        let fm = FileManager.default
         let uid = getuid()
-        guard let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
-        for entry in entries where isValidRequestDirectoryName(entry.lastPathComponent) {
-            let dirFD = open(entry.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard let stream = opendir(root.path) else { return }
+        defer { closedir(stream) }
+        let parent = dirfd(stream)
+        let prefix = tempDirPrefix.utf8CString
+        // A shared temporary folder can have thousands of entries. Stream names
+        // and build a Swift string only for a candidate directory.
+        while let entry = readdir(stream) {
+            guard Int(entry.pointee.d_namlen) == prefix.count - 1 + 36 else { continue }
+            let name: String? = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { bytes in
+                    prefix.withUnsafeBufferPointer { match in
+                        guard strncmp(bytes, match.baseAddress!, match.count - 1) == 0 else { return nil }
+                        return String(validatingCString: bytes)
+                    }
+                }
+            }
+            guard let name, isValidRequestDirectoryName(name) else { continue }
+            let dirFD = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard dirFD >= 0 else { continue }
             var st = stat()
             guard fstat(dirFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == uid else {
@@ -567,9 +597,13 @@ public final class CodexBackend: SuggestionBackend, Sendable {
                 continue
             }
             unlinkAllEntriesRecursively(inDirectoryFD: dirFD, ownerUID: uid, depth: 0)
+            var current = stat()
+            if fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+               current.st_ino == st.st_ino, current.st_dev == st.st_dev {
+                _ = unlinkat(parent, name, AT_REMOVEDIR)
+            }
             close(lockFD)
             close(dirFD)
-            _ = rmdir(entry.path)
         }
     }
 
@@ -683,6 +717,11 @@ public final class CodexBackend: SuggestionBackend, Sendable {
     "answerToUserQuestion":{"type":["string","null"]}}}
     """#
 
+    private static let inlineSchema = #"""
+    {"type":"object","additionalProperties":false,"required":["suggestions"],"properties":{
+    "suggestions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["text","tone"],"properties":{"text":{"type":"string"},"tone":{"type":"string"}}}}}}
+    """#
+
     public func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
         try Task.checkCancellation()
         let cfg = currentConfig()
@@ -704,7 +743,8 @@ public final class CodexBackend: SuggestionBackend, Sendable {
             return url
         }
 
-        let schema = try writePrivateFile("schema.json", Data(Self.schema.utf8))
+        let inline = request.mode == .ambientGhost
+        let schema = try writePrivateFile("schema.json", Data((inline ? Self.inlineSchema : Self.schema).utf8))
         let output = try writePrivateFile("out.json", Data())
         var args = [
             "exec",
@@ -716,6 +756,16 @@ public final class CodexBackend: SuggestionBackend, Sendable {
             "--disable", "browser_use",
             "--disable", "computer_use",
             "--disable", "sleep_tool",
+            "-c", "features.plugins=false",
+            "-c", "features.remote_plugin=false",
+            "-c", "features.memories=false",
+            "-c", "features.multi_agent=false",
+            "-c", "features.hooks=false",
+            "-c", "features.shell_snapshot=false",
+            "-c", "features.image_generation=false",
+            "-c", "features.chronicle=false",
+            "-c", "features.sqlite=false",
+            "-c", #"history.persistence="none""#,
             "-c", #"web_search="disabled""#,
             "-s", "read-only",
             "--skip-git-repo-check",
@@ -757,10 +807,19 @@ public final class CodexBackend: SuggestionBackend, Sendable {
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 1_048_576,
               let data = try handle.read(upToCount: 1_048_577), data.count <= 1_048_576,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              Set(obj.keys) == ["suggestions", "terms", "topicSummary", "answerToUserQuestion"],
-              let replies = obj["suggestions"] as? [[String: Any]], replies.allSatisfy({ Set($0.keys) == ["text", "tone"] }),
-              let terms = obj["terms"] as? [[String: Any]], terms.allSatisfy({ Set($0.keys) == ["term", "explanation"] }),
-              let bundle = try? JSONDecoder().decode(SuggestionBundle.self, from: data) else { throw invalid }
+              let replies = obj["suggestions"] as? [[String: Any]],
+              replies.allSatisfy({ Set($0.keys) == ["text", "tone"] }) else { throw invalid }
+        let bundle: SuggestionBundle
+        if inline, Set(obj.keys) == ["suggestions"] {
+            struct Inline: Decodable { let suggestions: [ReplySuggestion] }
+            guard let payload = try? JSONDecoder().decode(Inline.self, from: data) else { throw invalid }
+            bundle = .init(suggestions: payload.suggestions)
+        } else {
+            guard Set(obj.keys) == ["suggestions", "terms", "topicSummary", "answerToUserQuestion"],
+                  let terms = obj["terms"] as? [[String: Any]], terms.allSatisfy({ Set($0.keys) == ["term", "explanation"] }),
+                  let full = try? JSONDecoder().decode(SuggestionBundle.self, from: data) else { throw invalid }
+            bundle = full
+        }
         let prefixLength = request.draftPrefix?.count ?? 0
         let clean = PromptSanitizer.sanitizeBundle(bundle, maxGhostCharacters: cfg.maxGhostTextCharacters + prefixLength)
         guard !clean.suggestions.isEmpty || (request.mode == .steerOrAsk && clean.answerToUserQuestion != nil) else { throw invalid }

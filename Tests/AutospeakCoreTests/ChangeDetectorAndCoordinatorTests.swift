@@ -8,6 +8,8 @@ import XCTest
     var captures: [Bool] = []
     var transcriptToReturn = "OTP: 123456"
     var page: ConversationPage?
+    var patch: CGImage?
+    var textChecks = 0
     var shouldFailNextCapture = false
     var shouldFailNextInsert = false
     var onRequest: (() -> Void)?
@@ -34,7 +36,13 @@ import XCTest
             shouldFailNextCapture = false
             throw AutospeakError.captureUnavailable("Simulated capture failure")
         }
-        return .init(transcript: transcriptToReturn, page: page, screenshotPNGData: Data([1]))
+        return .init(transcript: transcriptToReturn, page: page, screenshotPNGData: Data([1]), composerBackgroundPatch: patch)
+    }
+
+    func recheckText(for snapshot: FocusedComposerSnapshot) async throws -> CapturedWindowContext {
+        if patch == nil { return try await captureContext(for: snapshot, includePNGData: false) }
+        textChecks += 1
+        return .init(transcript: transcriptToReturn, page: page)
     }
 
     func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
@@ -49,6 +57,283 @@ import XCTest
 }
 
 final class ChangeDetectorAndCoordinatorTests: XCTestCase {
+    @MainActor func testTypingBeforeAnyReplyCoalescesReadsUntilHintOrPause() async throws {
+        let time = OSAllocatedUnfairLock(initialState: Date())
+        let chat = ChatFixture()
+        let focus = UUID()
+        chat.page = .init(messages: [.init("is there room for one more?", author: .other)])
+        chat.patch = try XCTUnwrap(CGContext(data: nil, width: 6, height: 6, bitsPerComponent: 8, bytesPerRow: 0,
+                                            space: CGColorSpaceCreateDeviceRGB(),
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
+        var config = AutospeakConfig(debounceSeconds: 2)
+        config.conversation.continueWhileTyping = true
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat,
+                                     clock: { time.withLock { $0 } })
+        for index in 1...24 {
+            let draft = String("i need to check with someone".prefix(index))
+            await c.handleFocusUpdate(draftSnapshot(draft, id: focus))
+            await c.pollCaptureIfNeeded()
+        }
+        XCTAssertEqual(chat.captures.count, 1)
+        XCTAssertEqual(chat.textChecks, 0)
+        XCTAssertEqual(chat.requests.count, 0)
+        XCTAssertNil(c.activeGhostText)
+        await c.pollCaptureIfNeeded(incomingHint: true)
+        XCTAssertEqual(chat.textChecks, 1)
+        XCTAssertTrue(chat.requests.isEmpty)
+        time.withLock { $0.addTimeInterval(2) }
+        chat.modelReply = "i need to check with someone instead"
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 1)
+        XCTAssertEqual(chat.textChecks, 3)
+        XCTAssertEqual(chat.captures.count, 1)
+        time.withLock { $0.addTimeInterval(31) }
+        await c.handleFocusUpdate(draftSnapshot("i need to check again", id: focus))
+        time.withLock { $0.addTimeInterval(2) }
+        chat.modelReply = "i need to check again later"
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.captures.count, 2)
+        await c.handleFocusUpdate(draftSnapshot("i need to check again", id: UUID()))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.captures.count, 3)
+        XCTAssertEqual(chat.requests.count, 2)
+    }
+
+    @MainActor func testEmptyFieldDelayDoesNotBypassTypingPauseOrMinimumInterval() async {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let time = OSAllocatedUnfairLock(initialState: now)
+        let chat = ChatFixture()
+        let focus = UUID()
+        chat.page = .init(messages: [.init("what did you think about the concert?", author: .other)])
+        var config = AutospeakConfig(debounceSeconds: 1.2, minimumRequestIntervalSeconds: 3)
+        config.conversation.continueWhileTyping = true
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat,
+                                     clock: { time.withLock { $0 } })
+        await c.handleFocusUpdate(draftSnapshot(nil, id: focus))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.nextRequestDate, now.addingTimeInterval(0.15))
+        time.withLock { $0 = now.addingTimeInterval(0.15) }
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 1)
+        await c.handleFocusUpdate(draftSnapshot("i loved the", id: focus))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.nextRequestDate, now.addingTimeInterval(0.15).addingTimeInterval(3))
+        time.withLock { $0 = now.addingTimeInterval(4) }
+        await c.handleFocusUpdate(draftSnapshot("i loved the last", id: focus))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.nextRequestDate, now.addingTimeInterval(4).addingTimeInterval(1.2))
+        XCTAssertEqual(chat.requests.count, 1)
+        config.conversation.emptyEditorDelay = 0.8
+        c.config = config
+        await c.handleFocusUpdate(draftSnapshot(nil, id: focus))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.nextRequestDate, now.addingTimeInterval(4).addingTimeInterval(0.8))
+        config.conversation.instantSuggestions = false
+        c.config = config
+        await c.handleFocusUpdate(draftSnapshot(nil, id: focus))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.nextRequestDate, now.addingTimeInterval(4).addingTimeInterval(1.2))
+    }
+
+    @MainActor func testScreenTextJitterCannotRestartDebounceForever() async {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let time = OSAllocatedUnfairLock(initialState: start)
+        let chat = ChatFixture()
+        chat.transcriptToReturn = "where are we meeting?"
+        let c = AutospeakCoordinator(config: .init(debounceSeconds: 1), backend: chat, capturer: chat, inserter: chat,
+                                     clock: { time.withLock { $0 } })
+        await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.nextRequestDate, start.addingTimeInterval(1))
+        chat.transcriptToReturn = "where are we meetlng?\n12:34"
+        time.withLock { $0.addTimeInterval(1) }
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 1)
+        XCTAssertEqual(c.activeGhostText, "hi")
+    }
+
+    @MainActor func testIncomingMessageCanSupersedeAnOutstandingModelCallWithoutFlashingLateText() async {
+        let chat = ChatFixture()
+        chat.page = .init(messages: [.init("what do you think of the new story?", author: .other, id: "a")])
+        let c = AutospeakCoordinator(config: .init(debounceSeconds: 0, minimumRequestIntervalSeconds: 60),
+                                     backend: chat, capturer: chat, inserter: chat)
+        let stream = AsyncStream<Void>.makeStream()
+        chat.onRequest = { stream.continuation.yield(()) }
+        await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+        let pending = Task { await c.pollCaptureIfNeeded() }
+        for await _ in stream.stream { break }
+        await c.checkIncomingWhileGenerating()
+        XCTAssertTrue(c.isGenerating)
+        XCTAssertEqual(c.requestCount, 1)
+        chat.page = .init(messages: [.init("good night", author: .other, id: "b")])
+        await c.checkIncomingWhileGenerating()
+        XCTAssertFalse(c.isGenerating)
+        chat.onRequest = nil
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "goodnight")
+        let visible = c.activeDisplayedToken
+        chat.suspended?.resume()
+        await pending.value
+        XCTAssertEqual(c.requestCount, 1)
+        XCTAssertEqual(c.activeDisplayedToken, visible)
+        XCTAssertTrue(chat.inserts.isEmpty)
+    }
+
+    @MainActor func testNewMessageWithSameTextRejectsOlderToken() async throws {
+        let chat = ChatFixture()
+        let c = AutospeakCoordinator(config: .init(debounceSeconds: 0), backend: chat, capturer: chat, inserter: chat)
+        chat.page = .init(messages: [.init("thanks", author: .other, id: "1")])
+        await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+        await c.pollCaptureIfNeeded()
+        let token = try XCTUnwrap(c.activeDisplayedToken)
+        chat.page = .init(messages: [.init("thanks", author: .other, id: "2")])
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertTrue(chat.inserts.isEmpty)
+        await c.pollCaptureIfNeeded()
+        XCTAssertNotEqual(c.activeDisplayedToken, token)
+    }
+
+    @MainActor func testInstantRepliesPrecedeDebounceAndManualAndDetailsStillRequestModel() async throws {
+        let chat = ChatFixture()
+        let now = Date()
+        chat.page = .init(messages: [.init("np", author: .me, sentAt: now), .init("thanks", author: .other, sentAt: now)])
+        let c = AutospeakCoordinator(config: .init(debounceSeconds: 30, minimumRequestIntervalSeconds: 60),
+                                      backend: chat, capturer: chat, inserter: chat)
+        let field = draftSnapshot(nil, id: UUID())
+        await c.handleFocusUpdate(field)
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "np")
+        XCTAssertEqual(c.localSuggestionCount, 1)
+        XCTAssertEqual(c.personalMessageCount, 1)
+        XCTAssertEqual(c.requestCount, 0)
+        let old = try XCTUnwrap(c.activeDisplayedToken)
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(c.requestCount, 1)
+        XCTAssertEqual(c.activeGhostText, "hi")
+        XCTAssertEqual(chat.requests.first?.voice?.sampleCount, 1)
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: old)
+        XCTAssertTrue(chat.inserts.isEmpty)
+        await c.handleKeyEvent(.keyD(modifiers: .option))
+        XCTAssertEqual(chat.requests.map(\.mode), [.ambientGhost, .moreDetails])
+        await c.submitSteeringPrompt("more concise")
+        XCTAssertEqual(chat.requests.last?.mode, .steerOrAsk)
+        c.clearMemory()
+        XCTAssertEqual(c.personalMessageCount, 0)
+        XCTAssertNil(c.activeGhostText)
+    }
+
+    @MainActor func testInstantSuggestionsRespectBothOptOutsManualModeAndCustomPersona() async {
+        let chat = ChatFixture()
+        chat.page = .init(messages: [.init("hey", author: .me), .init("hi", author: .other)])
+        let field = draftSnapshot(nil, id: UUID())
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.automaticSuggestions = false
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+        await c.handleFocusUpdate(field)
+        await c.pollCaptureIfNeeded()
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertTrue(chat.captures.isEmpty)
+        config.conversation.automaticSuggestions = true
+        config.conversation.instantSuggestions = false
+        config.conversation.matchMyStyle = false
+        c.config = config
+        await c.handleFocusUpdate(field)
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 1)
+        XCTAssertNil(chat.requests.last?.voice)
+        config.conversation.instantSuggestions = true
+        config.personaStyle = .custom
+        c.config = config
+        await c.handleFocusUpdate(field)
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.last?.personaStyle, .custom)
+        XCTAssertEqual(chat.requests.count, 2)
+        XCTAssertEqual(c.localSuggestionCount, 0)
+    }
+
+    @MainActor func testPersonalizedReplyCannotSurviveEditsEscapeOrFocusChanges() async throws {
+        let chat = ChatFixture()
+        let c = AutospeakCoordinator(config: .init(debounceSeconds: 10), backend: chat, capturer: chat, inserter: chat)
+        chat.page = .init(messages: [.init("thanks", author: .other, id: "1")])
+        await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+        await c.pollCaptureIfNeeded()
+        let token = try XCTUnwrap(c.activeDisplayedToken)
+        await c.handleKeyEvent(.escape)
+        await c.pollCaptureIfNeeded()
+        XCTAssertNil(c.activeGhostText)
+        chat.page = .init(messages: [.init("hey", author: .other, id: "1")])
+        await c.pollCaptureIfNeeded()
+        let current = try XCTUnwrap(c.activeDisplayedToken)
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
+        XCTAssertTrue(chat.inserts.isEmpty)
+        chat.page = .init(messages: [.init("Hey", author: .other, id: "1")])
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: current)
+        XCTAssertTrue(chat.inserts.isEmpty)
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertTrue(chat.requests.isEmpty)
+        await c.handleFocusUpdate(nil)
+        XCTAssertNil(c.contextSummary)
+    }
+
+    @MainActor func testExactDraftCacheOnlyWithinVerifiedFieldAndThirtySeconds() async throws {
+        let time = OSAllocatedUnfairLock(initialState: Date())
+        let chat = ChatFixture()
+        chat.page = .init(messages: [.init("which draft looks best?", author: .other)])
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.continueWhileTyping = true
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat,
+                                      clock: { time.withLock { $0 } })
+        let id = UUID()
+        func suggest(_ text: String, field: UUID) async {
+            await c.handleFocusUpdate(draftSnapshot(text, id: field))
+            chat.modelReply = text + " instead"
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, " instead")
+        }
+        await suggest("the red one", field: id)
+        let old = try XCTUnwrap(c.activeDisplayedToken)
+        await suggest("the green one", field: id)
+        await suggest("the red one", field: id)
+        XCTAssertEqual(chat.requests.count, 2)
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: old)
+        XCTAssertTrue(chat.inserts.isEmpty)
+        time.withLock { $0.addTimeInterval(31) }
+        await suggest("the green one", field: id)
+        XCTAssertEqual(chat.requests.count, 3)
+        await suggest("the green one", field: UUID())
+        XCTAssertEqual(chat.requests.count, 4)
+    }
+
+    @MainActor func testPersonalSuggestionsRespectTimeCutoffOnVerifiedPageAndDraftRechecks() async throws {
+        let now = Date()
+        let time = OSAllocatedUnfairLock(initialState: now)
+        let same = OSAllocatedUnfairLock(initialState: true)
+        let chat = ChatFixture()
+        chat.page = .init(messages: [.init("what time?", author: .me, sentAt: now.addingTimeInterval(-58)),
+                                    .init("want to grab lunch?", author: .other, sentAt: now)]) { same.withLock { $0 } }
+        var config = AutospeakConfig(debounceSeconds: 5)
+        config.conversation.historyMinutes = 1
+        config.conversation.continueWhileTyping = true
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat,
+                                      clock: { time.withLock { $0 } })
+        let id = UUID()
+        await c.handleFocusUpdate(draftSnapshot(nil, id: id))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "what time?")
+        time.withLock { $0.addTimeInterval(3) }
+        await c.handleFocusUpdate(draftSnapshot("what", id: id))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.personalMessageCount, 0)
+        XCTAssertEqual(c.activeGhostText, " time were you thinking?")
+        same.withLock { $0 = false }
+        chat.page = .init(messages: [.init("let's skip it", author: .other, sentAt: now)])
+        await c.handleFocusUpdate(draftSnapshot("wha", id: id))
+        await c.pollCaptureIfNeeded()
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertTrue(c.awaitingDebounce)
+    }
+
     @MainActor func testPageVerificationReusesStableRowsButRejectsEditsAndExpiredHistoryOnTab() async throws {
         for condition in ["unchanged", "edited", "expired", "changed focus"] {
             let chat = ChatFixture()

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct ConversationPreferences: Codable, Equatable, Sendable {
@@ -9,6 +10,30 @@ public struct ConversationPreferences: Codable, Equatable, Sendable {
     public var continueWhileTyping = false
     public var refreshSeconds: TimeInterval = 1.5
     public var contextCharacters = 16_000
+    // Optional storage keeps older settings files readable.
+    private var instant: Bool?
+    private var personalize: Bool?
+    private var names: [String]?
+    private var emptyPause: TimeInterval?
+
+    public var instantSuggestions: Bool {
+        get { instant ?? true }
+        set { instant = newValue }
+    }
+    public var matchMyStyle: Bool {
+        get { personalize ?? true }
+        set { personalize = newValue }
+    }
+    /// Only an empty, structurally identified editor uses the shorter delay.
+    /// Keep the user's typing pause for both drafts and opt-out configurations.
+    public var emptyEditorDelay: TimeInterval {
+        get { min(30, max(0, emptyPause ?? 0.15)) }
+        set { emptyPause = newValue }
+    }
+    public var discordDisplayNames: [String] {
+        get { names ?? [] }
+        set { names = Array(newValue.prefix(20)) }
+    }
 
     public init() {}
 
@@ -71,6 +96,11 @@ public struct ContextSummary: Equatable, Sendable {
 /// One active conversation. The app drops this on loss of consent, identity or focus.
 /// A page is authoritative for edits and deletions. Retain a prefix only when the pages overlap.
 struct ConversationHistory {
+    struct Turn: Equatable {
+        let text: String
+        let author: ChatMessage.Author
+    }
+
     private struct Row {
         let key: String
         let text: String
@@ -84,7 +114,45 @@ struct ConversationHistory {
     private var identity: String?
     private var lastScreenText: (hash: String, firstSeen: Date)?
     private var verifiedInterval: ClosedRange<Date>?
+    private var pageCache: (digest: SHA256.Digest, settings: ConversationPreferences, valid: ClosedRange<Date>,
+                            text: String, summary: ContextSummary)?
+    private(set) var turns: [Turn] = []
+    private(set) var familiarPhrases: [String] = []
+    private(set) var voice = PersonalVoice()
+    private(set) var textFingerprint = ""
+    var verifiedText: String? { pageCache?.text }
     private let privacy = PrivacyGuard()
+
+    // Length-prefix every field. A chat message can contain any separator.
+    private static func digest(_ page: ConversationPage) -> SHA256.Digest {
+        var data: [UInt8] = []
+        data.reserveCapacity(min(rowLimit, page.messages.count) * 96)
+        func number(_ value: UInt64) {
+            withUnsafeBytes(of: value) { data.append(contentsOf: $0) }
+        }
+        func append(_ value: String) {
+            var value = value
+            value.withUTF8 { bytes in
+                number(UInt64(bytes.count))
+                data.append(contentsOf: bytes)
+            }
+        }
+        data.append(page.reachedReadLimit ? 1 : 0)
+        number(UInt64(page.messages.count))
+        for row in page.messages.suffix(rowLimit) {
+            switch row.author {
+            case .me: data.append(1)
+            case .other: data.append(2)
+            case .unknown: data.append(3)
+            case .participant(let key): data.append(4); append(key)
+            }
+            data.append(row.visible ? 1 : 0)
+            number(row.sentAt?.timeIntervalSinceReferenceDate.bitPattern ?? UInt64.max)
+            if let id = row.id { data.append(1); append(id) } else { data.append(0) }
+            append(row.text)
+        }
+        return SHA256.hash(data: data)
+    }
 
     func canReusePage(at date: Date) -> Bool {
         verifiedInterval?.contains(date) == true
@@ -104,15 +172,28 @@ struct ConversationHistory {
         verifiedInterval = nil
         guard let page = capture.page else {
             rows.removeAll()
+            turns = []
+            familiarPhrases = []
+            voice = PersonalVoice()
+            pageCache = nil
             let raw = privacy.redactSensitivePatterns(in: capture.transcript).trimmingCharacters(in: .whitespacesAndNewlines)
             let hash = ChangeDetector.fingerprint(ChangeDetector.normalizedTranscript(raw))
             if lastScreenText?.hash != hash { lastScreenText = (hash, now) }
             let usable = onlyVisible || (settings.includeUndatedVisible && (lastScreenText?.firstSeen ?? now) >= cutoff)
             let text = usable ? String(raw.suffix(limit)) : ""
+            textFingerprint = usable && text == raw ? hash : ChangeDetector.fingerprint(ChangeDetector.normalizedTranscript(text))
             return (text, ContextSummary(messageCount: text.isEmpty ? 0 : 1, includesUndated: true, isScreenText: true, limited: raw.count > limit))
         }
 
         lastScreenText = nil
+        let digest = Self.digest(page)
+        if let cached = pageCache, cached.settings == settings, cached.valid.contains(now), cached.digest == digest {
+            if page.verifyUnchanged != nil, !onlyVisible, page.messages.allSatisfy({ $0.sentAt != nil }) {
+                verifiedInterval = cached.valid
+            }
+            return (cached.text, cached.summary)
+        }
+        pageCache = nil
         let pageRows = page.messages.suffix(Self.rowLimit)
         func withinWindow(_ row: ChatMessage) -> Bool {
             guard !onlyVisible else { return row.visible }
@@ -172,14 +253,9 @@ struct ConversationHistory {
         }
         rows = Array((prefix + incoming).suffix(Self.rowLimit))
         let eligible = rows.filter { onlyVisible || ($0.sentAt ?? $0.firstSeen) >= cutoff }
-        if !onlyVisible, page.verifyUnchanged != nil,
-           pageRows.allSatisfy({ $0.sentAt.map { $0 <= now.addingTimeInterval(60) } == true }),
-           let oldest = eligible.compactMap(\.sentAt).min() {
-            // An unchanged page can still age out of the requested interval.
-            verifiedInterval = now...max(now, oldest.addingTimeInterval(settings.window))
-        }
         var participants: [String: Int] = [:]
         var parts: [String] = []
+        var kept: [Turn] = []
         var left = limit
         var limited = page.reachedReadLimit || page.messages.count > Self.rowLimit || prefix.count + incoming.count > Self.rowLimit
         var hasUndated = false
@@ -188,7 +264,7 @@ struct ConversationHistory {
             switch row.author {
             case .me: speaker = "[Me] "
             case .other: speaker = "[Other] "
-            case .unknown: speaker = ""
+            case .unknown: speaker = row.text.hasPrefix("[") && !row.text.hasPrefix("[REDACTED]") ? "[Unknown] " : ""
             case .participant(let key):
                 if participants[key] == nil { participants[key] = participants.count + 1 }
                 speaker = "[Speaker \(participants[key]!)] "
@@ -203,10 +279,31 @@ struct ConversationHistory {
                 break
             }
             parts.append(line)
+            kept.append(Turn(text: row.text, author: row.author))
             left -= line.count + 1
             hasUndated = hasUndated || row.sentAt == nil
         }
         let summary = ContextSummary(messageCount: parts.count, includesUndated: hasUndated, isScreenText: false, limited: limited)
-        return (parts.reversed().joined(separator: "\n"), summary)
+        let text = parts.reversed().joined(separator: "\n")
+        // Only complete, in-budget rows with structural sender metadata can influence personal style.
+        turns = kept.reversed()
+        voice = settings.matchMyStyle ? PersonalVoice(turns: turns) : PersonalVoice()
+        familiarPhrases = settings.matchMyStyle && settings.continueWhileTyping && settings.instantSuggestions
+            ? InstantSuggestions.repeatedPhrases(in: turns) : []
+        // An identically worded message can be a new turn. Keep the local row
+        // identity in the acceptance token's context, never in the model input.
+        let tailKey = eligible.last.map { ChangeDetector.fingerprint($0.key) } ?? ""
+        textFingerprint = ChangeDetector.fingerprint("page\u{0}" + tailKey + text)
+        // A byte-identical page can still age out, or a future timestamp can enter the interval.
+        if onlyVisible || !pageRows.contains(where: { ($0.sentAt ?? now) > now.addingTimeInterval(60) }) {
+            let oldest = eligible.lazy.map { $0.sentAt ?? $0.firstSeen }.min()
+            let until = onlyVisible ? Date.distantFuture : oldest?.addingTimeInterval(settings.window) ?? now
+            let interval = now...max(now, until)
+            pageCache = (digest, settings, interval, text, summary)
+            if page.verifyUnchanged != nil, !onlyVisible, pageRows.allSatisfy({ $0.sentAt != nil }) {
+                verifiedInterval = interval
+            }
+        }
+        return (text, summary)
     }
 }

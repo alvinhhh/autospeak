@@ -54,6 +54,10 @@ final class CodexBackendTests: XCTestCase {
                 XCTAssertEqual(args, [
                     "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
                     "--disable", "shell_tool", "--disable", "apps", "--disable", "browser_use", "--disable", "computer_use", "--disable", "sleep_tool",
+                    "-c", "features.plugins=false", "-c", "features.remote_plugin=false", "-c", "features.memories=false",
+                    "-c", "features.multi_agent=false", "-c", "features.hooks=false", "-c", "features.shell_snapshot=false",
+                    "-c", "features.image_generation=false", "-c", "features.chronicle=false", "-c", "features.sqlite=false",
+                    "-c", #"history.persistence="none""#,
                     "-c", #"web_search="disabled""#,
                     "-s", "read-only", "--skip-git-repo-check", "-C", dir.path,
                     "-c", #"model_reasoning_effort="low""#,
@@ -225,6 +229,48 @@ final class CodexBackendTests: XCTestCase {
         }
         do { _ = try await CodexBackend(config: config, runner: runner).generateSuggestions(for: request()); XCTFail() }
         catch AutospeakError.invalidModelResponse {}
+    }
+
+    func testInlineSchemaHasOnlyRepliesAndKeepsToneWithStrictDecoding() async throws {
+        let runner = FixtureRunner { _, _, dir in
+            let schema = try Data(contentsOf: dir.appendingPathComponent("schema.json"))
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: schema) as? [String: Any])
+            XCTAssertEqual(object["required"] as? [String], ["suggestions"])
+            XCTAssertEqual(object["additionalProperties"] as? Bool, false)
+            try #"{"suggestions":[{"text":"hi","tone":"casual"}]}"#
+                .write(to: dir.appendingPathComponent("out.json"), atomically: false, encoding: .utf8)
+            return (0, "")
+        }
+        let result = try await CodexBackend(config: config, runner: runner).generateSuggestions(for: request(mode: .ambientGhost))
+        XCTAssertEqual(result.suggestions.first?.tone, "casual")
+        XCTAssertEqual(result.suggestions.first?.text, "hi")
+        XCTAssertTrue(result.terms.isEmpty)
+        for output in [#"{"suggestions":[{"text":"hi"}]}"#, #"{"suggestions":[{"text":"hi","tone":"t","sender":"a"}]}"#,
+                       #"{"suggestions":[]}"#, #"{"suggestions":[{"text":"hi","tone":null}]}"#] {
+            let invalid = FixtureRunner { _, _, dir in
+                try output.write(to: dir.appendingPathComponent("out.json"), atomically: false, encoding: .utf8)
+                return (0, "")
+            }
+            do {
+                _ = try await CodexBackend(config: config, runner: invalid).generateSuggestions(for: request(mode: .ambientGhost))
+                XCTFail("Unexpected inline output accepted")
+            } catch AutospeakError.invalidModelResponse {}
+        }
+    }
+
+    func testRunnerDeliversExactInputAcrossPipeAndLargeFallback() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("autospeak-input-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for size in [0, 1, 5_000, 96_000] {
+            let input = Data(String(repeating: "é", count: size).utf8)
+            let result = try await FoundationCodexProcessRunner().run(
+                executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", "/usr/bin/wc -c >&2"],
+                stdin: input, directory: folder, timeout: 5)
+            XCTAssertEqual(result.status, 0)
+            XCTAssertEqual(Int(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)), input.count)
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+        }
     }
 
     func testMockModes() async throws {
