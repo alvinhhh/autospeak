@@ -106,6 +106,12 @@ private enum ConfigStore {
     c.focusRevalidator = { [weak trackerInstance] in
       trackerInstance?.readLiveSnapshot()
     }
+    capture.onFirstComposerCapture = { [weak self] snapshot in
+      guard let self, self.c.isCapturing, self.c.config.isEnabled, !self.c.isDetailsOpen,
+            self.c.activeSnapshot == snapshot, self.latest == snapshot else { return }
+      if self.overlay == nil { self.overlay = GhostTextOverlayPanel() }
+      self.capture.onFirstComposerCapture = nil
+    }
 
     item.button?.image = NSImage(
       systemSymbolName: "text.bubble", accessibilityDescription: "Autospeak")
@@ -310,6 +316,7 @@ private enum ConfigStore {
         if lastRender?.text != text || lastRender?.snapshot != snapshot || lastRender?.image !== c.latestComposerPatch {
           let ghost = overlay ?? GhostTextOverlayPanel()
           overlay = ghost
+          capture.onFirstComposerCapture = nil
           lastRenderResult = ghost.show(c, displays: tracker.currentDisplayDescriptors())
           if case .rendered = lastRenderResult { lastRender = (text, snapshot, c.latestComposerPatch) }
           else { lastRender = nil }

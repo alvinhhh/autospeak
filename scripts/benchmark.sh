@@ -9,6 +9,15 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 swift build -c release --jobs 3 --target AutospeakCore -Xswiftc -Osize >&2
 bin=$(swift build -c release --show-bin-path)
+if [[ "$*" == "--panel" || "$*" == "--panel-serial" ]]; then
+  swiftc -Osize -whole-module-optimization -swift-version 6 -parse-as-library \
+    -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
+    Sources/AutospeakApp/Overlay/GhostTextOverlayPanel.swift \
+    Sources/AutospeakApp/Simulation/VisualSimulationHarness.swift \
+    Benchmarks/Panel.swift -o "$scratch/panel"
+  "$scratch/panel" "$@"
+  exit 0
+fi
 swiftc -O -parse-as-library -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
     Benchmarks/Replay.swift -o "$scratch/replay"
 "$scratch/replay" "$@"

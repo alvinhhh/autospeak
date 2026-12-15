@@ -7,6 +7,7 @@ import Vision
 final class ScreenCaptureService: WindowContextCapturing, Sendable {
   private let privacy = PrivacyGuard()
   private let tracker: AccessibilityTracker
+  @MainActor var onFirstComposerCapture: ((FocusedComposerSnapshot) -> Void)?
 
   init(tracker: AccessibilityTracker) { self.tracker = tracker }
 
@@ -29,6 +30,16 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     try await readContext(for: snapshot, includePNGData: false, needsPatch: false)
   }
 
+  @MainActor private func verifiedAnchor(for snapshot: FocusedComposerSnapshot, needsPatch: Bool) -> ConversationAnchor? {
+    guard let anchor = tracker.conversationAnchor(for: snapshot) else { return nil }
+    // Release the capture worker immediately. AppKit can build the first panel
+    // on its next turn while the worker waits for the editor and window server.
+    if needsPatch, snapshot.canSuggestInline, let prepare = onFirstComposerCapture {
+      DispatchQueue.main.async { prepare(snapshot) }
+    }
+    return anchor
+  }
+
   private func readContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool, needsPatch: Bool) async throws -> CapturedWindowContext {
     guard hasScreenRecordingPermission() else {
       throw AutospeakError.captureUnavailable("Screen Recording permission required")
@@ -39,7 +50,7 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     guard let contentFrameAX = snapshot.contentFrameAX else {
       throw AutospeakError.captureUnavailable("Verified conversation container bounds required")
     }
-    guard let anchor = await tracker.conversationAnchor(for: snapshot) else {
+    guard let anchor = await verifiedAnchor(for: snapshot, needsPatch: needsPatch && !includePNGData) else {
       throw AutospeakError.captureUnavailable("The active conversation changed.")
     }
     // Independent window capture and AX traversal are separate IPC paths. Overlap

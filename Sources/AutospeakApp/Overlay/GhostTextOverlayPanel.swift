@@ -53,14 +53,14 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
       return .hidden
     }
     view.image = NSImage(cgImage: rendered.image, size: plan.overlayFrameAppKit.size)
-    panel.setFrame(plan.overlayFrameAppKit, display: true)
+    if panel.frame != plan.overlayFrameAppKit { panel.setFrame(plan.overlayFrameAppKit, display: true) }
     panel.orderFrontRegardless()
     RuntimeDiagnostics.record("Overlay", "Inline text displayed")
     return .rendered(wasTruncated: rendered.wasTruncated)
   }
 
   func hide() {
-    view.image = nil
-    panel.orderOut(nil)
+    if view.image != nil { view.image = nil }
+    if panel.isVisible { panel.orderOut(nil) }
   }
 }
