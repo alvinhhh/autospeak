@@ -476,6 +476,7 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
         get { remoteRefresh ?? false }
         set { remoteRefresh = newValue }
     }
+    public var refreshesOnDevice: Bool { usesLocalModel && !refreshWithCodex }
     public var fullLocalHistory: Bool {
         get { fullHistoryOnDevice ?? false }
         set { fullHistoryOnDevice = newValue }

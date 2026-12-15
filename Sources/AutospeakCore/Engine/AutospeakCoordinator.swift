@@ -498,6 +498,9 @@ import Foundation
             clearMemory()
             return
         }
+        let refresh = force && requireInlineTarget && config.refreshesOnDevice
+            ? LocalReply.Refresh(fingerprint: bundleTranscriptFingerprint, bundle: currentBundle,
+                                 index: selectedSuggestionIndex, draft: snapshot.draft) : nil
         if force {
             dismissedFingerprint = nil
             invalidate()
@@ -513,7 +516,7 @@ import Foundation
         isCapturing = true
         let op = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.executeRequest(snapshot: snapshot, app: app, mode: mode, force: force, prompt: prompt)
+            await self.executeRequest(snapshot: snapshot, app: app, mode: mode, force: force, prompt: prompt, refresh: refresh)
         }
         activeOperationTask = op
         await op.value
@@ -525,11 +528,12 @@ import Foundation
         app: SupportedChatApp,
         mode: SuggestionRequestMode,
         force: Bool,
-        prompt: String?
+        prompt: String?,
+        refresh: LocalReply.Refresh?
     ) async {
         var snapshot = snapshot
         let requireInlineTarget = (mode == .ambientGhost)
-        let onDevice = requireInlineTarget && config.usesLocalModel && (!force || !config.refreshWithCodex)
+        let onDevice = requireInlineTarget && (force ? config.refreshesOnDevice : config.usesLocalModel)
         var generation = detector.generationID
         var dispatchedHash: String?
         do {
@@ -710,7 +714,8 @@ import Foundation
             }
             isGenerating = true
             status = .generating(app)
-            let response = try await provider.generateSuggestions(for: request)
+            let generated = try await provider.generateSuggestions(for: request)
+            let response = refresh?.order(generated, fingerprint: normalizedFingerprint) ?? generated
             let bundle = snapshot.draft.map { DraftCompletion.continuations(response, after: $0) } ?? response
             guard generation == detector.generationID, !Task.isCancelled else { return }
             if requireInlineTarget, let focused = activeSnapshot, focused.focusesPreview(snapshot) {
@@ -815,6 +820,13 @@ import Foundation
             next = config.isEnabled ? .idle : .paused
         }
         if next != status { status = next }
+    }
+
+    public func refreshDetails() async {
+        guard isDetailsOpen else { return }
+        previewedTruncatedSuggestion = nil
+        pendingManualCopyReply = nil
+        await runOperation(.moreDetails, force: true)
     }
 
     public func submitSteeringPrompt(_ prompt: String) async {
@@ -974,9 +986,7 @@ import Foundation
         case .consumeAndToggleDetails:
             isDetailsOpen.toggle()
             if isDetailsOpen {
-                previewedTruncatedSuggestion = nil
-                pendingManualCopyReply = nil
-                await runOperation(.moreDetails, force: true)
+                await refreshDetails()
             } else {
                 // Closing Details cleanly clears stale state and returns to Watching (never "Ready" with nil activeGhostText).
                 previewedTruncatedSuggestion = nil
@@ -986,11 +996,16 @@ import Foundation
                 updateStatus()
             }
         case .consumeAndRefresh:
-            previewedTruncatedSuggestion = nil
-            pendingManualCopyReply = nil
-            // When Details is open, Refresh refreshes More Details (even with a non-empty draft!).
-            let refreshMode: SuggestionRequestMode = isDetailsOpen ? .moreDetails : .ambientGhost
-            await runOperation(refreshMode, force: true)
+            // A truncated reply can open Details without ever contacting Codex.
+            // Keep the user's choice for Option-R even while that panel is open.
+            if isDetailsOpen && !config.refreshesOnDevice {
+                await refreshDetails()
+            } else {
+                guard activeSnapshot?.canSuggestInline == true else { return .passThrough }
+                if isDetailsOpen { isDetailsOpen = false }
+                pendingManualCopyReply = nil
+                await runOperation(.ambientGhost, force: true)
+            }
         case .dismissGhostAndPassThrough:
             if event == .escape {
                 dismissedFingerprint = bundleTranscriptFingerprint

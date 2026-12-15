@@ -13,7 +13,7 @@ To include the suggestion in a screenshot, press Command–Shift–4 and drag ar
 | Tab | Insert the visible suggestion. If it is cut off, preview it in More Details. |
 | Option–Tab | Cycle through suggestions. |
 | Escape | Dismiss the suggestion for the current text. |
-| Option–R | Request a fresh suggestion. |
+| Option–R | Request a fresh suggestion. On-device refresh puts new alternatives first when available. |
 | Option–D | Open or close More Details to see alternatives, explain a term or steer a reply. |
 | 1–5 | With More Details open and the chat textbox focused, insert the corresponding reply. |
 
@@ -25,7 +25,7 @@ Open the text bubble in the menu bar and choose **Settings**.
 
 - **Inline replies** in Suggestions selects Codex or **On this Mac**. On an Apple silicon Mac, download the optional 731 MB model in Settings first. After installation, **On-Device Replies** in the menu bar also switches between them. The selected Codex model stays saved.
 - **Local context** defaults to recent and relevant messages from the selected history. It keeps the latest incoming post separate and selects up to six earlier messages for context. **Full selected history** uses the available interval up to the app limits and the model’s 32,768-token window. The newest text takes priority when space runs out. Very long histories can take over a minute.
-- **Use Codex for ⌥R** lets you ask Codex for a fresh reply while automatic replies and draft completions stay on the Mac. With that option off, Option–R uses the selected inline model. **More Details** and its follow-up questions always use Codex.
+- **Use Codex for ⌥R** lets you ask Codex for a fresh reply while automatic replies and draft completions stay on the Mac. With **On this Mac** selected and the switch off, Option–R returns to the textbox and refreshes locally even when the Details panel is open. Opening **More Details** with Option–D, choosing **Refresh via Codex** or asking a follow-up uses Codex. Previewing a truncated reply with Tab makes no request.
 - **Codex model** lists models from the local Codex model cache. Select Codex default, choose a listed model or apply a custom model ID. Account and model availability depend on the signed-in Codex installation.
 - **Codex inline speed** is saved separately for each Codex model. Standard is the default. Fast and Ultrafast can use more of your plan allowance. Ultrafast appears only for models that advertise it. More Details and follow-up questions use Standard. Autospeak checks the completed Codex reply and the current chat before displaying it, while the CLI finishes shutting down.
 - **Instant suggestions** is on by default. Common greetings, thanks, invitations and familiar endings can appear without running a model. For a Discord GIF in an English conversation, Autospeak can suggest asking where it came from. Other messages and custom styles use the selected model. The counters distinguish instant or cached results, on-device inference and Codex requests.

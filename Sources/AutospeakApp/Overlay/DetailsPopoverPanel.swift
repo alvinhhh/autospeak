@@ -49,10 +49,21 @@ private struct DetailsView: View {
   var body: some View {
     VStack(alignment: .leading) {
       HStack {
-        Label(c.activeApp?.displayName ?? "Chat", systemImage: "text.bubble")
+        Label(c.activeApp == .messages ? "Messages" : c.activeApp?.displayName ?? "Chat", systemImage: "text.bubble")
         Spacer()
-        Button("Refresh") { Task { await c.handleKeyEvent(.keyR(modifiers: .option)) } }
+        if c.config.refreshesOnDevice {
+          Button("Refresh inline on this Mac", systemImage: "arrow.clockwise") {
+            Task { await c.handleKeyEvent(.keyR(modifiers: .option)) }
+          }
+          .labelStyle(.iconOnly)
           .keyboardShortcut("r", modifiers: .option)
+          .disabled(c.activeSnapshot?.canSuggestInline != true)
+          .help("Refresh the inline suggestion on this Mac (⌥R)")
+        }
+        Button(c.config.usesLocalModel ? "Refresh via Codex" : "Refresh") {
+          Task { await c.refreshDetails() }
+        }
+        .keyboardShortcut(c.config.refreshesOnDevice ? nil : KeyboardShortcut("r", modifiers: .option))
         Button("Close") { Task { await c.handleKeyEvent(.keyD(modifiers: .option)) } }
           .keyboardShortcut("d", modifiers: .option)
       }
@@ -121,7 +132,7 @@ private struct DetailsView: View {
             }
             if !b.terms.isEmpty { Text("Terms and slang").bold() }
             ForEach(Array(b.terms.prefix(PromptSanitizer.maxTerms))) {
-              Text($0.term).bold() + Text("  " + $0.explanation)
+              Text("\(Text($0.term).bold())  \($0.explanation)")
             }
             if let answer = b.answerToUserQuestion {
               Text("Answer").bold()
@@ -146,7 +157,9 @@ private struct DetailsView: View {
                     Text(String(i + 1))
                     Text(s.text)
                     Spacer()
-                    Text(s.tone).font(.caption).padding(3).background(.thinMaterial, in: Capsule())
+                    if !s.tone.isEmpty {
+                      Text(s.tone).font(.caption).padding(3).background(.thinMaterial, in: Capsule())
+                    }
                   }
                 }
                 .disabled(c.isBusy || token == nil)
@@ -166,7 +179,7 @@ private struct DetailsView: View {
       }
       HStack {
         TextField("Ask what a term means or steer the reply", text: $prompt)
-        Button("Ask") {
+        Button(c.config.usesLocalModel ? "Ask Codex" : "Ask") {
           let input = prompt
           prompt = ""
           Task { await c.submitSteeringPrompt(input) }

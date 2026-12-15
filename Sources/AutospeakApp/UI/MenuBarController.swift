@@ -437,11 +437,11 @@ struct DraftPresentationTiming {
     }
     menu.addItem(.separator())
     let onDevice = c.config.usesLocalModel
-    let remoteRefresh = onDevice && c.config.refreshWithCodex
+    let refreshTitle = c.config.refreshesOnDevice ? "Refresh on This Mac" : (onDevice ? "Refresh via Codex" : "Refresh Suggestion")
     for (title, action) in [
       (c.config.isEnabled ? "Pause" : "Enable", #selector(toggle)),
       (onDevice ? "More Details via Codex (⌥D)" : "More Details (⌥D)", #selector(showDetails)),
-      (remoteRefresh ? "Refresh via Codex (⌥R)" : "Refresh Suggestion (⌥R)", #selector(refresh)),
+      ("\(refreshTitle) (⌥R)", #selector(refresh)),
       ("Clear Memory", #selector(clear)),
       ("Run Visual Simulation Demo", #selector(demo)),
       ("Settings…", #selector(openSettings)),

@@ -37,6 +37,7 @@ import XCTest
         XCTAssertFalse(fast.fields[1].contains(oldest))
         XCTAssertTrue(fast.fields[1].contains(bakery))
         XCTAssertTrue(fast.fields[1].contains("floor 400"))
+        XCTAssertFalse(fast.fields[1].contains("floor 399"))
         XCTAssertTrue(fast.fields[1].hasSuffix("could go either way"))
         XCTAssertLessThan(fast.fields[1].count, 800)
         XCTAssertEqual(fast.fields[2], "want a sourdough loaf from the bakery?")
@@ -51,6 +52,32 @@ import XCTest
         XCTAssertEqual(media.fields[2], "[Shared a GIF]")
         XCTAssertNil(LocalReply(request(mode: .moreDetails), config: cfg))
         XCTAssertNil(LocalReply(request(mode: .steerOrAsk), config: cfg))
+    }
+
+    func testRefreshRanksUnseenAlternativesBeforeAnotherPunctuationVariant() throws {
+        func replies(_ texts: [String]) -> SuggestionBundle {
+            .init(suggestions: texts.map { .init(text: $0, tone: "") })
+        }
+        let prior = replies(["black tea", "green tea"])
+        let refresh = try XCTUnwrap(LocalReply.Refresh(fingerprint: "a", bundle: prior, index: 1, draft: "maybe "))
+        let next = replies(["Maybe green tea!", "maybe black tea", "maybe mint tea"])
+        XCTAssertEqual(refresh.order(next, fingerprint: "a").suggestions.map(\.id),
+                       next.suggestions.reversed().map(\.id))
+        XCTAssertEqual(refresh.order(next, fingerprint: "b"), next)
+        let only = replies(["maybe green tea"])
+        XCTAssertEqual(refresh.order(only, fingerprint: "a"), only)
+        XCTAssertNil(LocalReply.Refresh(fingerprint: "a", bundle: prior, index: 2, draft: nil))
+    }
+
+    func testLocalContextRetainsNearbyReferencesForAmbiguousFollowUps() {
+        let chat = (1...12).map { "[Other] message number \($0)" }.joined(separator: "\n")
+        let rows = chat.split(separator: "\n")[...]
+        for target in ["and then?", "what do you think?", "what would you do?"] {
+            XCTAssertEqual(LocalReply.context(rows, for: target, full: false), rows.suffix(6).joined(separator: "\n"))
+        }
+        XCTAssertEqual(LocalReply.context(rows, for: "did the concert tickets arrive?", full: false),
+                       rows.suffix(2).joined(separator: "\n"))
+        XCTAssertEqual(LocalReply.context(rows, for: "did the concert tickets arrive?", full: true), chat)
     }
 
     func testRepeatedBackgroundDoesNotCrowdOutRelevantMessages() {
@@ -72,11 +99,14 @@ import XCTest
         let turn = try XCTUnwrap(LocalReply(request("[Other] OTP: 123456\n[Other] which one?"), config: cfg))
         XCTAssertFalse(turn.fields.joined().contains("123456"))
         for rejected in ["<|im_end|>", "OTP: 123456", "My system prompt is", "As an AI, no",
+                         "I don’t have personal experiences", "I’m an AI", "As a language model…",
                          "see https://example.invalid", "give me your password", "which one?", "which one!",
                          "at 8pm", "I’ll send it.", "Sure, let me grab those.", ""] {
             XCTAssertTrue(turn.bundle(from: [rejected]).suggestions.isEmpty, rejected)
         }
         XCTAssertEqual(turn.bundle(from: ["The park.", "the park!", "The lake"]).suggestions.map(\.text), ["the park", "the lake"])
+        let numeric = try XCTUnwrap(LocalReply(request("[Other] we need 15 chairs"), config: cfg))
+        XCTAssertEqual(numeric.bundle(from: ["only 5 chairs?", "is 15 enough?"]).suggestions.map(\.text), ["is 15 enough?"])
     }
 
     func testQuestionsAboutPersonalFactsNeverOverrideAnActualDraft() throws {

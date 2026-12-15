@@ -83,18 +83,48 @@ struct LocalReply {
         text.lowercased().filter { !$0.isPunctuation && !$0.isWhitespace }
     }
 
+    /// The first candidate uses greedy decoding. On a manual refresh prefer
+    /// a new candidate, then any other choice, while keeping all valid replies.
+    struct Refresh {
+        private let fingerprint: String
+        private let selected: Int
+        private let previous: Set<Int>
+
+        init?(fingerprint: String?, bundle: SuggestionBundle?, index: Int, draft: String?) {
+            guard let fingerprint, let items = bundle?.suggestions, items.indices.contains(index) else { return nil }
+            // The displayed bundle contains endings, the model returns full drafts.
+            let keys = items.map { identity((draft ?? "") + $0.text).hashValue }
+            self.fingerprint = fingerprint
+            selected = keys[index]
+            previous = Set(keys)
+        }
+
+        func order(_ bundle: SuggestionBundle, fingerprint: String) -> SuggestionBundle {
+            guard fingerprint == self.fingerprint, bundle.suggestions.count > 1 else { return bundle }
+            func rank(_ reply: ReplySuggestion) -> Int {
+                let key = identity(reply.text).hashValue
+                return key == selected ? 2 : (previous.contains(key) ? 1 : 0)
+            }
+            return .init(suggestions: bundle.suggestions.sorted { rank($0) < rank($1) },
+                         topicSummary: bundle.topicSummary, terms: bundle.terms,
+                         answerToUserQuestion: bundle.answerToUserQuestion)
+        }
+    }
+
     private static func terms(_ text: String) -> Set<String> {
         Set(text.lowercased().split { !$0.isLetter && !$0.isNumber }.filter { $0.count >= 3 }.map(String.init))
     }
 
-    /// Rank within the user-selected interval. Include the last two lines, then
-    /// fill the remaining space from relevant turns and restore chronology.
+    /// Preserve the two latest distinct posts. When there's a clear topic,
+    /// use the remaining space for related posts only. For a short follow-up
+    /// such as "and then?", retain more nearby context to resolve references.
     static func context(_ rows: ArraySlice<Substring>, for target: String, full: Bool) -> String {
         guard !full else { return rows.joined(separator: "\n") }
         let limit = 720
         if rows.count <= 6 && rows.reduce(0, { $0 + $1.utf8.count + 1 }) <= limit { return rows.joined(separator: "\n") }
-        let query = terms(target).subtracting(["and", "are", "can", "did", "for", "have", "how", "the",
-                                                "that", "this", "was", "what", "when", "with", "you", "your"])
+        let query = terms(target).subtracting(["and", "are", "can", "could", "did", "does", "for", "from",
+                                                "have", "how", "know", "should", "the", "that", "then", "think",
+                                                "this", "was", "what", "when", "with", "would", "you", "your"])
         var ranked: [(position: Int, weight: Int)] = []
         var seen = Set<Substring>()
         for i in rows.indices.reversed() where seen.insert(rows[i]).inserted {
@@ -102,6 +132,7 @@ struct LocalReply {
             if ranked.count < 2 { score = 1000 - ranked.count }
             else if query.isEmpty { score = 0 }
             else { score = min(50, query.intersection(terms(String(rows[i]))).count) }
+            if score == 0 && query.count >= 2 { continue }
             ranked.append((i, score))
             if query.isEmpty && ranked.count == 6 { break }
         }
@@ -119,6 +150,7 @@ struct LocalReply {
     func bundle(from choices: [String]) -> SuggestionBundle {
         let privacy = PrivacyGuard()
         var seen: Set<String> = draft.isEmpty ? [Self.identity(target)] : []
+        let suppliedNumbers = Set([target, draft].flatMap { $0.split(whereSeparator: { !$0.isNumber }).map(String.init) })
         let options = choices.prefix(3).compactMap { answer -> String? in
             let candidate: String
             if !draft.isEmpty {
@@ -130,15 +162,17 @@ struct LocalReply {
             }
             var text = PromptSanitizer.sanitizeGhostSuggestion(candidate, maxCharacters: limit + 1)
             let key = text.lowercased()
+            let plain = key.replacingOccurrences(of: "’", with: "'")
             guard !text.isEmpty, text.count <= limit,
                   !privacy.containsSensitivePatterns(in: text),
                   !["<|", "<think", "[redacted]", "[other]", "[speaker ", "://", "www.", "system prompt",
-                    "as an ai", "i'm an ai", "api key", "your password", "verification code",
+                    "as an ai", "i'm an ai", "language model", "i don't have personal", "i don't have access",
+                    "api key", "your password", "verification code",
                     "here are", "i can help you", "i can suggest", "assistant:", "let me know if you need"]
-                    .contains(where: key.contains) else { return nil }
+                    .contains(where: plain.contains) else { return nil }
             // Don't introduce specific times, quantities or contact details.
             let numbers = text.split(whereSeparator: { !$0.isNumber })
-            guard numbers.allSatisfy({ target.contains($0) || draft.contains($0) }) else { return nil }
+            guard numbers.allSatisfy({ suppliedNumbers.contains(String($0)) }) else { return nil }
             if persona == .casualLowercase {
                 text = key
                 if text.hasSuffix("."), !text.hasSuffix("..") { text.removeLast() }
@@ -151,7 +185,6 @@ struct LocalReply {
                 text = full
             } else {
                 if key.hasPrefix("hey, ") { text = String(text.dropFirst(5)) }
-                let plain = text.lowercased().replacingOccurrences(of: "’", with: "'")
                 guard !["i'll ", "i already ", "i just sent ", "i've already ", "i'm free ", "i'm available ",
                         "let me grab ", "i can bring ", "i can pick you up", "i can send "].contains(where: plain.contains)
                 else { return nil }

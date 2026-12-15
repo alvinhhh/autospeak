@@ -17,6 +17,7 @@ import XCTest
     var onCapture: (() -> Void)?
     var onInsert: (() -> Void)?
     var modelReply: String?
+    var alternative = "hey"
     var holdCapture = false
     var captureContinuation: CheckedContinuation<Void, Never>?
     var suspended: CheckedContinuation<Void, Never>?
@@ -26,7 +27,7 @@ import XCTest
         if let onRequest {
             await withCheckedContinuation { suspended = $0; onRequest() }
         }
-        return .init(suggestions: [.init(text: modelReply ?? "hi", tone: ""), .init(text: "hey", tone: "")])
+        return .init(suggestions: [.init(text: modelReply ?? "hi", tone: ""), .init(text: alternative, tone: "")])
     }
 
     func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
@@ -444,6 +445,7 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
             let cloud = ChatFixture(), local = ChatFixture()
             cloud.modelReply = "from codex"
             local.modelReply = "from this mac"
+            local.alternative = "another local reply"
             let first = ChatMessage("how do you feel about museums?", author: .other, id: "a")
             var rows = [first]
             cloud.page = .init(messages: rows)
@@ -461,7 +463,7 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
             XCTAssertEqual(local.requests.count, 1)
             XCTAssertTrue(cloud.requests.isEmpty)
             await c.handleKeyEvent(.keyR(modifiers: .option))
-            XCTAssertEqual(c.activeGhostText, refreshWithCodex ? "from codex" : "from this mac")
+            XCTAssertEqual(c.activeGhostText, refreshWithCodex ? "from codex" : "another local reply")
             XCTAssertEqual(local.requests.count, refreshWithCodex ? 1 : 2)
             XCTAssertEqual(c.requestCount, refreshWithCodex ? 1 : 0)
             rows.append(.init("already answered", author: .me))
@@ -483,6 +485,85 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
             XCTAssertEqual(local.requests.count, requests)
             XCTAssertEqual(c.localModelRequestCount, requests)
             XCTAssertEqual(cloud.requests.map(\.mode).suffix(2), [.moreDetails, .steerOrAsk])
+            XCTAssertTrue(cloud.inserts.isEmpty)
+        }
+    }
+
+    @MainActor func testRefreshUsesTheDisplayedSelectionAndOnlyReordersAnUnchangedConversation() async throws {
+        let cloud = ChatFixture(), local = ChatFixture()
+        cloud.page = .init(messages: [.init("which kind of tea?", author: .other, id: "a")])
+        local.modelReply = "maybe green tea"
+        local.alternative = "maybe black tea"
+        var config = AutospeakConfig(debounceSeconds: 0)
+        config.usesLocalModel = true
+        config.conversation.instantSuggestions = false
+        config.conversation.continueWhileTyping = true
+        let c = AutospeakCoordinator(config: config, backend: cloud, localBackend: local, capturer: cloud, inserter: cloud)
+        let id = UUID()
+        await c.handleFocusUpdate(draftSnapshot(nil, id: id))
+        await c.pollCaptureIfNeeded()
+        let old = try XCTUnwrap(c.activeDisplayedToken)
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(c.activeGhostText, "maybe black tea")
+        let accepted = await c.acceptDisplayedSuggestion(old)
+        XCTAssertFalse(accepted)
+        await c.handleKeyEvent(.tab(modifiers: .option))
+        XCTAssertEqual(c.activeGhostText, "maybe green tea")
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(c.activeGhostText, "maybe black tea")
+        cloud.page = .init(messages: [.init("what about iced tea?", author: .other, id: "b")])
+        local.modelReply = "maybe black tea"
+        local.alternative = "maybe mint tea"
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(c.activeGhostText, "maybe black tea")
+        await c.handleFocusUpdate(draftSnapshot("maybe", id: id))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, " black tea")
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(c.activeGhostText, " mint tea")
+        await c.handleFocusUpdate(draftSnapshot("maybe ", id: id))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "mint tea")
+        XCTAssertTrue(cloud.requests.isEmpty)
+        XCTAssertTrue(cloud.inserts.isEmpty)
+    }
+
+    @MainActor func testRefreshFromTruncatedPreviewUsesTheChosenProvider() async {
+        for remote in [false, true] {
+            let cloud = ChatFixture(), local = ChatFixture()
+            cloud.page = .init(messages: [.init("which museum should we visit?", author: .other)])
+            cloud.modelReply = "codex details"
+            local.modelReply = "the art museum"
+            var config = AutospeakConfig(debounceSeconds: 0)
+            config.usesLocalModel = true
+            config.refreshWithCodex = remote
+            config.conversation.instantSuggestions = false
+            let c = AutospeakCoordinator(config: config, backend: cloud, localBackend: local, capturer: cloud, inserter: cloud)
+            await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+            await c.pollCaptureIfNeeded()
+            await c.handleKeyEvent(.tab(modifiers: []), isGhostTruncated: true)
+            XCTAssertTrue(c.isDetailsOpen)
+            XCTAssertEqual(c.previewedTruncatedSuggestion?.text, "the art museum")
+            XCTAssertTrue(cloud.requests.isEmpty)
+            local.modelReply = "maybe the science museum"
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            XCTAssertNil(c.previewedTruncatedSuggestion)
+            XCTAssertEqual(c.isDetailsOpen, remote)
+            XCTAssertEqual(cloud.requests.map(\.mode), remote ? [.moreDetails] : [])
+            XCTAssertEqual(local.requests.count, remote ? 1 : 2)
+            if !remote {
+                XCTAssertEqual(c.activeGhostText, "maybe the science museum")
+                await c.refreshDetails()
+                XCTAssertTrue(cloud.requests.isEmpty)
+                await c.handleKeyEvent(.keyD(modifiers: .option))
+            }
+            await c.refreshDetails()
+            await c.submitSteeringPrompt("make it shorter")
+            XCTAssertEqual(cloud.requests.map(\.mode), [.moreDetails, .moreDetails, .steerOrAsk])
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            XCTAssertEqual(c.isDetailsOpen, remote)
+            XCTAssertEqual(cloud.requests.count, remote ? 4 : 3)
+            XCTAssertEqual(local.requests.count, remote ? 1 : 3)
             XCTAssertTrue(cloud.inserts.isEmpty)
         }
     }
@@ -534,6 +615,12 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertNotNil(c.lastErrorMessage)
         XCTAssertNil(c.activeGhostText)
         XCTAssertFalse(c.isBusy)
+        await c.handleKeyEvent(.keyD(modifiers: .option))
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertFalse(c.isDetailsOpen)
+        XCTAssertEqual(chat.requests.map(\.mode), [.moreDetails])
+        XCTAssertNotNil(c.lastErrorMessage)
+        XCTAssertNil(c.activeGhostText)
     }
 
     @MainActor func testInstantRepliesPrecedeDebounceAndManualAndDetailsStillRequestModel() async throws {
