@@ -536,7 +536,8 @@ struct ConversationReader: Sendable {
       if collectRegions, info.visible {
         regions.record(row: info.node.frame, body: post.text.isEmpty ? nil : post.bodyFrame, author: author)
       }
-      guard !post.text.isEmpty, post.media == nil || author.isIncoming else { continue }
+      // An outgoing media-only post also answers the previous message.
+      guard !post.text.isEmpty else { continue }
       if post.media != nil { source.media.insert(rows.count) }
       source.posts.append(post)
       rows.append(ChatMessage(post.text, author: author, sentAt: info.sentAt, id: info.id,

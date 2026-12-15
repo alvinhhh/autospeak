@@ -148,6 +148,10 @@ struct ConversationHistory {
     private(set) var familiarPhrases: [String] = []
     private(set) var voice = PersonalVoice()
     private(set) var textFingerprint = ""
+    /// Direction is needed even if personal style is disabled. No outgoing
+    /// text needs to be included in the transcript to detect an answered turn.
+    private(set) var latestIsOutgoing = false
+    private(set) var incomingID: String?
     var verifiedText: String? { pageCache?.text }
     private let privacy = PrivacyGuard()
 
@@ -200,6 +204,8 @@ struct ConversationHistory {
         verifiedInterval = nil
         guard let page = capture.page else {
             rows.removeAll()
+            latestIsOutgoing = false
+            incomingID = nil
             turns = []
             familiarPhrases = []
             voice = PersonalVoice()
@@ -228,6 +234,12 @@ struct ConversationHistory {
             if let date = row.sentAt { return date >= cutoff && date <= now.addingTimeInterval(60) }
             return settings.includeUndatedVisible && row.visible
         }
+        // Inspect the host's ordering before filtering out our own messages,
+        // limiting the style budget, or discarding rows without usable text.
+        let lastPost = pageRows.last { row in
+            (row.author == .me || row.author.isIncoming) && withinWindow(row)
+        }
+        latestIsOutgoing = lastPost?.author == .me
         // A label may fall just outside the time window while its code is inside.
         // Find cross-row matches before filtering the page or adding speaker prefixes.
         let texts = pageRows.map { PromptSanitizer.sanitizeSingleLinePreserveEmoji($0.text) }
@@ -336,8 +348,10 @@ struct ConversationHistory {
         // An identically worded message can be a new turn. Keep the local row
         // identity in the acceptance token's context, never in the model input.
         let tailKey = targetKey.map(ChangeDetector.fingerprint) ?? ""
+        incomingID = targetKey == nil ? nil : tailKey
         let style = samples.isEmpty ? "" : ChangeDetector.fingerprint(samples.map(\.text).joined(separator: "\n"))
-        textFingerprint = ChangeDetector.fingerprint("page\u{0}" + tailKey + "\u{0}" + style + "\u{0}" + text)
+        let direction = latestIsOutgoing ? "answered" : "page"
+        textFingerprint = ChangeDetector.fingerprint(direction + "\u{0}" + tailKey + "\u{0}" + style + "\u{0}" + text)
         // A byte-identical page can still age out, or a future timestamp can enter the interval.
         if onlyVisible || !pageRows.contains(where: { ($0.sentAt ?? now) > now.addingTimeInterval(60) }) {
             let oldest = eligible.lazy.map { $0.sentAt ?? $0.firstSeen }.min()

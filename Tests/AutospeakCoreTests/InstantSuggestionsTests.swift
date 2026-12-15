@@ -19,8 +19,9 @@ final class InstantSuggestionsTests: XCTestCase {
         let earlier = ChatMessage("i finished the last level", author: .other)
         let mine = ChatMessage("i have two tickets for tomorrow", author: .me)
         let gif = ChatMessage("", author: .other, id: "post", media: .gif)
-        let rows = [earlier, mine, gif, mine]
+        let rows = [earlier, mine, gif]
         let suggestions = answer(rows)
+        XCTAssertTrue(answer(rows + [mine]).isEmpty)
         XCTAssertEqual(suggestions.count, 3)
         XCTAssertTrue(suggestions[0].contains("gif"))
         XCTAssertEqual(suggestions, answer([earlier, gif]))
@@ -124,14 +125,15 @@ final class InstantSuggestionsTests: XCTestCase {
         XCTAssertTrue(answer([.init("hey")], config: settings).isEmpty)
     }
 
-    func testInstantRepliesUseLastIncomingIntentEvenWhenTheUserSpokeLast() {
+    func testInstantRepliesWaitForAnotherPersonAfterAnOutgoingTurn() {
         let thanks = ChatMessage("thanks", author: .other)
         for matching in [false, true] {
             var config = AutospeakConfig()
             config.conversation.matchMyStyle = matching
             let reply = answer([thanks, .init("good morning", author: .me),
                                 .init("hey", author: .unknown)], config: config)
-            XCTAssertEqual(reply, answer([thanks], config: config))
+            XCTAssertTrue(reply.isEmpty)
+            XCTAssertFalse(answer([thanks, .init("bye", author: .me), thanks], config: config).isEmpty)
             XCTAssertTrue(answer([.init("thanks", author: .me)], config: config).isEmpty)
             XCTAssertTrue(answer([.init("thanks", author: .unknown)], config: config).isEmpty)
             config.conversation.continueWhileTyping = true

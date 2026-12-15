@@ -10,7 +10,7 @@ enum InstantSuggestions {
     static func suggest(in history: ConversationHistory, draft: String?, config: AutospeakConfig) -> SuggestionBundle? {
         guard config.conversation.instantSuggestions, config.personaStyle != .custom else { return nil }
         let latest = history.turns.last
-        guard draft != nil || latest?.author.isIncoming == true else { return nil }
+        guard draft != nil || (!history.latestIsOutgoing && latest?.author.isIncoming == true) else { return nil }
         if latest?.text.contains("[REDACTED]") == true { return nil }
         let voice = history.voice
         let intent: Intent?

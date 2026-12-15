@@ -25,6 +25,46 @@ import AutospeakCore
 }
 
 final class KeyboardInterceptorTests: XCTestCase {
+  @MainActor func testReturnObservesOnlyTheActiveDraftAndAlwaysPassesThrough() async throws {
+    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
+    let field = FocusedComposerSnapshot(
+      bundleIdentifier: "com.hnc.Discord", appName: "Discord", windowTitle: "Chat",
+      windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650),
+      inputFrameAX: CGRect(x: 100, y: 400, width: 620, height: 40),
+      caretFrameAX: nil, axRole: "AXTextArea", isSecureField: false, isEmpty: false,
+      placeholderValue: "Message", processID: 47)
+    let editor = TestComposer()
+    let c = AutospeakCoordinator(backend: MockSuggestionBackend(), capturer: editor, inserter: editor)
+    await c.handleFocusUpdate(field)
+    let origin = try XCTUnwrap(c.draftOrigin)
+    let keys = XCTestExpectation(description: "Return and keypad Enter reached the coordinator")
+    keys.expectedFulfillmentCount = 2
+    keys.assertForOverFulfill = true
+    var origins: [AutospeakCoordinator.SendOrigin?] = []
+    let state = TapState { delivery in
+      XCTAssertEqual(delivery.event, .returnOrEnter)
+      origins.append(delivery.sendOrigin)
+      keys.fulfill()
+    }
+    state.update(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+                 activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+    let proxy = try XCTUnwrap(OpaquePointer(bitPattern: 1))
+    for (code, flags, pid) in [(CGKeyCode(36), CGEventFlags.maskShift, Int64(47)), (36, [], 48),
+                               (36, [], 47), (76, [], 47)] {
+      let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
+      event.flags = flags
+      event.setIntegerValueField(.eventTargetUnixProcessID, value: pid)
+      let result = handleKeyboardEvent(proxy, .keyDown, event, Unmanaged.passUnretained(state).toOpaque())
+      XCTAssertTrue(result?.takeUnretainedValue() === event)
+      XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), Int64(code))
+      XCTAssertEqual(event.flags, flags)
+    }
+    let result = await XCTWaiter.fulfillment(of: [keys], timeout: 1)
+    XCTAssertEqual(result, .completed)
+    XCTAssertEqual(origins, [origin, origin])
+    XCTAssertTrue(editor.inserts.isEmpty)
+  }
+
   // Drive the same callback used by the session tap without installing a tap or
   // posting an event. A key sent directly to a process can bypass the session tap.
   private nonisolated static func tab(_ state: TapState, target: Int64) async -> (code: Int64, text: String)? {

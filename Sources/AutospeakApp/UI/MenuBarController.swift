@@ -81,6 +81,7 @@ struct DraftPresentationTiming {
       delivery.event,
       expectedToken: delivery.expectedToken,
       isGhostTruncated: delivery.isGhostTruncated,
+      sendOrigin: delivery.sendOrigin,
       via: edit
     )
   }

@@ -35,7 +35,7 @@ Open the text bubble in the menu bar and choose **Settings**.
 
 ## What Autospeak can read
 
-In Discord, Messages and Instagram Direct, replies target the most recent identified incoming post in the selected history, even after you send a message. Earlier incoming messages provide context. A GIF or image in Discord can appear as a media label when no caption is available. With no identified incoming message, Autospeak waits for one or completes a draft you start.
+In Discord, Messages and Instagram Direct, replies target the most recent identified incoming post in the selected history. After you send, the empty textbox stays quiet until someone else posts. You can still use Option–R or More Details, or start a draft with Continue While Typing on. Earlier incoming messages provide context. A GIF or image in Discord can appear as a media label when no caption is available. With no identified incoming message, Autospeak waits for one or completes a draft you start.
 
 Autospeak looks for the active conversation and can use up to 512 loaded message rows, including eligible rows outside the visible area. It does not open other chats, scroll the page, query private app databases or fetch unloaded history. An app can expose fewer messages than the requested interval. Images, reactions and unsupported message formats may have no usable text.
 

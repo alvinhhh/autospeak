@@ -42,6 +42,16 @@ import Foundation
 
     public var isBusy: Bool { isCapturing || isGenerating || isInserting }
 
+    public struct SendOrigin: Sendable, Equatable {
+        let focus: UUID
+        let incoming: String?
+    }
+
+    public var draftOrigin: SendOrigin? {
+        guard let field = activeSnapshot, !field.isEmpty, field.hasKeyboardFocus else { return nil }
+        return SendOrigin(focus: field.focusToken, incoming: history.incomingID)
+    }
+
     /// These rich text editors need the user's accepting key to deliver an input event.
     public var usesEditorInput: Bool {
         (activeApp == .instagram || activeApp == .discord) && activeSnapshot?.axRole == "AXTextArea"
@@ -121,6 +131,9 @@ import Foundation
     private var history = ConversationHistory()
     private var verifyCurrentPage: (@Sendable () async -> Bool)?
     private var dismissedFingerprint: String?
+    // Some editors clear the draft before exposing the sent row. Once we
+    // observe the clear, keep that exact incoming turn quiet even on a slow sync.
+    private var pendingSend: (incoming: String?, confirmBy: Date?)?
     private var isInserting = false
     private var checkingIncoming = false
     private var consecutiveFailures = 0
@@ -215,6 +228,7 @@ import Foundation
         emptyAppearance = nil
         draftAppearance = nil
         dismissedFingerprint = nil
+        pendingSend = nil
         detector.reset()
         dismiss()
         memoryClearEpoch &+= 1
@@ -278,6 +292,7 @@ import Foundation
         let newConversation = changed && (old?.focusToken != snapshot.focusToken || old.map(key) != key(snapshot))
         if newConversation {
             history = ConversationHistory()
+            pendingSend = nil
             personalMessageCount = 0
             contextSummary = nil
             typingCandidates = nil
@@ -289,6 +304,10 @@ import Foundation
         if changed { verifyCurrentPage = nil }
         activeSnapshot = snapshot
         if activeApp != app { activeApp = app }
+        if let send = pendingSend, let deadline = send.confirmBy, snapshot.isEmpty {
+            if clock() >= deadline { pendingSend = nil }
+            else if send.incoming != nil { pendingSend?.confirmBy = nil }
+        }
         if changed || old?.isEmpty != snapshot.isEmpty || old?.hasKeyboardFocus != snapshot.hasKeyboardFocus || old?.draft != snapshot.draft {
             dismissedFingerprint = nil
             // Edits invalidate the generation and debounce candidate, but the
@@ -384,11 +403,22 @@ import Foundation
         return ChangeDetector.fingerprint(history.textFingerprint + "\u{0}" + draft)
     }
 
+    private func waitingForIncoming(_ snapshot: FocusedComposerSnapshot) -> Bool {
+        guard snapshot.isEmpty, snapshot.draft == nil else { return false }
+        if history.latestIsOutgoing { return true }
+        guard let pendingSend, pendingSend.confirmBy.map({ $0 > clock() }) ?? true else { return false }
+        return pendingSend.incoming == nil || pendingSend.incoming == history.incomingID
+    }
+
     /// Apply the same time, size and redaction policy on first read, after generation and on Tab.
     @discardableResult
     private func ingest(_ capture: CapturedWindowContext, for snapshot: FocusedComposerSnapshot) -> String {
         let result = history.read(capture, identity: conversationID(for: snapshot),
                                   now: clock(), settings: config.conversation)
+        if let send = pendingSend, history.latestIsOutgoing || (send.confirmBy.map { $0 <= clock() } ?? false) ||
+            (send.incoming != nil && history.incomingID != nil && history.incomingID != send.incoming) {
+            pendingSend = nil
+        }
         if result.summary != contextSummary { contextSummary = result.summary }
         if personalMessageCount != history.voice.sampleCount { personalMessageCount = history.voice.sampleCount }
         transcript = result.text
@@ -531,7 +561,8 @@ import Foundation
             isCapturing = false
             if latestComposerPatch == nil, let candidatePatch { latestComposerPatch = candidatePatch }
             if !force && (!config.conversation.automaticSuggestions ||
-                          (currentBundle != nil && bundleTranscriptFingerprint == normalizedFingerprint)) {
+                          (currentBundle != nil && bundleTranscriptFingerprint == normalizedFingerprint) ||
+                          waitingForIncoming(snapshot)) {
                 if awaitingDebounce { awaitingDebounce = false }
                 updateStatus()
                 return
@@ -845,8 +876,16 @@ import Foundation
         _ event: KeyboardStateMachine.KeyEvent,
         expectedToken: DisplayedSuggestionToken? = nil,
         isGhostTruncated: Bool = false,
+        sendOrigin: SendOrigin? = nil,
         via edit: (any TextInserting)? = nil
     ) async -> KeyboardStateMachine.KeyAction {
+        if let sendOrigin, sendOrigin.focus != activeSnapshot?.focusToken ||
+            (sendOrigin.incoming != nil && sendOrigin.incoming != history.incomingID) { return .passThrough }
+        if event == .returnOrEnter, let field = activeSnapshot, field.hasKeyboardFocus, !field.isEmpty || sendOrigin != nil {
+            let confirmed = field.isEmpty && history.incomingID != nil
+            pendingSend = (history.incomingID, confirmed ? nil : clock().addingTimeInterval(3))
+            typingCandidates = nil
+        }
         if case .tab = event, let expectedToken {
             if isCapturing && isGhostVisible { await activeOperationTask?.value }
             guard isGhostVisible, currentDisplayedTokens.contains(expectedToken) else { return .passThrough }

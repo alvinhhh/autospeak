@@ -209,10 +209,12 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
                 .init("how did the hike go?", author: .participant("guest"), id: "first"),
                 .init("private schedule", author: .me, id: "a"),
                 .init("another personal detail", author: .me, id: "b"),
-                .init("[Shared a GIF]", author: .participant("guest"), id: "media"),
                 .init("my own follow-up", author: .me, id: "c"),
+                .init("", author: .participant("guest"), id: "media", media: .gif),
                 .init("uncertain sender", author: .unknown, id: "unconfirmed")
             ]
+            config.conversation.instantSuggestions = false
+            c.config = config
             chat.page = .init(messages: rows)
             chat.transcriptToReturn = "unfiltered screen"
             await c.handleFocusUpdate(field)
@@ -246,6 +248,119 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
             await c.handleKeyEvent(.keyR(modifiers: .option))
             XCTAssertNil(chat.requests.last?.screenshotPNGData)
         }
+    }
+
+    @MainActor func testAnsweredConversationSuppressesAutomaticLocalCachedAndModelReplies() async throws {
+        for matching in [false, true] {
+            for instant in [false, true] {
+                var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+                config.conversation.matchMyStyle = matching
+                config.conversation.instantSuggestions = instant
+                config.conversation.continueWhileTyping = true
+                let chat = ChatFixture()
+                let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+                let field = UUID()
+                var rows: [ChatMessage] = [.init("thanks", author: .other, id: "a")]
+                chat.page = .init(messages: rows)
+                await c.handleFocusUpdate(draftSnapshot(nil, id: field))
+                await c.pollCaptureIfNeeded()
+                let old = try XCTUnwrap(c.activeDisplayedToken)
+                let sentCount = chat.requests.count
+                // A mouse send or a send from another device has no Return hint.
+                rows += [.init("my own message", author: .me, id: "b"), .init("status", author: .unknown)]
+                chat.page = .init(messages: rows)
+                await c.handleKeyEvent(.tab(modifiers: []), expectedToken: old)
+                XCTAssertTrue(chat.inserts.isEmpty)
+                for _ in 0..<3 { await c.pollCaptureIfNeeded(incomingHint: true) }
+                XCTAssertNil(c.activeDisplayedToken)
+                XCTAssertNil(c.activeGhostText)
+                XCTAssertFalse(c.awaitingDebounce)
+                XCTAssertEqual(chat.requests.count, sentCount)
+                // A manual refresh is an explicit request, even in an answered chat.
+                await c.handleKeyEvent(.keyR(modifiers: .option))
+                XCTAssertEqual(chat.requests.count, sentCount + 1)
+                XCTAssertEqual(chat.requests.last?.ocrTranscript, "[Other] thanks")
+                await c.pollCaptureIfNeeded()
+                XCTAssertNotNil(c.activeGhostText)
+                await c.handleFocusUpdate(nil)
+                await c.handleFocusUpdate(draftSnapshot(nil, id: field))
+                await c.pollCaptureIfNeeded()
+                XCTAssertNil(c.activeGhostText)
+                chat.modelReply = "I was wondering if"
+                await c.handleFocusUpdate(draftSnapshot("I was wond", id: field))
+                await c.pollCaptureIfNeeded()
+                XCTAssertEqual(c.activeGhostText, "ering if")
+                await c.handleFocusUpdate(draftSnapshot(nil, id: field))
+                await c.pollCaptureIfNeeded()
+                XCTAssertNil(c.activeGhostText)
+                rows.append(.init("thanks", author: .other, id: "c"))
+                chat.page = .init(messages: rows)
+                await c.pollCaptureIfNeeded(incomingHint: true)
+                XCTAssertNotNil(c.activeDisplayedToken)
+                XCTAssertNotEqual(c.activeDisplayedToken, old)
+            }
+        }
+    }
+
+    @MainActor func testReturnCoversDelayedTranscriptButDoesNotSuppressNewPostsOrDeletedDrafts() async {
+        let chat = ChatFixture()
+        let id = UUID()
+        let time = OSAllocatedUnfairLock(initialState: Date())
+        let c = AutospeakCoordinator(config: .init(debounceSeconds: 0), backend: chat, capturer: chat, inserter: chat,
+                                     clock: { time.withLock { $0 } })
+        let first = ChatMessage("hi", author: .other, id: "first")
+        chat.page = .init(messages: [first])
+        let empty = draftSnapshot(nil, id: id)
+        await c.handleFocusUpdate(empty)
+        await c.pollCaptureIfNeeded()
+        XCTAssertNotNil(c.activeGhostText)
+        await c.handleFocusUpdate(draftSnapshot("hey", id: id))
+        await c.handleKeyEvent(.otherPrintableOrEditingKey)
+        await c.handleFocusUpdate(empty)
+        await c.pollCaptureIfNeeded()
+        XCTAssertNotNil(c.activeGhostText)
+        await c.handleFocusUpdate(draftSnapshot("hey", id: id))
+        let origin = c.draftOrigin
+        XCTAssertNotNil(origin)
+        let action = await c.handleKeyEvent(.returnOrEnter)
+        XCTAssertEqual(action, .passThrough)
+        await c.handleFocusUpdate(empty)
+        await c.pollCaptureIfNeeded()
+        XCTAssertNil(c.activeGhostText)
+        time.withLock { $0.addTimeInterval(12) }
+        await c.pollCaptureIfNeeded()
+        XCTAssertNil(c.activeGhostText)
+        chat.page = .init(messages: [first, .init("hi", author: .other, id: "new")])
+        await c.pollCaptureIfNeeded(incomingHint: true)
+        XCTAssertNotNil(c.activeGhostText)
+        await c.handleKeyEvent(.returnOrEnter, sendOrigin: origin)
+        XCTAssertNotNil(c.activeGhostText, "A delayed key must not dismiss a new incoming message")
+        chat.page = .init(messages: [first, .init("", author: .me, media: .gif)])
+        await c.pollCaptureIfNeeded()
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertTrue(chat.requests.isEmpty)
+    }
+
+    @MainActor func testSendingWhileModelRunsDiscardsResultEvenWithStyleOff() async {
+        let chat = ChatFixture()
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.matchMyStyle = false
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+        let question = ChatMessage("what did you think about the plot?", author: .other, id: "first")
+        chat.page = .init(messages: [question])
+        let stream = AsyncStream<Void>.makeStream()
+        chat.onRequest = { stream.continuation.yield(()) }
+        await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+        let pending = Task { await c.pollCaptureIfNeeded() }
+        for await _ in stream.stream { break }
+        chat.page = .init(messages: [question, .init("already replied", author: .me)])
+        chat.onRequest = nil
+        chat.suspended?.resume()
+        await pending.value
+        await c.pollCaptureIfNeeded(incomingHint: true)
+        XCTAssertNil(c.activeDisplayedToken)
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertEqual(chat.requests.count, 1)
     }
 
     @MainActor func testNoIncomingMessagesRevokeTheTokenAndAllowOnlyAnExplicitDraft() async throws {

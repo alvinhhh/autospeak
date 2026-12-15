@@ -8,6 +8,7 @@ struct InterceptedKeyDelivery: Sendable {
   let expectedToken: DisplayedSuggestionToken?
   let isGhostTruncated: Bool
   let acceptedKey: AcceptedKeyText?
+  var sendOrigin: AutospeakCoordinator.SendOrigin?
 }
 
 private struct LockedTapSnapshot: Sendable {
@@ -15,6 +16,7 @@ private struct LockedTapSnapshot: Sendable {
   var expectedPID: Int32 = 0
   var frontmostPID: Int32 = 0
   var expectedBundle: String?
+  var draftOrigin: AutospeakCoordinator.SendOrigin?
   var isBusy = false
   var usesEditorInput = false
   var pointerCheck: (id: UUID, deadline: ContinuousClock.Instant)?
@@ -83,12 +85,14 @@ final class TapState: Sendable {
     let pid = enabled ? (c.activeSnapshot?.processID ?? 0) : 0
     let expectedBundle = c.activeSnapshot?.bundleIdentifier
     let isBusy = c.isBusy
+    let draftOrigin = c.draftOrigin
     let usesEditorInput = c.usesEditorInput
     locked.withLock { snap in
       if !enabled || pid != snap.expectedPID { snap.pointerCheck = nil }
       snap.machine = machine
       snap.expectedPID = pid
       snap.expectedBundle = expectedBundle
+      snap.draftOrigin = draftOrigin
       snap.isBusy = isBusy
       snap.usesEditorInput = usesEditorInput
       snap.frontmostPID = activeWorkspacePID == -1 && frontmostBundle == expectedBundle ? pid : activeWorkspacePID
@@ -248,8 +252,15 @@ func handleKeyboardEvent(
   }
   let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
-  // Pure in-memory lock check — ZERO IPC (never call NSRunningApplication inside CGEventTap!).
-  let outcome: (action: KeyboardStateMachine.KeyAction, token: DisplayedSuggestionToken?, truncated: Bool, shouldDeliver: Bool, editorPID: Int32?)? =
+  struct Decision {
+    let action: KeyboardStateMachine.KeyAction
+    let truncated: Bool
+    var token: DisplayedSuggestionToken?
+    var editorPID: Int32?
+    var sendOrigin: AutospeakCoordinator.SendOrigin?
+  }
+  // Never call NSRunningApplication or AX inside the event tap.
+  let outcome: Decision? =
     state.locked.withLock { snap in
       guard snap.machine.isAllowedContext, snap.expectedPID > 0 else { return nil }
       if snap.pointerCheck != nil, case .tab = key { return nil }
@@ -260,58 +271,61 @@ func handleKeyboardEvent(
         active: target == 0 && type == .keyDown && isFrontmost
       ) else { return nil }
       let truncatedBefore = snap.machine.isGhostTruncated
+      let sendOrigin = key == .returnOrEnter && !isRepeat ? snap.draftOrigin : nil
       let hadActiveWork = snap.machine.isGhostVisible || snap.isBusy
       let action = snap.machine.handle(key)
       switch action {
       case .consumeAndAcceptSuggestion(let index, let text):
         guard snap.tokens.indices.contains(index), snap.tokens[index].text == text else {
-          return (.passThrough, nil, truncatedBefore, false, nil)
+          return nil
         }
         let matchedToken = snap.tokens[index]
         if snap.usesEditorInput {
           guard isFrontmost, !isRepeat else {
-            return (.passThrough, nil, truncatedBefore, false, nil)
+            return nil
           }
         }
         snap.tokens = []
-        return (action, matchedToken, truncatedBefore, true, snap.usesEditorInput ? snap.expectedPID : nil)
+        return Decision(action: action, truncated: truncatedBefore, token: matchedToken,
+                        editorPID: snap.usesEditorInput ? snap.expectedPID : nil)
       case .consumeAndPreviewTruncated(let index, let text):
         guard snap.tokens.indices.contains(index), snap.tokens[index].text == text else {
-          return (.passThrough, nil, truncatedBefore, false, nil)
+          return nil
         }
         let token = snap.tokens[index]
         snap.tokens = []
-        return (action, token, truncatedBefore, true, nil)
+        return Decision(action: action, truncated: truncatedBefore, token: token)
       case .consumeAndCycleSuggestion(let index, _):
-        guard snap.tokens.indices.contains(index) else { return (.passThrough, nil, truncatedBefore, false, nil) }
+        guard snap.tokens.indices.contains(index) else { return nil }
         let token = snap.tokens[index]
         snap.tokens = []
         snap.machine.isGhostVisible = false
-        return (action, token, true, true, nil)
+        return Decision(action: action, truncated: true, token: token)
       case .consumeAndToggleDetails, .consumeAndRefresh:
-        return (action, nil, truncatedBefore, true, nil)
+        return Decision(action: action, truncated: truncatedBefore, sendOrigin: sendOrigin)
       case .dismissGhostAndPassThrough:
         snap.tokens = []
-        return (action, nil, truncatedBefore, true, nil)
+        return Decision(action: action, truncated: truncatedBefore, sendOrigin: sendOrigin)
       case .passThrough:
-        // Only wake MainActor for typing if an active ghost/request needs dismissal.
-        return (action, nil, truncatedBefore, hadActiveWork, nil)
+        // Observe a possible send even when draft completions are disabled.
+        // Return still goes straight through to the host application.
+        guard hadActiveWork || sendOrigin != nil else { return nil }
+        return Decision(action: action, truncated: truncatedBefore, sendOrigin: sendOrigin)
       }
     }
 
   guard let outcome else { return original }
   let acceptedKey = outcome.editorPID.map { AcceptedKeyText(processID: $0) }
-  if outcome.shouldDeliver {
-    let delivery = InterceptedKeyDelivery(
-      event: key,
-      expectedToken: outcome.token,
-      isGhostTruncated: outcome.truncated,
-      acceptedKey: acceptedKey
-    )
-    Task { @MainActor in
-      defer { delivery.acceptedKey?.cancel() }
-      await state.deliver(delivery)
-    }
+  let delivery = InterceptedKeyDelivery(
+    event: key,
+    expectedToken: outcome.token,
+    isGhostTruncated: outcome.truncated,
+    acceptedKey: acceptedKey,
+    sendOrigin: outcome.sendOrigin
+  )
+  Task { @MainActor in
+    defer { delivery.acceptedKey?.cancel() }
+    await state.deliver(delivery)
   }
   if let acceptedKey {
     guard let text = acceptedKey.waitForText(), !IsSecureEventInputEnabled(),
@@ -356,7 +370,7 @@ func keyboardAction(for event: CGEvent, type: CGEventType) -> KeyboardStateMachi
         Int(event.getIntegerValueField(.keyboardEventKeycode)) - 17, modifiers: mods)
     case 23: key = .numberKey(5, modifiers: mods)
     case 53: key = .escape
-    case 36, 76: key = .returnOrEnter
+    case 36, 76: key = mods.isEmpty ? .returnOrEnter : .otherPrintableOrEditingKey
     default: key = .otherPrintableOrEditingKey
     }
   }
