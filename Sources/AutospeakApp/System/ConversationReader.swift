@@ -572,7 +572,9 @@ struct ConversationReader: Sendable {
       if collectRegions, visible {
         regions.record(row: row.frame, body: value.isEmpty ? nil : article.frame, author: author)
       }
-      guard !value.isEmpty else { continue }
+      // Sent media sometimes has no accessible caption. Retain its direction
+      // so the previous incoming post stays answered.
+      guard !value.isEmpty || author == .me else { continue }
       rows.append(ChatMessage(value, author: author, sentAt: groupTime, visible: visible))
     }
     return ConversationRead(page: rows.isEmpty ? nil : webPage(rows, list: list),

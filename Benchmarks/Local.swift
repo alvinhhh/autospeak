@@ -1,0 +1,158 @@
+import AutospeakCore
+import Foundation
+import CoreGraphics
+import Darwin
+
+// Uses a bundled helper and the installed model. No desktop access or Codex.
+@MainActor private final class Chat: WindowContextCapturing, TextInserting, SuggestionBackend {
+    var rows: [ChatMessage] = []
+    var unexpectedCalls = 0
+
+    func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
+        .init(transcript: "", page: .init(messages: rows))
+    }
+    func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool { false }
+    func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
+        unexpectedCalls += 1
+        throw AutospeakError.privacyBlocked("Unexpected provider")
+    }
+}
+
+@main private struct LocalBenchmark {
+    // Measure only this test's child. File-backed weights contribute to RSS
+    // while the footprint also catches extra heap copies of the model.
+    static func memory(in app: Bundle) -> rusage_info_v4? {
+        guard let expected = app.url(forAuxiliaryExecutable: "AutospeakInference")?.resolvingSymlinksInPath() else { return nil }
+        var pids = [pid_t](repeating: 0, count: 8)
+        let n = proc_listchildpids(getpid(), &pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+        guard n > 0 else { return nil }
+        for pid in pids where pid > 0 {
+            var path = [CChar](repeating: 0, count: 4096)
+            guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { continue }
+            let executable = path.withUnsafeBufferPointer { URL(fileURLWithPath: String(cString: $0.baseAddress!)) }
+            guard executable.resolvingSymlinksInPath() == expected else { continue }
+            var info = rusage_info_v4()
+            let status = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+            }
+            if status == 0 { return info }
+        }
+        return nil
+    }
+
+    static func field(_ id: UUID, app: SupportedChatApp, draft: String? = nil) -> FocusedComposerSnapshot {
+        let bundle = app == .messages ? "com.apple.MobileSMS" : (app == .discord ? "com.hnc.Discord" : "com.google.Chrome")
+        return .init(focusToken: id, bundleIdentifier: bundle, appName: app.displayName, windowTitle: "Example",
+                     browserURL: app == .instagram ? "https://www.instagram.com/direct/t/1/" : nil,
+                     windowID: 1, windowFrameAX: CGRect(x: 0, y: 0, width: 1200, height: 750),
+                     inputFrameAX: CGRect(x: 300, y: 700, width: 720, height: 34),
+                     caretFrameAX: CGRect(x: 305, y: 710, width: 0, height: 15),
+                     axRole: app == .messages ? "AXTextField" : "AXTextArea", isSecureField: false,
+                     isEmpty: draft == nil, draft: draft, placeholderValue: "Message", processID: 42)
+    }
+
+    @MainActor static func main() async {
+        guard CommandLine.arguments.count >= 2, let app = Bundle(path: CommandLine.arguments[1]), LocalModel.installed else {
+            FileHandle.standardError.write(Data("Build the app and install the on-device model in Settings first.\n".utf8))
+            exit(2)
+        }
+        let samples = [
+            "Did you like the old train station more or the view from the bridge?",
+            "i bought a telescope. should i take it camping or use it here?",
+            "I'm learning to make pottery. What should I try making next?",
+            "What kind of music would go well with a sunset?",
+            "i just adopted a kitten and she keeps knocking over my coffee",
+            "What should I add to a grilled cheese sandwich?",
+            "i missed my flight. i have six hours to wait for the next one"
+        ]
+        var cfg = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 60)
+        cfg.usesLocalModel = true
+        cfg.conversation.instantSuggestions = false
+        cfg.conversation.continueWhileTyping = true
+        cfg.conversation.localTypingDelay = 0
+        let worker = LocalSuggestionBackend(config: cfg, application: app)
+        defer { worker.unload() }
+        let chat = Chat()
+        let coordinator = AutospeakCoordinator(config: cfg, backend: chat, localBackend: worker, capturer: chat, inserter: chat)
+        func millis(_ start: UInt64) -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 }
+        var model = [Double](), cache = [Double](), drafts = [Double]()
+        var shown = 0, answered = 0, hits = 0, completed = 0, words = 0
+        for client in [SupportedChatApp.discord, .messages, .instagram] {
+            let focus = UUID()
+            let empty = field(focus, app: client)
+            for (i, prompt) in samples.enumerated() {
+                let n = [2, 8, 24, 64, 128, 256, 512][i]
+                let places = ["the museum", "the cafe", "the market", "the station", "the river", "the theater", "the park", "the library"]
+                chat.rows = (1..<n).map { index in
+                    let place = places[index % places.count]
+                    let line: String
+                    switch index % 5 {
+                    case 0: line = "i could meet up by \(place) around noon"
+                    case 1: line = "how far is it from \(place) to the bus stop?"
+                    case 2: line = "do you still have the photos from \(place)?"
+                    case 3: line = "oh i went past \(place) on my way home"
+                    default: line = "they changed all the hours for \(place) yesterday"
+                    }
+                    return ChatMessage(line, author: index.isMultiple(of: 3) ? .me : .other, id: String(index))
+                }
+                chat.rows.append(.init(prompt, author: .other, id: "\(client.rawValue)-\(i)"))
+                let start = DispatchTime.now().uptimeNanoseconds
+                await coordinator.handleFocusUpdate(empty)
+                await coordinator.pollCaptureIfNeeded(incomingHint: true)
+                model.append(millis(start))
+                let original = coordinator.activeGhostText
+                if coordinator.activeDisplayedToken != nil { shown += 1 }
+                if let error = coordinator.lastErrorMessage {
+                    FileHandle.standardError.write(Data((error + "\n").utf8))
+                    exit(2)
+                }
+                await coordinator.handleFocusUpdate(field(focus, app: client, draft: "different text"))
+                let retry = DispatchTime.now().uptimeNanoseconds
+                await coordinator.handleFocusUpdate(empty)
+                await coordinator.pollCaptureIfNeeded()
+                cache.append(millis(retry))
+                if original != nil && coordinator.activeGhostText == original { hits += 1 }
+                chat.rows.append(.init("my response", author: .me, id: "outgoing"))
+                await coordinator.pollCaptureIfNeeded(incomingHint: true)
+                if coordinator.activeGhostText == nil { answered += 1 }
+            }
+            // Even after sending, an unrelated draft can take a new direction.
+            let start = DispatchTime.now().uptimeNanoseconds
+            await coordinator.handleFocusUpdate(field(focus, app: client, draft: "can you send me the "))
+            await coordinator.pollCaptureIfNeeded()
+            drafts.append(millis(start))
+            if let text = coordinator.activeGhostText, !text.hasPrefix(" "), text.count > 1 { completed += 1 }
+            chat.rows = [.init("can we meet tomorrow?", author: .other, id: "other")]
+            let partial = "yeah tomorr"
+            await coordinator.handleFocusUpdate(field(focus, app: client, draft: partial))
+            await coordinator.pollCaptureIfNeeded()
+            if let text = coordinator.activeGhostText, (partial + text).hasPrefix("yeah tomorrow") { words += 1 }
+        }
+        let cold = model.removeFirst()
+        model.sort()
+        cache.sort()
+        let median = model[model.count / 2], p95 = model[(model.count * 95 - 1) / 100]
+        guard let usage = memory(in: app) else {
+            FileHandle.standardError.write(Data("Could not read inference process counters.\n".utf8))
+            exit(2)
+        }
+        let stats: [String: Any] = [
+            "coldMs": cold, "warmMedianMs": median, "warmP95Ms": p95,
+            "cacheMedianMs": cache[cache.count / 2], "cacheHits": hits, "shown": shown, "quietAfterSend": answered,
+            "drafts": completed, "draftMedianMs": drafts.sorted()[drafts.count / 2], "partialWords": words,
+            "footprintBytes": usage.ri_phys_footprint, "residentBytes": usage.ri_resident_size,
+            "peakFootprintBytes": usage.ri_lifetime_max_phys_footprint,
+            "onDeviceRequests": coordinator.localModelRequestCount, "networkRequests": chat.unexpectedCalls
+        ]
+        if let bytes = try? JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys]) {
+            print(String(decoding: bytes, as: UTF8.self))
+        }
+        let count = samples.count * 3
+        if shown != count || answered != count || hits != count || completed != 3 || words != 3 ||
+            coordinator.localModelRequestCount != count + 6 || chat.unexpectedCalls != 0 {
+            exit(1)
+        }
+        if CommandLine.arguments.contains("--check") &&
+            (median >= 1000 || p95 >= 1500 || usage.ri_lifetime_max_phys_footprint >= 512 * 1_048_576) { exit(1) }
+    }
+}

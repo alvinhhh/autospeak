@@ -9,6 +9,14 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 swift build -c release --jobs 3 --target AutospeakCore -Xswiftc -Osize >&2
 bin=$(swift build -c release --show-bin-path)
+if [[ "$*" == "--local" || "$*" == "--local --check" ]]; then
+  bundle="$PWD/dist/Autospeak.app"
+  codesign --verify --deep --strict "$bundle"
+  swiftc -O -swift-version 6 -parse-as-library -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
+    Benchmarks/Local.swift -o "$scratch/local"
+  "$scratch/local" "$bundle" "$@"
+  exit 0
+fi
 if [[ "$*" == "--panel" || "$*" == "--panel-serial" ]]; then
   swiftc -Osize -whole-module-optimization -swift-version 6 -parse-as-library \
     -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \

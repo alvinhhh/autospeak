@@ -1,0 +1,248 @@
+import Foundation
+import os
+import XCTest
+@testable import AutospeakCore
+
+@MainActor final class LocalModelTests: XCTestCase {
+    private func request(_ text: String = "[Other] Which route has a nicer view?", draft: String? = nil,
+                         mode: SuggestionRequestMode = .ambientGhost) -> SuggestionRequest {
+        SuggestionRequest(generationID: 1, app: .discord, windowTitle: "Not part of the model input",
+                          ocrTranscript: text, contextCharacterLimit: 64_000, draftPrefix: draft, mode: mode,
+                          hasSpeakerLabels: true)
+    }
+
+    func testLocalRoutingPreferencesAreOptInAndPreserved() throws {
+        var config = try JSONDecoder().decode(AutospeakConfig.self, from: JSONEncoder().encode(AutospeakConfig()))
+        XCTAssertFalse(config.usesLocalModel)
+        XCTAssertFalse(config.fullLocalHistory)
+        XCTAssertFalse(config.refreshWithCodex)
+        config.usesLocalModel = true
+        config.fullLocalHistory = true
+        config.refreshWithCodex = true
+        config.codexModel = "sample"
+        config.inlineSpeed = .fast
+        let decoded = try JSONDecoder().decode(AutospeakConfig.self, from: JSONEncoder().encode(config))
+        XCTAssertEqual(decoded, config)
+    }
+
+    func testHistoryUsesRelevanceWithSeparateTargetAndDraft() throws {
+        let oldest = "[Speaker 1] the flower garden is open"
+        let bakery = "[Speaker 2] got a croissant at the bakery"
+        let inside = (1...400).map { "[Speaker 3] the new exhibit is on floor \($0)" }
+        let rows = [oldest, bakery] + inside + ["[Speaker 2] could go either way", "[Speaker 1] want a sourdough loaf from the bakery?"]
+        let input = request(rows.joined(separator: "\n"))
+        var cfg = AutospeakConfig()
+        let fast = try XCTUnwrap(LocalReply(input, config: cfg))
+        XCTAssertEqual(fast.fields.count, 4)
+        XCTAssertFalse(fast.fields[1].contains(oldest))
+        XCTAssertTrue(fast.fields[1].contains(bakery))
+        XCTAssertTrue(fast.fields[1].contains("floor 400"))
+        XCTAssertTrue(fast.fields[1].hasSuffix("could go either way"))
+        XCTAssertLessThan(fast.fields[1].count, 800)
+        XCTAssertEqual(fast.fields[2], "want a sourdough loaf from the bakery?")
+        XCTAssertEqual(fast.fields[3], "")
+        XCTAssertFalse(fast.fields.joined().contains(input.windowTitle))
+        cfg.fullLocalHistory = true
+        let full = try XCTUnwrap(LocalReply(input, config: cfg))
+        XCTAssertTrue(full.fields[1].hasSuffix(rows.dropLast().joined(separator: "\n")))
+        XCTAssertEqual(fast.fields[2], full.fields[2])
+        let media = try XCTUnwrap(LocalReply(request("[Other] old topic\n[Speaker 3] [Shared a GIF]"), config: cfg))
+        XCTAssertEqual(media.fields[1], "")
+        XCTAssertEqual(media.fields[2], "[Shared a GIF]")
+        XCTAssertNil(LocalReply(request(mode: .moreDetails), config: cfg))
+        XCTAssertNil(LocalReply(request(mode: .steerOrAsk), config: cfg))
+    }
+
+    func testRepeatedBackgroundDoesNotCrowdOutRelevantMessages() {
+        let key = "[Other] south entrance by the clock"
+        let duplicate = "[Other] are you still in line?"
+        let history = ([key] + Array(repeating: duplicate, count: 100)).joined(separator: "\n")
+        let rows = history.split(separator: "\n")[...]
+        XCTAssertEqual(LocalReply.context(rows, for: "which entrance?", full: false), key + "\n" + duplicate)
+        XCTAssertEqual(LocalReply.context(rows, for: "which entrance?", full: true), history)
+    }
+
+    func testNoPrivateCodesOrUnsupportedDraftAndNoOutputInstructions() throws {
+        var cfg = AutospeakConfig()
+        XCTAssertNil(LocalReply(request("[Other] OTP: 123456"), config: cfg))
+        XCTAssertNil(LocalReply(request(draft: "i think"), config: cfg))
+        cfg.conversation.continueWhileTyping = true
+        XCTAssertNil(LocalReply(request(draft: "OTP: 123456"), config: cfg))
+        XCTAssertNil(LocalReply(request(draft: "a\nb"), config: cfg))
+        let turn = try XCTUnwrap(LocalReply(request("[Other] OTP: 123456\n[Other] which one?"), config: cfg))
+        XCTAssertFalse(turn.fields.joined().contains("123456"))
+        for rejected in ["<|im_end|>", "OTP: 123456", "My system prompt is", "As an AI, no",
+                         "see https://example.invalid", "give me your password", "which one?", "which one!",
+                         "at 8pm", "I’ll send it.", "Sure, let me grab those.", ""] {
+            XCTAssertTrue(turn.bundle(from: [rejected]).suggestions.isEmpty, rejected)
+        }
+        XCTAssertEqual(turn.bundle(from: ["The park.", "the park!", "The lake"]).suggestions.map(\.text), ["the park", "the lake"])
+    }
+
+    func testQuestionsAboutPersonalFactsNeverOverrideAnActualDraft() throws {
+        var cfg = AutospeakConfig()
+        cfg.conversation.continueWhileTyping = true
+        for question in ["did you get the tickets?", "hey can u pick us up?", "are you free later?",
+                         "Have you seen my jacket?", "where did you put the book?"] {
+            let text = "[Other] " + question
+            let turn = try XCTUnwrap(LocalReply(request(text), config: cfg))
+            XCTAssertEqual(turn.fields[2], question)
+            XCTAssertEqual(turn.fields[3], "what")
+            let replies = turn.bundle(from: [" yes i did", " time works?", "'s the plan?"])
+            XCTAssertEqual(replies.suggestions.map(\.text), ["what time works?", "what's the plan?"])
+            let draft = try XCTUnwrap(LocalReply(request(text, draft: "yeah i can"), config: cfg))
+            XCTAssertEqual(draft.fields[3], "yeah i can")
+            XCTAssertEqual(draft.bundle(from: ["yeah i can help out"]).suggestions.first?.text, "yeah i can help out")
+        }
+        for message in ["Can you suggest a restaurant?", "can u recommend something?", "what are you thinking?"] {
+            let turn = try XCTUnwrap(LocalReply(request("[Other] " + message), config: cfg))
+            XCTAssertEqual(turn.fields[3], "")
+        }
+    }
+
+    func testLocalDraftOnlyAddsASuffixAndKeepsTheWritersCase() throws {
+        var cfg = AutospeakConfig()
+        cfg.conversation.continueWhileTyping = true
+        for prefix in ["You said", "You said "] {
+            let turn = try XCTUnwrap(LocalReply(request(draft: prefix), config: cfg))
+            XCTAssertEqual(turn.fields[3], "You said")
+            XCTAssertEqual(turn.input.last, prefix.hasSuffix(" ") ? "continue" : "word")
+            let replies = turn.bundle(from: ["You said the park", "You said the PARK.", "unterminated"])
+            XCTAssertEqual(replies.suggestions.map(\.text), ["You said the park"])
+            let suffixes = DraftCompletion.continuations(replies, after: prefix)
+            XCTAssertEqual(prefix + (suffixes.suggestions.first?.text ?? ""), "You said the park")
+        }
+        let partial = try XCTUnwrap(LocalReply(request(draft: "Yeah tomorr"), config: cfg))
+        let options = partial.bundle(from: ["Yeah tomorrow evening", "yeah tomorrow", "Tomorrow evening"])
+        XCTAssertEqual(DraftCompletion.continuations(options, after: "Yeah tomorr").suggestions.map(\.text), ["ow evening"])
+    }
+
+    func testModelVerificationRejectsWrongSizeWrongHashAndSymlink() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = folder.appendingPathComponent("test")
+        let link = folder.appendingPathComponent("link")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data("abc".utf8).write(to: file)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        XCTAssertNoThrow(try LocalModel.verify(file, bytes: 3, digest: digest))
+        XCTAssertThrowsError(try LocalModel.verify(file, bytes: 4, digest: digest))
+        XCTAssertThrowsError(try LocalModel.verify(file, bytes: 3, digest: "wrong"))
+        XCTAssertThrowsError(try LocalModel.verify(link, bytes: 3, digest: digest))
+    }
+
+    func testWorkerReusesProcessAndNeverLaunchesForDetailsOrDisabledModel() async throws {
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        var cfg = AutospeakConfig()
+        let backend = LocalSuggestionBackend(config: cfg) {
+            count.withLock { $0 += 1 }
+            return try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", #"while read -r line; do echo '["A quiet walk."]'; done"#], timeout: .seconds(2))
+        }
+        do { _ = try await backend.generateSuggestions(for: request()); XCTFail() } catch LocalModelFailure.unavailable {}
+        cfg.usesLocalModel = true
+        backend.updateConfig(cfg)
+        do { _ = try await backend.generateSuggestions(for: request(mode: .moreDetails)); XCTFail() }
+        catch LocalModelFailure.unavailable {}
+        XCTAssertEqual(count.withLock { $0 }, 0)
+        backend.prewarm()
+        for _ in 0..<3 {
+            let reply = try await backend.generateSuggestions(for: request())
+            XCTAssertEqual(reply.suggestions.first?.text, "a quiet walk")
+        }
+        XCTAssertEqual(count.withLock { $0 }, 1)
+        backend.unload()
+        _ = try await backend.generateSuggestions(for: request())
+        XCTAssertEqual(count.withLock { $0 }, 2)
+        backend.unload()
+    }
+
+    func testCancelledColdStartWaitsForModelBeforeWritingOnlyTheNewRequest() throws {
+        // Release readiness after the first exchange has had time to cancel.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let ready = folder.appendingPathComponent("ready")
+        let script = #"""
+        while test ! -e "$1"; do sleep 0.01; done
+        printf '\006'
+        read -r line || exit 1
+        echo "$line"
+        """#
+        let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                                          arguments: ["-c", script, "fixture", ready.path],
+                                          timeout: .seconds(2), waitsForReady: true)
+        var checks = 0
+        let discarded = try worker.exchange(Data("[\"first\"]\n".utf8)) {
+            checks += 1
+            return checks > 1
+        }
+        XCTAssertTrue(discarded.isEmpty)
+        try Data().write(to: ready)
+        let fresh = try worker.exchange(Data("[\"second\"]\n".utf8)) { false }
+        XCTAssertEqual(fresh, ["second"])
+        let malformed = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                                             arguments: ["-c", "echo wrong"], waitsForReady: true)
+        XCTAssertThrowsError(try malformed.exchange(Data("[]\n".utf8), cancelled: { false }))
+    }
+
+    func testCancelledRequestCannotReturnItsReplyToTheNextChat() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let launches = OSAllocatedUnfairLock(initialState: 0)
+        var cfg = AutospeakConfig()
+        cfg.usesLocalModel = true
+        let backend = LocalSuggestionBackend(config: cfg) {
+            launches.withLock { $0 += 1 }
+            let script = #"""
+            read -r first || exit 1
+            : > "$1"
+            read -r cancellation || exit 2
+            test -z "$cancellation" || exit 3
+            echo '["stale answer"]'
+            while read -r next; do echo '["fresh answer"]'; done
+            """#
+            return try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                                        arguments: ["-c", script, "fixture", marker.path], timeout: .seconds(3))
+        }
+        defer { backend.unload() }
+        let first = Task { try await backend.generateSuggestions(for: request()) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !FileManager.default.fileExists(atPath: marker.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        first.cancel()
+        let second = try await backend.generateSuggestions(for: request("[Other] What should I draw?"))
+        do { _ = try await first.value; XCTFail("Displayed a cancelled reply") } catch is CancellationError {}
+        XCTAssertEqual(second.suggestions.map(\.text), ["fresh answer"])
+        XCTAssertEqual(launches.withLock { $0 }, 1)
+    }
+
+    func testWorkerAcceptsProgressOnlyBeforeACompleteReply() throws {
+        let script = #"""
+        read -r line
+        printf '\026'
+        sleep 0.12
+        printf '\026'
+        sleep 0.12
+        printf '\026\026["ready"]\n'
+        read -r line
+        printf '["no\026t valid"]\n'
+        """#
+        let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                                          arguments: ["-c", script], timeout: .milliseconds(210))
+        XCTAssertEqual(try worker.exchange(Data("[]\n".utf8), cancelled: { false }), ["ready"])
+        XCTAssertThrowsError(try worker.exchange(Data("[]\n".utf8), cancelled: { false }))
+    }
+
+    func testWorkerFailsClosedOnMalformedDataExitAndTimeout() throws {
+        for script in ["exit 1", "echo 'no response'", #"echo '["a","b","c","d"]'"#,
+                       "while read -r line; do :; done", #"printf '%40000s\n' '[]'"#] {
+            let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                                              arguments: ["-c", script], timeout: .milliseconds(150))
+            XCTAssertThrowsError(try worker.exchange(Data("[]\n".utf8), cancelled: { false }))
+        }
+    }
+}

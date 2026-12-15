@@ -49,6 +49,7 @@ struct DraftPresentationTiming {
   let c: AutospeakCoordinator
   let tracker: AccessibilityTracker
   private let codexBackend: CodexBackend?
+  private let localBackend: LocalSuggestionBackend?
   private let corruptedConfigOnLaunch: Bool
 
   private func details() -> DetailsPopoverPanel {
@@ -121,10 +122,12 @@ struct DraftPresentationTiming {
     let backendInstance: any SuggestionBackend
     if let mock {
       self.codexBackend = nil
+      self.localBackend = nil
       backendInstance = mock
     } else {
       let real = CodexBackend(config: loaded.config)
       self.codexBackend = real
+      self.localBackend = LocalSuggestionBackend(config: loaded.config)
       backendInstance = real
     }
 
@@ -132,10 +135,12 @@ struct DraftPresentationTiming {
     c = AutospeakCoordinator(
       config: loaded.config,
       backend: backendInstance,
+      localBackend: localBackend ?? mock,
       capturer: capture,
       inserter: inserter
     )
     super.init()
+    if c.config.usesLocalModel && c.config.isEnabled { localBackend?.prewarm() }
 
     c.focusRevalidator = { [weak trackerInstance] in
       trackerInstance?.readLiveSnapshot()
@@ -156,6 +161,8 @@ struct DraftPresentationTiming {
     c.$config.dropFirst().sink { [weak self] value in
       activeConfigBox = value
       self?.codexBackend?.updateConfig(value)
+      self?.localBackend?.updateConfig(value)
+      if value.isEnabled && value.usesLocalModel { self?.localBackend?.prewarm() }
       self?.nextPoll = .distantPast
       ConfigStore.save(value)
       // Published properties call their subscribers before the new value is installed.
@@ -178,6 +185,10 @@ struct DraftPresentationTiming {
 
     tracker.onSnapshotChange = { [weak self] snapshot in
       guard let self else { return }
+      if self.latest?.focusToken != snapshot?.focusToken, snapshot != nil,
+         self.c.config.usesLocalModel, self.c.config.conversation.automaticSuggestions {
+        self.localBackend?.prewarm()
+      }
       let keepPreview = snapshot.map(self.c.canKeepPreview(whenFocusing:)) == true &&
         self.lastRender?.snapshot == self.c.activeSnapshot && self.lastRender?.text == self.c.activeGhostText
       self.latest = snapshot
@@ -209,7 +220,7 @@ struct DraftPresentationTiming {
         if snapshot.hasKeyboardFocus { self.keyboard.start() } else { self.keyboard.stop() }
         await self.c.handleFocusUpdate(snapshot)
         guard !keepPreview, !Task.isCancelled, snapshot.canSuggestInline, self.latest == snapshot else { return }
-        // AX notifications are already coalesced. Only network requests need a typing pause.
+        // AX notifications are coalesced. The coordinator applies the selected typing pause.
         await self.poll()
       }
     }
@@ -419,11 +430,18 @@ struct DraftPresentationTiming {
     let continuation = menu.addItem(withTitle: "Continue While Typing", action: #selector(toggleContinuation), keyEquivalent: "")
     continuation.target = self
     continuation.state = c.config.conversation.continueWhileTyping ? .on : .off
+    if localBackend != nil, LocalModel.supported, LocalModel.installed {
+      let local = menu.addItem(withTitle: "On-Device Replies", action: #selector(toggleLocal), keyEquivalent: "")
+      local.target = self
+      local.state = c.config.usesLocalModel ? .on : .off
+    }
     menu.addItem(.separator())
+    let onDevice = c.config.usesLocalModel
+    let remoteRefresh = onDevice && c.config.refreshWithCodex
     for (title, action) in [
       (c.config.isEnabled ? "Pause" : "Enable", #selector(toggle)),
-      ("More Details (⌥D)", #selector(showDetails)),
-      ("Refresh Suggestion (⌥R)", #selector(refresh)),
+      (onDevice ? "More Details via Codex (⌥D)" : "More Details (⌥D)", #selector(showDetails)),
+      (remoteRefresh ? "Refresh via Codex (⌥R)" : "Refresh Suggestion (⌥R)", #selector(refresh)),
       ("Clear Memory", #selector(clear)),
       ("Run Visual Simulation Demo", #selector(demo)),
       ("Settings…", #selector(openSettings)),
@@ -441,10 +459,15 @@ struct DraftPresentationTiming {
     c.config.conversation.continueWhileTyping.toggle()
   }
 
+  @objc func toggleLocal() {
+    c.config.usesLocalModel.toggle()
+  }
+
   @objc func showDetails() { Task { await c.handleKeyEvent(.keyD(modifiers: .option)) } }
   @objc func refresh() { Task { await c.handleKeyEvent(.keyR(modifiers: .option)) } }
 
   @objc func clear() {
+    localBackend?.unload()
     quickPollTask?.cancel()
     quickPollTask = nil
     latest = nil

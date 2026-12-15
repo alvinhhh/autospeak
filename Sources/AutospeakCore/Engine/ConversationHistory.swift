@@ -15,6 +15,8 @@ public struct ConversationPreferences: Codable, Equatable, Sendable {
     private var personalize: Bool?
     private var names: [String]?
     private var emptyPause: TimeInterval?
+    private var localPause: TimeInterval?
+    private var localTypingPause: TimeInterval?
 
     public var instantSuggestions: Bool {
         get { instant ?? true }
@@ -29,6 +31,14 @@ public struct ConversationPreferences: Codable, Equatable, Sendable {
     public var emptyEditorDelay: TimeInterval {
         get { min(30, max(0, emptyPause ?? 0.15)) }
         set { emptyPause = newValue }
+    }
+    public var localEmptyDelay: TimeInterval {
+        get { min(30, max(0, localPause ?? 0)) }
+        set { localPause = newValue }
+    }
+    public var localTypingDelay: TimeInterval {
+        get { min(30, max(0, localTypingPause ?? 0.15)) }
+        set { localTypingPause = newValue }
     }
     public var discordDisplayNames: [String] {
         get { names ?? [] }
@@ -130,6 +140,7 @@ struct ConversationHistory {
 
     private struct Row {
         let key: String
+        let hasStableID: Bool
         let text: String
         let author: ChatMessage.Author
         let sentAt: Date?
@@ -237,7 +248,10 @@ struct ConversationHistory {
         // Inspect the host's ordering before filtering out our own messages,
         // limiting the style budget, or discarding rows without usable text.
         let lastPost = pageRows.last { row in
-            (row.author == .me || row.author.isIncoming) && withinWindow(row)
+            // A visible sent bubble is enough to suppress suggestions even
+            // when its undated text isn't eligible for the selected history.
+            if row.author == .me, row.visible, row.sentAt == nil { return true }
+            return (row.author == .me || row.author.isIncoming) && withinWindow(row)
         }
         latestIsOutgoing = lastPost?.author == .me
         // A label may fall just outside the time window while its code is inside.
@@ -275,7 +289,7 @@ struct ConversationHistory {
             } else {
                 author = message.author
             }
-            incoming.append(.init(key: id, text: redacted, author: author, sentAt: message.sentAt,
+            incoming.append(.init(key: id, hasStableID: message.id != nil, text: redacted, author: author, sentAt: message.sentAt,
                                   media: message.media, firstSeen: now))
         }
         var prefix: [Row] = []
@@ -321,7 +335,12 @@ struct ConversationHistory {
                 if participants[key] == nil { participants[key] = participants.count + 1 }
                 speaker = "[Speaker \(participants[key]!)] "
             }
-            if targetKey == nil { targetKey = "\(row.media?.rawValue ?? 0)\u{0}" + row.key }
+            if targetKey == nil {
+                // Direct and Messages can repeat the same text within a
+                // single timestamp. Count only occurrences of this exact row.
+                let occurrence = row.hasStableID ? 1 : eligible.count { $0.key == row.key && $0.media == row.media }
+                targetKey = "\(row.media?.rawValue ?? 0)\u{0}\(occurrence)\u{0}" + row.key
+            }
             let line = speaker + row.text
             sampleBudget -= line.count + 1
             if line.count > left {
@@ -350,7 +369,13 @@ struct ConversationHistory {
         let tailKey = targetKey.map(ChangeDetector.fingerprint) ?? ""
         incomingID = targetKey == nil ? nil : tailKey
         let style = samples.isEmpty ? "" : ChangeDetector.fingerprint(samples.map(\.text).joined(separator: "\n"))
-        let direction = latestIsOutgoing ? "answered" : "page"
+        var direction = "page"
+        if latestIsOutgoing, let lastPost {
+            // A second send also invalidates a manual suggestion. Use only
+            // metadata here, including when style matching is disabled.
+            let revision = lastPost.id ?? "\(lastPost.sentAt?.timeIntervalSince1970 ?? 0):\(pageRows.count { $0.author == .me })"
+            direction = "answered:" + revision
+        }
         textFingerprint = ChangeDetector.fingerprint(direction + "\u{0}" + tailKey + "\u{0}" + style + "\u{0}" + text)
         // A byte-identical page can still age out, or a future timestamp can enter the interval.
         if onlyVisible || !pageRows.contains(where: { ($0.sentAt ?? now) > now.addingTimeInterval(60) }) {

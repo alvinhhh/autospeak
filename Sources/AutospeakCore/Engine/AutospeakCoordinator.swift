@@ -8,6 +8,7 @@ import Foundation
             if oldValue != config {
                 consecutiveFailures = 0
                 retryBackendAt = .distantPast
+                retryLocalAt = .distantPast
                 clearMemory()
             }
         }
@@ -24,9 +25,10 @@ import Foundation
     @Published public private(set) var awaitingDebounce = false
     @Published public private(set) var contextSummary: ContextSummary?
     @Published public private(set) var requestCount = 0
+    @Published public private(set) var localModelRequestCount = 0
     @Published public private(set) var localSuggestionCount = 0
     @Published public private(set) var personalMessageCount = 0
-    public var nextRequestDate: Date { max(detector.readyAt, retryBackendAt, nextAllowedCaptureAt) }
+    public var nextRequestDate: Date { max(detector.readyAt, automaticRetryDate, nextAllowedCaptureAt) }
     @Published public private(set) var lastErrorMessage: String?
     @Published public private(set) var latestComposerPatch: CGImage?
     @Published public private(set) var currentGenerationID: UInt64 = 0
@@ -123,6 +125,7 @@ import Foundation
     }
 
     private let backend: any SuggestionBackend
+    private let localBackend: (any SuggestionBackend)?
     private let capturer: any WindowContextCapturing
     private let inserter: any TextInserting
     private let clock: @Sendable () -> Date
@@ -138,6 +141,16 @@ import Foundation
     private var checkingIncoming = false
     private var consecutiveFailures = 0
     private var retryBackendAt = Date.distantPast
+    private var retryLocalAt = Date.distantPast
+    private var automaticRetryDate: Date { config.usesLocalModel ? retryLocalAt : retryBackendAt }
+    private var automaticTiming: AutospeakConfig {
+        var timing = config
+        if timing.usesLocalModel {
+            timing.minimumRequestIntervalSeconds = 0
+            timing.debounceSeconds = config.conversation.localTypingDelay
+        }
+        return timing
+    }
     // Retain only the current reply candidates for a brief typing burst. A matching
     // prefix can be extended locally after the conversation is rechecked.
     private var typingCandidates: (focus: UUID, transcript: String, responses: SuggestionBundle, expires: Date)?
@@ -165,12 +178,14 @@ import Foundation
     public init(
         config: AutospeakConfig = .init(),
         backend: any SuggestionBackend,
+        localBackend: (any SuggestionBackend)? = nil,
         capturer: any WindowContextCapturing,
         inserter: any TextInserting,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.config = config
         self.backend = backend
+        self.localBackend = localBackend
         self.capturer = capturer
         self.inserter = inserter
         self.clock = clock
@@ -330,7 +345,7 @@ import Foundation
     /// Consult only the current chat to decide when to read again. Nothing can
     /// be displayed, accepted or sent until that read verifies the actual draft.
     private func prepareDraftRead(_ snapshot: FocusedComposerSnapshot) {
-        guard config.conversation.automaticSuggestions, config.debounceSeconds > 0,
+        guard config.conversation.automaticSuggestions, automaticTiming.debounceSeconds > 0,
               config.conversation.continueWhileTyping, contextSummary != nil,
               snapshot.canSuggestInline, let draft = snapshot.draft, !canReuseTypingCandidates else { return }
         let hash = fingerprint(snapshot)
@@ -338,8 +353,8 @@ import Foundation
         guard cachedBundles[cacheKey] == nil,
               InstantSuggestions.suggest(in: history, draft: draft, config: config) == nil else { return }
         let now = clock()
-        detector.beginDraft(hash, now: now, config: config)
-        nextDraftRead = now.addingTimeInterval(min(config.debounceSeconds, config.conversation.checkInterval))
+        detector.beginDraft(hash, now: now, config: automaticTiming)
+        nextDraftRead = now.addingTimeInterval(min(automaticTiming.debounceSeconds, config.conversation.checkInterval))
     }
 
     private func key(_ snapshot: FocusedComposerSnapshot) -> String {
@@ -372,7 +387,7 @@ import Foundation
             return
         }
         nextDraftRead = .distantPast
-        if now < retryBackendAt && !config.conversation.instantSuggestions { return }
+        if now < automaticRetryDate && !config.conversation.instantSuggestions { return }
         await runOperation(.ambientGhost, force: false)
     }
 
@@ -422,8 +437,12 @@ import Foundation
     private func ingest(_ capture: CapturedWindowContext, for snapshot: FocusedComposerSnapshot) -> String {
         let result = history.read(capture, identity: conversationID(for: snapshot),
                                   now: clock(), settings: config.conversation)
-        if let send = pendingSend, history.latestIsOutgoing || (send.confirmBy.map { $0 <= clock() } ?? false) ||
-            (send.incoming != nil && history.incomingID != nil && history.incomingID != send.incoming) {
+        if history.latestIsOutgoing, let answered = history.incomingID {
+            // A virtualized list can briefly drop the sent bubble on its
+            // next read. The same incoming post is still answered.
+            pendingSend = (answered, nil)
+        } else if let send = pendingSend, (send.confirmBy.map { $0 <= clock() } ?? false) ||
+                    (send.incoming != nil && history.incomingID != nil && history.incomingID != send.incoming) {
             pendingSend = nil
         }
         if result.summary != contextSummary { contextSummary = result.summary }
@@ -510,6 +529,7 @@ import Foundation
     ) async {
         var snapshot = snapshot
         let requireInlineTarget = (mode == .ambientGhost)
+        let onDevice = requireInlineTarget && config.usesLocalModel && (!force || !config.refreshWithCodex)
         var generation = detector.generationID
         var dispatchedHash: String?
         do {
@@ -619,18 +639,21 @@ import Foundation
                     display(bundle, for: snapshot, hash: normalizedFingerprint, local: true)
                     return
                 }
-                guard now >= retryBackendAt else { updateStatus(); return }
+                guard now >= automaticRetryDate else { updateStatus(); return }
                 let convKey = key(snapshot)
                 let screenText = contextSummary?.isScreenText == true && snapshot.draft == nil
                 func evaluate() -> ChangeDecision {
+                    var timing = automaticTiming
                     if screenText {
                         // A single OCR substitution shouldn't restart the timer on every read.
-                        return detector.evaluateCapture(conversationKey: convKey, rawTranscript: transcript, now: now, config: config)
+                        return detector.evaluateCapture(conversationKey: convKey, rawTranscript: transcript, now: now, config: timing)
                     }
-                    var timing = config
-                    if snapshot.isEmpty, snapshot.draft == nil, config.conversation.instantSuggestions, config.personaStyle != .custom,
-                       config.debounceSeconds > 0 {
-                        timing.debounceSeconds = config.conversation.emptyEditorDelay
+                    if snapshot.isEmpty, snapshot.draft == nil {
+                        if onDevice {
+                            timing.debounceSeconds = config.conversation.localEmptyDelay
+                        } else if config.conversation.instantSuggestions, config.personaStyle != .custom, config.debounceSeconds > 0 {
+                            timing.debounceSeconds = config.conversation.emptyEditorDelay
+                        }
                     }
                     return detector.evaluateFingerprint(normalizedFingerprint, conversationKey: convKey, now: now, config: timing)
                 }
@@ -674,11 +697,20 @@ import Foundation
             )
             RuntimeDiagnostics.record("Coordinator", "Generating suggestions")
             let startedAt = clock()
-            detector.markRequestStarted(now: startedAt)
-            requestCount += 1
+            let provider: any SuggestionBackend
+            if onDevice {
+                // Never fall back to a network request when local inference fails.
+                guard let localBackend else { throw LocalModelFailure.unavailable }
+                localModelRequestCount += 1
+                provider = localBackend
+            } else {
+                detector.markRequestStarted(now: startedAt)
+                requestCount += 1
+                provider = backend
+            }
             isGenerating = true
             status = .generating(app)
-            let response = try await backend.generateSuggestions(for: request)
+            let response = try await provider.generateSuggestions(for: request)
             let bundle = snapshot.draft.map { DraftCompletion.continuations(response, after: $0) } ?? response
             guard generation == detector.generationID, !Task.isCancelled else { return }
             if requireInlineTarget, let focused = activeSnapshot, focused.focusesPreview(snapshot) {
@@ -713,8 +745,12 @@ import Foundation
             activeOperationTask = nil
             isGenerating = false
             lastErrorMessage = nil
-            consecutiveFailures = 0
-            retryBackendAt = .distantPast
+            if onDevice {
+                retryLocalAt = .distantPast
+            } else {
+                consecutiveFailures = 0
+                retryBackendAt = .distantPast
+            }
             let currentFingerprint = fresh.map { ingest($0, for: snapshot) } ?? fingerprint(snapshot)
             guard currentFingerprint == normalizedFingerprint else {
                 RuntimeDiagnostics.record("Coordinator", "Conversation changed during generation")
@@ -727,7 +763,7 @@ import Foundation
             }
             if let dispatchedHash {
                 // The model's runtime already counts toward the minimum interval.
-                detector.markRequestDispatched(transcriptHash: dispatchedHash, now: startedAt)
+                detector.markRequestDispatched(transcriptHash: dispatchedHash, now: startedAt, applyCooldown: !onDevice)
             }
             if mode == .ambientGhost {
                 storeCachedBundle(bundle, for: cacheKey, snapshot: snapshot)
@@ -750,13 +786,17 @@ import Foundation
                 draftAppearance = nil
                 revokeCurrentBundle()
                 nextAllowedCaptureAt = clock().addingTimeInterval(config.minimumRequestIntervalSeconds)
+            } else if onDevice {
+                retryLocalAt = clock().addingTimeInterval(5)
             } else {
                 consecutiveFailures = min(consecutiveFailures + 1, 7)
                 retryBackendAt = clock().addingTimeInterval(min(300, 5 * pow(2, Double(consecutiveFailures - 1))))
             }
-            detector.markRequestFailed(now: clock())
+            if !onDevice { detector.markRequestFailed(now: clock()) }
             if wasCapturing {
                 RuntimeDiagnostics.record("Coordinator", "Capture failed. Refocus the chat and check Screen Recording.", issue: true)
+            } else if onDevice {
+                RuntimeDiagnostics.record("Coordinator", "On-device reply failed. Check the model in Settings.", issue: true)
             } else {
                 RuntimeDiagnostics.record("Coordinator", "Suggestion request failed. Check Codex in Settings.", issue: true)
             }

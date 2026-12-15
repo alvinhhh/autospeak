@@ -15,6 +15,10 @@ fi
 
 cd "$ROOT_DIR"
 swift build -c release --product AutospeakApp -Xswiftc -Osize -Xlinker -dead_strip
+if [[ "$(uname -m)" == "arm64" ]]; then
+  swift build --package-path LocalModel -c release --product AutospeakInference \
+    -Xswiftc -Osize -Xlinker -dead_strip -Xlinker -rpath -Xlinker '@executable_path/../Frameworks'
+fi
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
@@ -83,9 +87,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.3</string>
+    <string>0.4.0</string>
     <key>CFBundleVersion</key>
-    <string>6</string>
+    <string>7</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -103,6 +107,26 @@ identity="$(security find-identity -v -p codesigning | awk '/"Apple Development:
 if [[ -z "$identity" ]]; then
   echo "Apple Development identity unavailable. Using an ad-hoc signature." >&2
   identity=-
+fi
+if [[ "$(uname -m)" == "arm64" ]]; then
+  local_bin="$ROOT_DIR/LocalModel/.build/release"
+  framework="$CONTENTS_DIR/Frameworks/llama.framework"
+  helper="$MACOS_DIR/AutospeakInference"
+  mkdir -p "$CONTENTS_DIR/Frameworks"
+  ditto "$local_bin/llama.framework" "$framework"
+  # ditto can preserve all slices of a signed universal framework.
+  runtime="$framework/Versions/A/llama"
+  if [[ "$(xcrun lipo -archs "$runtime")" != "arm64" ]]; then
+    xcrun lipo -thin arm64 "$local_bin/llama.framework/llama" -output "$runtime"
+  fi
+  test "$(xcrun lipo -archs "$runtime")" = "arm64"
+  # The runtime needs the binary and resources only.
+  rm -rf "$framework/Headers" "$framework/Modules" "$framework/Versions/A/Headers" "$framework/Versions/A/Modules"
+  cp "$local_bin/AutospeakInference" "$helper"
+  strip -S -x "$helper"
+  ditto "$ROOT_DIR/LocalModel/Licenses" "$RESOURCES_DIR/Licenses"
+  codesign --force --sign "$identity" "$framework"
+  codesign --force --options runtime --sign "$identity" "$helper"
 fi
 codesign --force --sign "$identity" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"

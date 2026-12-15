@@ -465,6 +465,21 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
             inlineSpeeds = selected.isEmpty ? nil : selected
         }
     }
+    private var localInline: Bool?
+    private var remoteRefresh: Bool?
+    private var fullHistoryOnDevice: Bool?
+    public var usesLocalModel: Bool {
+        get { localInline ?? false }
+        set { localInline = newValue }
+    }
+    public var refreshWithCodex: Bool {
+        get { remoteRefresh ?? false }
+        set { remoteRefresh = newValue }
+    }
+    public var fullLocalHistory: Bool {
+        get { fullHistoryOnDevice ?? false }
+        set { fullHistoryOnDevice = newValue }
+    }
     public var codexTimeoutSeconds: TimeInterval
     public var maxGhostTextCharacters: Int
     // An absent key in pre-history preferences preserves all existing app and privacy settings.

@@ -341,6 +341,52 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertTrue(chat.requests.isEmpty)
     }
 
+    @MainActor func testMissingSentBubbleDoesNotResurfaceAnAnsweredMessage() async {
+        let chat = ChatFixture()
+        let c = AutospeakCoordinator(config: .init(debounceSeconds: 0), backend: chat, capturer: chat, inserter: chat)
+        let question = ChatMessage("hi", author: .other, id: "a")
+        let reply = ChatMessage("hey", author: .me, id: "b")
+        await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+        chat.page = .init(messages: [question])
+        await c.pollCaptureIfNeeded()
+        XCTAssertNotNil(c.activeGhostText)
+        for rows in [[question, reply], [], [question], [question, .init("status", author: .unknown)]] {
+            chat.page = .init(messages: rows)
+            await c.pollCaptureIfNeeded(incomingHint: true)
+            XCTAssertNil(c.activeGhostText)
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertTrue(chat.requests.isEmpty)
+        }
+        chat.page = .init(messages: [question, reply, .init("hi", author: .other, id: "c")])
+        await c.pollCaptureIfNeeded(incomingHint: true)
+        XCTAssertNotNil(c.activeGhostText)
+    }
+
+    @MainActor func testIdenticalIncomingBubblesWithoutStableIDsReleaseSendSuppression() async {
+        for stamp in [Date(), nil] {
+            let chat = ChatFixture()
+            let c = AutospeakCoordinator(config: .init(debounceSeconds: 0), backend: chat, capturer: chat, inserter: chat)
+            let id = UUID()
+            let empty = draftSnapshot(nil, id: id)
+            let incoming = ChatMessage("hi", author: .other, sentAt: stamp)
+            chat.page = .init(messages: [incoming])
+            await c.handleFocusUpdate(empty)
+            await c.pollCaptureIfNeeded()
+            XCTAssertNotNil(c.activeGhostText)
+            await c.handleFocusUpdate(draftSnapshot("hey", id: id))
+            await c.handleKeyEvent(.returnOrEnter)
+            await c.handleFocusUpdate(empty)
+            await c.pollCaptureIfNeeded()
+            XCTAssertNil(c.activeGhostText)
+            // A different incoming bubble arrived in the same minute, before
+            // the delayed outgoing bubble was ever exposed.
+            chat.page = .init(messages: [incoming, .init("hey", author: .me, sentAt: stamp), incoming])
+            await c.pollCaptureIfNeeded(incomingHint: true)
+            XCTAssertNotNil(c.activeGhostText)
+            XCTAssertTrue(chat.requests.isEmpty)
+        }
+    }
+
     @MainActor func testSendingWhileModelRunsDiscardsResultEvenWithStyleOff() async {
         let chat = ChatFixture()
         var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
@@ -391,6 +437,103 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertEqual(chat.requests.last?.draftPrefix, "I took")
         XCTAssertEqual(chat.requests.last?.ocrTranscript, "")
         XCTAssertEqual(c.activeGhostText, " a walk")
+    }
+
+    @MainActor func testLocalModelRoutesOnlySelectedRequestsAndStaysQuietAfterSending() async throws {
+        for refreshWithCodex in [false, true] {
+            let cloud = ChatFixture(), local = ChatFixture()
+            cloud.modelReply = "from codex"
+            local.modelReply = "from this mac"
+            let first = ChatMessage("how do you feel about museums?", author: .other, id: "a")
+            var rows = [first]
+            cloud.page = .init(messages: rows)
+            var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 60)
+            config.usesLocalModel = true
+            config.refreshWithCodex = refreshWithCodex
+            config.conversation.instantSuggestions = false
+            config.conversation.continueWhileTyping = true
+            let c = AutospeakCoordinator(config: config, backend: cloud, localBackend: local, capturer: cloud, inserter: cloud)
+            let focus = UUID()
+            let field = draftSnapshot(nil, id: focus)
+            await c.handleFocusUpdate(field)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, "from this mac")
+            XCTAssertEqual(local.requests.count, 1)
+            XCTAssertTrue(cloud.requests.isEmpty)
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            XCTAssertEqual(c.activeGhostText, refreshWithCodex ? "from codex" : "from this mac")
+            XCTAssertEqual(local.requests.count, refreshWithCodex ? 1 : 2)
+            XCTAssertEqual(c.requestCount, refreshWithCodex ? 1 : 0)
+            rows.append(.init("already answered", author: .me))
+            cloud.page = .init(messages: rows)
+            await c.pollCaptureIfNeeded(incomingHint: true)
+            XCTAssertNil(c.activeGhostText)
+            XCTAssertEqual(local.requests.count, refreshWithCodex ? 1 : 2)
+            rows.append(.init("how do you feel about museums?", author: .other, id: "b"))
+            cloud.page = .init(messages: rows)
+            await c.pollCaptureIfNeeded(incomingHint: true)
+            XCTAssertEqual(c.activeGhostText, "from this mac", "Cloud limits should not delay local inference")
+            XCTAssertFalse(try XCTUnwrap(local.requests.last?.ocrTranscript).contains("already answered"))
+            await c.handleFocusUpdate(draftSnapshot("from", id: focus))
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, " this mac")
+            let requests = local.requests.count
+            await c.handleKeyEvent(.keyD(modifiers: .option))
+            await c.submitSteeringPrompt("make it shorter")
+            XCTAssertEqual(local.requests.count, requests)
+            XCTAssertEqual(c.localModelRequestCount, requests)
+            XCTAssertEqual(cloud.requests.map(\.mode).suffix(2), [.moreDetails, .steerOrAsk])
+            XCTAssertTrue(cloud.inserts.isEmpty)
+        }
+    }
+
+    @MainActor func testLocalPausesAreIndependentOfCodexLimits() async {
+        let now = Date(timeIntervalSince1970: 1000)
+        let time = OSAllocatedUnfairLock(initialState: now)
+        let chat = ChatFixture(), local = ChatFixture()
+        chat.page = .init(messages: [.init("what would you do?", author: .other)])
+        var config = AutospeakConfig(debounceSeconds: 1.2, minimumRequestIntervalSeconds: 60)
+        config.usesLocalModel = true
+        config.conversation.continueWhileTyping = true
+        config.conversation.instantSuggestions = false
+        let c = AutospeakCoordinator(config: config, backend: chat, localBackend: local, capturer: chat, inserter: chat,
+                                     clock: { time.withLock { $0 } })
+        let id = UUID()
+        await c.handleFocusUpdate(draftSnapshot(nil, id: id))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(local.requests.count, 1)
+        await c.handleFocusUpdate(draftSnapshot("my guess", id: id))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.nextRequestDate, now.addingTimeInterval(0.15))
+        XCTAssertEqual(local.requests.count, 1)
+        time.withLock { $0 = now.addingTimeInterval(0.15) }
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(local.requests.count, 2)
+        config.conversation.localEmptyDelay = 0.8
+        c.config = config
+        await c.handleFocusUpdate(draftSnapshot(nil, id: id))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.nextRequestDate, now.addingTimeInterval(0.15).addingTimeInterval(0.8))
+        XCTAssertEqual(local.requests.count, 2)
+        XCTAssertTrue(chat.requests.isEmpty)
+        XCTAssertEqual(c.config.debounceSeconds, 1.2)
+        XCTAssertEqual(c.config.minimumRequestIntervalSeconds, 60)
+    }
+
+    @MainActor func testMissingLocalRuntimeNeverSendsTextToCodex() async {
+        let chat = ChatFixture()
+        chat.page = .init(messages: [.init("what's your favorite record?", author: .other)])
+        var config = AutospeakConfig(debounceSeconds: 0)
+        config.usesLocalModel = true
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+        await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+        await c.pollCaptureIfNeeded()
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertTrue(chat.requests.isEmpty)
+        XCTAssertEqual(c.requestCount, 0)
+        XCTAssertNotNil(c.lastErrorMessage)
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertFalse(c.isBusy)
     }
 
     @MainActor func testInstantRepliesPrecedeDebounceAndManualAndDetailsStillRequestModel() async throws {

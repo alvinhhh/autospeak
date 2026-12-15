@@ -39,6 +39,28 @@ final class ConversationHistoryTests: XCTestCase {
         XCTAssertTrue(updated.attachScreenshotForDetails)
     }
 
+    func testUntimedOutgoingRowsCanSilenceRepliesWithoutEnteringContext() {
+        var settings = ConversationPreferences()
+        settings.includeUndatedVisible = false
+        let question = ChatMessage("did you go?", author: .other, sentAt: now)
+        let response = ChatMessage("only a few minutes", author: .me)
+        let photo = ChatMessage("", author: .me)
+        for match in [false, true] {
+            settings.matchMyStyle = match
+            var history = ConversationHistory()
+            let input = CapturedWindowContext(transcript: "", page: .init(messages: [question, response]))
+            let read = history.read(input, identity: "A", now: now, settings: settings)
+            XCTAssertEqual(read.text, "[Other] did you go?")
+            XCTAssertEqual(history.voice.sampleCount, 0)
+            XCTAssertTrue(history.latestIsOutgoing)
+            let previous = history.textFingerprint
+            let second = CapturedWindowContext(transcript: "", page: .init(messages: [question, response, photo]))
+            _ = history.read(second, identity: "A", now: now, settings: settings)
+            XCTAssertTrue(history.latestIsOutgoing)
+            XCTAssertNotEqual(history.textFingerprint, previous)
+        }
+    }
+
     func testIntervalIsInclusiveAndUndatedRowsAreVisibleOnly() {
         var settings = ConversationPreferences()
         settings.historyMinutes = 5

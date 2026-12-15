@@ -10,6 +10,9 @@ struct SettingsView: View {
   @State private var login = "Unchecked"
   @State private var loginCheckGeneration = 0
   @State private var models: [CodexModel] = []
+  @State private var localReady = LocalModel.installed
+  @State private var downloadTask: Task<Void, Never>?
+  @State private var downloadFailed = false
   @State private var customModel = false
   @State private var modelID = ""
   @State private var customWindow = false
@@ -62,10 +65,65 @@ struct SettingsView: View {
     })
   }
 
+  private func downloadModel() {
+    downloadFailed = false
+    downloadTask = Task {
+      defer { downloadTask = nil }
+      do {
+        try await LocalModel.download()
+        localReady = LocalModel.installed
+      } catch {
+        localReady = LocalModel.installed
+        downloadFailed = !Task.isCancelled && !localReady
+      }
+    }
+  }
+
+  @ViewBuilder private var localSettings: some View {
+    if LocalModel.supported || c.config.usesLocalModel {
+      Section {
+        if localReady || c.config.usesLocalModel {
+          Picker("Inline replies", selection: $c.config.usesLocalModel) {
+            Text("Codex").tag(false)
+            Text("On this Mac").tag(true)
+          }.pickerStyle(.segmented)
+        }
+        if !LocalModel.supported {
+          Text("Install the Apple silicon app to use the on-device model.").foregroundStyle(.secondary)
+        } else if !localReady {
+          if let downloadTask {
+            HStack {
+              ProgressView().controlSize(.small)
+              Text("Downloading \(LocalModel.name)…")
+              Spacer()
+              Button("Cancel") { downloadTask.cancel() }
+            }
+          } else {
+            Button("Download \(LocalModel.name) for on-device replies (731 MB)") { downloadModel() }
+          }
+          if downloadFailed {
+            Text("Download failed. Check available space and try again.").foregroundStyle(.red).font(.caption)
+          }
+        } else if c.config.usesLocalModel {
+          Picker("Local context", selection: $c.config.fullLocalHistory) {
+            Text("Recent and relevant messages").tag(false)
+            Text("Full selected history").tag(true)
+          }
+          Toggle("Use Codex for ⌥R", isOn: $c.config.refreshWithCodex)
+          Text(c.config.fullLocalHistory
+               ? "Long chats can take over a minute. The newest messages fit first. More Details uses Codex."
+               : "\(LocalModel.name) uses up to six earlier messages for context. More Details uses Codex.")
+            .font(.caption).foregroundStyle(.secondary)
+        }
+      }
+    }
+  }
+
   private var suggestions: some View {
     Form {
+      localSettings
       Section {
-        Picker("Model", selection: modelChoice) {
+        Picker("Codex model", selection: modelChoice) {
           Text("Codex default").tag("")
           ForEach(models) { model in Text(model.name).tag(model.id) }
           Divider()
@@ -84,7 +142,7 @@ struct SettingsView: View {
           }
         }
         let speeds = models.first { $0.id == c.config.codexModel }?.speeds ?? [.standard, .fast]
-        Picker("Inline speed", selection: $c.config.inlineSpeed) {
+        Picker("Codex inline speed", selection: $c.config.inlineSpeed) {
           ForEach(speeds, id: \.self) { speed in Text(speed.title).tag(speed) }
           if !speeds.contains(c.config.inlineSpeed) {
             Text("\(c.config.inlineSpeed.title) (unavailable)").tag(c.config.inlineSpeed)
@@ -123,20 +181,26 @@ struct SettingsView: View {
         Text("When enabled, Autospeak can send a single-line draft to the model. Tab adds only the suggested ending.")
           .font(.caption).foregroundStyle(.secondary)
         if c.config.conversation.automaticSuggestions {
-          if c.config.conversation.instantSuggestions && c.config.personaStyle != .custom {
-            secondsPicker("Empty textbox pause", $c.config.conversation.emptyEditorDelay, [0.15, 0.4, 0.8, 1.2, 2, 3])
+          if c.config.usesLocalModel {
+            secondsPicker("Empty textbox pause", $c.config.conversation.localEmptyDelay, [0, 0.15, 0.4, 0.8, 1.2, 2, 3])
+            secondsPicker("Typing pause", $c.config.conversation.localTypingDelay, [0.15, 0.4, 0.8, 1.2, 2, 3])
+          } else if c.config.conversation.instantSuggestions && c.config.personaStyle != .custom {
+            secondsPicker("Empty textbox pause", $c.config.conversation.emptyEditorDelay, [0, 0.15, 0.4, 0.8, 1.2, 2, 3])
             secondsPicker("Typing pause", $c.config.debounceSeconds, [0.15, 0.4, 0.8, 1.2, 2, 3])
           } else {
             secondsPicker("Pause before model requests", $c.config.debounceSeconds, [0.15, 0.4, 0.8, 1.2, 2, 3])
           }
-          secondsPicker("Minimum time between requests", $c.config.minimumRequestIntervalSeconds, [2, 3, 5, 10, 15, 30, 60, 120])
+          if !c.config.usesLocalModel {
+            secondsPicker("Minimum time between Codex requests", $c.config.minimumRequestIntervalSeconds, [2, 3, 5, 10, 15, 30, 60, 120])
+          }
         } else {
           Text("Press ⌥R in a chat to request a suggestion.").font(.caption).foregroundStyle(.secondary)
         }
       }
       Section {
-        LabeledContent("Model requests since launch", value: "\(c.requestCount)")
-        LabeledContent("Local suggestions since launch", value: "\(c.localSuggestionCount)")
+        LabeledContent("Codex requests", value: "\(c.requestCount)")
+        LabeledContent("On-device model requests", value: "\(c.localModelRequestCount)")
+        LabeledContent("Cached and instant suggestions", value: "\(c.localSuggestionCount)")
       }
     }
   }

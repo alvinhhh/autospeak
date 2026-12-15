@@ -8,6 +8,7 @@ Run from the project root with a release toolchain. The default replay and check
 ./scripts/benchmark.sh --panel
 ./scripts/benchmark.sh --panel-serial
 ./scripts/benchmark.sh --idle
+./scripts/benchmark.sh --local --check
 ~~~
 
 The idle check needs one running copy of Autospeak. Leave an unrelated app in front for 90 seconds. It reads macOS process counters only. The other commands build a separate executable, run it and remove it. Each output line is a JSON object. Time values are milliseconds. CPU time is summed over the row's operations. Prompt bytes count UTF-8 payloads passed to the backend. They exclude TLS, session setup, responses and other network traffic.
@@ -21,7 +22,13 @@ The idle check needs one running copy of Autospeak. Leave an unrelated app in fr
 - `--check` runs the engine and rendering workloads above and enforces request routing, prompt volume, capture counts, UI notifications, bounded footprint growth, latency and insertion checks. `publications` counts changes announced to the menu and views. The panel replay separately counts actual image replacements. `--soak` repeats the polling, typing and revisit paths 50 times as often.
 - `--panel` requires a graphical Mac session. It draws the native nonactivating AppKit panel beyond the rightmost display using a simulated 50 ms read. It checks focus, placement, local completions, one capture per editor, and Tab through a mock inserter. `--panel-serial` measures the same work with panel setup deferred until the read finishes. Neither command types into a real application.
 
-**Optional model test** — `./scripts/benchmark.sh --codex` uses the signed-in Codex default on fictional text and ends with a forced refresh. `--codex --novel` tests one unfamiliar question. These commands consume account usage. They exclude the app's automatic delay, Accessibility calls and screen capture. The deployed app uses the model selected in Settings.
+## Model checks
+
+For the on-device check, build the Apple silicon bundle with `./scripts/bundle-app.sh` and install the optional model in Settings. Run `./scripts/benchmark.sh --local --check` to exercise the signed helper through the coordinator. It uses fictional chats with 2, 8, 24, 64, 128, 256 and 512 loaded rows in each of the three apps. It also checks an unrelated draft after a send and a partial word in each editor. The run excludes the configured typing pause, live Accessibility calls and screen capture. It performs no Codex requests.
+
+The first request includes worker startup, checksum verification and loading the model. The warm distribution covers the remaining 20 replies. The check requires 21 displayed replies, 21 matching cache hits, 21 silent editors after sending, six draft completions and zero calls to the network backend. The warm median must stay below 1,000 ms and p95 below 1,500 ms. The helper's peak macOS physical footprint must stay below 512 MiB to catch a duplicate heap copy of the weights. The separately reported resident size includes file-backed pages from the mapped model.
+
+For a separate Codex check, `./scripts/benchmark.sh --codex` uses the signed-in Codex default on fictional text and ends with a forced refresh. `--codex --novel` tests one unfamiliar question. These commands consume account usage. They exclude the app's automatic delay, Accessibility calls and screen capture. The deployed app uses the model selected in Settings.
 
 ## Replaying 0.2.0
 

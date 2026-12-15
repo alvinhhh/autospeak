@@ -118,7 +118,7 @@ public struct ChangeDetector: Sendable {
         return differences + a.count - i + b.count - j <= 1
     }
 
-    public mutating func markRequestDispatched(transcriptHash: String, now: Date) {
+    public mutating func markRequestDispatched(transcriptHash: String, now: Date, applyCooldown: Bool = true) {
         if let keyHash {
             var list = dispatched[keyHash] ?? []
             if !list.contains(transcriptHash) {
@@ -135,7 +135,7 @@ public struct ChangeDetector: Sendable {
                 dispatched.removeValue(forKey: evicted)
             }
         }
-        lastDispatch = now
+        if applyCooldown { lastDispatch = now }
     }
 
     /// Enforces retry cooldown after a transient failure without permanently marking the transcript as handled.
