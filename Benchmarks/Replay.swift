@@ -256,6 +256,8 @@ private struct Counts {
                         try require(data.reads - reads + data.patches - patches == 1, "redundant reads during typing")
                     } else if name == "novel" {
                         try require(count == 1, "missing model fallback")
+                        try require(data.patches - patches == 1, "unexpected composer capture count")
+                        try require(data.reads - reads == (verified ? 0 : 1), "unexpected transcript reads after generation")
                     } else if name == "mixed" {
                         try require(count == 15, "unexpected model routing")
                         try require(data.promptBytes - bytes <= 36_000, "prompt volume grew")

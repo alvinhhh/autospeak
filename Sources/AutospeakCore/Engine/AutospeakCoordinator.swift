@@ -616,10 +616,22 @@ import Foundation
                 clearMemory()
                 return
             }
-            // Incoming messages can arrive while the model is running, without a focus change.
+            // A model request can outlive the message it answers. Use the same
+            // row and content check as Tab when the field already has a patch.
             isCapturing = true
-            let fresh = try await (latestComposerPatch == nil ? capturer.captureContext(for: snapshot, includePNGData: false)
-                                                              : capturer.recheckText(for: snapshot))
+            let fresh: CapturedWindowContext?
+            if latestComposerPatch == nil {
+                fresh = try await capturer.captureContext(for: snapshot, includePNGData: false)
+            } else if await samePage(as: generation) {
+                fresh = nil
+            } else {
+                guard generation == detector.generationID, !Task.isCancelled else { return }
+                if verifyCurrentPage != nil, !matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) {
+                    clearMemory()
+                    return
+                }
+                fresh = try await capturer.recheckText(for: snapshot)
+            }
             guard generation == detector.generationID, !Task.isCancelled else { return }
             guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
                 clearMemory()
@@ -631,7 +643,8 @@ import Foundation
             lastErrorMessage = nil
             consecutiveFailures = 0
             retryBackendAt = .distantPast
-            guard ingest(fresh, for: snapshot) == normalizedFingerprint else {
+            let currentFingerprint = fresh.map { ingest($0, for: snapshot) } ?? fingerprint(snapshot)
+            guard currentFingerprint == normalizedFingerprint else {
                 RuntimeDiagnostics.record("Coordinator", "Conversation changed during generation")
                 revokeCurrentBundle()
                 detector.restartDebounce()

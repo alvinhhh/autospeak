@@ -432,6 +432,49 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertNotNil(coordinator.activeGhostText)
     }
 
+    @MainActor func testCompletedReplyReusesOnlyCurrentVerifiedHistory() async throws {
+        enum Result: CaseIterable { case unchanged, unverifiable, edited, expired, lostFocus, lostFocusDuringFallback }
+        for result in Result.allCases {
+            let start = Date(timeIntervalSince1970: 10_000)
+            let time = OSAllocatedUnfairLock(initialState: start)
+            let checks = OSAllocatedUnfairLock(initialState: 0)
+            let chat = ChatFixture()
+            chat.patch = try XCTUnwrap(CGContext(data: nil, width: 720, height: 56, bitsPerComponent: 8,
+                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
+            let message = ChatMessage("What did you think of the show?", author: .other, sentAt: start, id: "1")
+            chat.page = .init(messages: [message]) {
+                checks.withLock { $0 += 1 }
+                if result == .expired { time.withLock { $0.addTimeInterval(61) } }
+                return result != .edited && result != .unverifiable && result != .lostFocusDuringFallback
+            }
+            if result == .edited {
+                chat.onRequest = { [unowned chat] in
+                    chat.page = .init(messages: [.init("What did you think of the book?",
+                                                      author: .other, sentAt: start, id: "1")])
+                    chat.suspended?.resume()
+                    chat.suspended = nil
+                }
+            }
+            var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+            config.conversation.historyMinutes = 1
+            let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat,
+                                          clock: { time.withLock { $0 } })
+            let snapshot = composerFixture("com.hnc.Discord", url: "https://discord.com/channels/@me/1")
+            let losesFocus = result == .lostFocus || result == .lostFocusDuringFallback
+            c.focusRevalidator = { losesFocus && checks.withLock({ $0 }) > 0 ? nil : snapshot }
+            await c.handleFocusUpdate(snapshot)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, 1, "\(result)")
+            XCTAssertEqual(chat.captures.count, 1, "\(result)")
+            XCTAssertEqual(checks.withLock { $0 }, 1, "\(result)")
+            XCTAssertEqual(chat.textChecks, result == .unchanged || losesFocus ? 0 : 1, "\(result)")
+            XCTAssertEqual(c.activeGhostText != nil, result == .unchanged || result == .unverifiable, "\(result)")
+            XCTAssertFalse(c.isBusy)
+            if losesFocus { XCTAssertNil(c.activeSnapshot) }
+        }
+    }
+
     @MainActor func testSlowReplyDoesNotAddAnotherCooldownBeforeFollowingANewDraft() async {
         let chat = ChatFixture()
         let time = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 100))
