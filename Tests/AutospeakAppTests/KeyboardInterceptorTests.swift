@@ -45,6 +45,122 @@ final class KeyboardInterceptorTests: XCTestCase {
     }.value
   }
 
+  @MainActor func testScreenshotSelectionPassesThroughAndKeepsOnlyTheVerifiedReply() async throws {
+    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
+    let field = FocusedComposerSnapshot(
+      bundleIdentifier: "com.google.Chrome", appName: "Chrome", windowTitle: "Chat",
+      browserURL: "https://www.instagram.com/direct/t/1/",
+      windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650),
+      inputFrameAX: CGRect(x: 100, y: 400, width: 620, height: 40),
+      caretFrameAX: nil, axRole: "AXTextArea", isSecureField: false, isEmpty: true,
+      placeholderValue: "Message...", processID: 47)
+    let editor = TestComposer()
+    let c = AutospeakCoordinator(config: AutospeakConfig(debounceSeconds: 0), backend: MockSuggestionBackend(),
+                                 capturer: editor, inserter: editor)
+    c.focusRevalidator = { field }
+    await c.handleFocusUpdate(field)
+    await c.pollCaptureIfNeeded()
+    let token = try XCTUnwrap(c.activeDisplayedToken)
+    var deliveries: [KeyboardStateMachine.KeyEvent] = []
+    let state = TapState { delivery in
+      deliveries.append(delivery.event)
+      editor.accepted = delivery.acceptedKey
+      defer { delivery.acceptedKey?.cancel() }
+      await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken, via: editor)
+    }
+    state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
+                 activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+    let proxy = try XCTUnwrap(OpaquePointer(bitPattern: 1))
+    func pass(_ event: CGEvent, target: Int64) {
+      event.setIntegerValueField(.eventTargetUnixProcessID, value: target)
+      let flags = event.flags
+      let code = event.getIntegerValueField(.keyboardEventKeycode)
+      let result = handleKeyboardEvent(proxy, event.type, event, Unmanaged.passUnretained(state).toOpaque())
+      XCTAssertTrue(result?.takeUnretainedValue() === event)
+      XCTAssertEqual(event.flags, flags)
+      XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), code)
+    }
+    for code: CGKeyCode in [20, 21, 23] {
+      for flags: CGEventFlags in [[.maskCommand, .maskShift], [.maskControl, .maskCommand, .maskShift]] {
+        let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
+        event.flags = flags
+        pass(event, target: 47)
+        pass(event, target: 0)
+      }
+    }
+    // The system owns the selection click, space bar and Escape.
+    let click = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                     mouseCursorPosition: .zero, mouseButton: .left))
+    pass(click, target: 48)
+    pass(click, target: 0)
+    for code: CGKeyCode in [49, 53] {
+      pass(try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)), target: 48)
+    }
+    await Task.yield()
+    XCTAssertTrue(deliveries.isEmpty)
+    XCTAssertTrue(editor.inserts.isEmpty)
+    XCTAssertEqual(c.activeDisplayedToken, token)
+    let accepted = await Self.tab(state, target: 47)
+    XCTAssertEqual(accepted?.text, token.text)
+    XCTAssertEqual(deliveries, [.tab(modifiers: [])])
+  }
+
+  @MainActor func testPointerBurstsRecheckOnceAndBlockTabUntilTheHostSettles() async throws {
+    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
+    let proxy = try XCTUnwrap(OpaquePointer(bitPattern: 1))
+    for (id, url, role) in [("com.hnc.Discord", "https://discord.com/channels/1/2", "AXTextArea"),
+                            ("com.google.Chrome", "https://www.instagram.com/direct/t/1/", "AXTextArea"),
+                            ("com.apple.MobileSMS", nil, "AXTextField")] {
+      let field = FocusedComposerSnapshot(
+        bundleIdentifier: id, appName: "Chat", windowTitle: "Chat", browserURL: url,
+        windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650),
+        inputFrameAX: CGRect(x: 100, y: 400, width: 620, height: 40),
+        caretFrameAX: nil, axRole: role, isSecureField: false, isEmpty: true,
+        placeholderValue: "Message", processID: 47)
+      let editor = TestComposer()
+      let c = AutospeakCoordinator(config: AutospeakConfig(debounceSeconds: 0), backend: MockSuggestionBackend(),
+                                   capturer: editor, inserter: editor)
+      await c.handleFocusUpdate(field)
+      await c.pollCaptureIfNeeded()
+      let token = try XCTUnwrap(c.activeDisplayedToken)
+      var deliveries: [KeyboardStateMachine.KeyEvent] = []
+      let state = TapState { delivery in
+        deliveries.append(delivery.event)
+        if delivery.event == .mouseClick { await c.handleFocusUpdate(nil) }
+      }
+      func arm(_ enabled: Bool = true) {
+        state.update(c, enabled: enabled, ghostRendered: true, isGhostTruncated: false,
+                     activeWorkspacePID: 47, frontmostBundle: id)
+      }
+      func pass(_ type: CGEventType) throws {
+        let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true))
+        event.flags = []
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: 47)
+        let result = handleKeyboardEvent(proxy, type, event, Unmanaged.passUnretained(state).toOpaque())
+        XCTAssertTrue(result?.takeUnretainedValue() === event)
+      }
+      arm()
+      for _ in 0..<80 { try pass(.scrollWheel) }
+      // A queued render cannot re-enable Tab halfway through a gesture.
+      arm()
+      try pass(.keyDown)
+      XCTAssertTrue(deliveries.isEmpty)
+      XCTAssertEqual(c.activeDisplayedToken, token)
+      for _ in 0..<100 where deliveries.isEmpty { try await Task.sleep(for: .milliseconds(3)) }
+      XCTAssertEqual(deliveries, [.scrollOrWindowMoved])
+      XCTAssertEqual(c.activeDisplayedToken, token)
+      XCTAssertEqual(c.requestCount, 1)
+      try pass(.leftMouseDown)
+      try pass(.keyDown)
+      for _ in 0..<100 where deliveries.count == 1 { try await Task.sleep(for: .milliseconds(3)) }
+      XCTAssertEqual(deliveries, [.scrollOrWindowMoved, .mouseClick])
+      XCTAssertNil(c.activeDisplayedToken)
+      XCTAssertNil(c.activeGhostText)
+      XCTAssertTrue(editor.inserts.isEmpty)
+      arm(false)
+    }
+  }
+
   @MainActor func testTabDeliversOnlyTheDisplayedReplyThroughTheEditorPath() async throws {
     try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     for (id, url, role) in [("com.hnc.Discord", "https://discord.com/channels/1/2", "AXTextArea"),

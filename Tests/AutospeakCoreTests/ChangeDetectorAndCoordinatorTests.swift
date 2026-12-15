@@ -685,6 +685,43 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertTrue(chat.inserts.isEmpty)
     }
 
+    @MainActor func testFocusingPreviewKeepsOnlyAnUnchangedReplyAndRechecksBeforeTab() async throws {
+        for changed in [false, true] {
+            let chat = ChatFixture()
+            let c = AutospeakCoordinator(config: .init(debounceSeconds: 0), backend: chat, capturer: chat, inserter: chat)
+            let focus = UUID()
+            let preview = draftSnapshot(nil, id: focus, focused: false)
+            let field = draftSnapshot(nil, id: focus)
+            await c.handleFocusUpdate(preview)
+            await c.pollCaptureIfNeeded()
+            let before = try XCTUnwrap(c.currentBundle?.suggestions.first)
+            XCTAssertTrue(c.canKeepPreview(whenFocusing: field))
+            XCTAssertFalse(c.canKeepPreview(whenFocusing: draftSnapshot(nil, id: UUID())))
+            XCTAssertFalse(c.canKeepPreview(whenFocusing: draftSnapshot("a", id: focus)))
+            XCTAssertFalse(c.canKeepPreview(whenFocusing: preview))
+            if changed { chat.transcriptToReturn = "A new question for the group" }
+            chat.holdCapture = true
+            let task = Task { await c.handleFocusUpdate(field) }
+            for _ in 0..<100 where chat.captureContinuation == nil { await Task.yield() }
+            XCTAssertTrue(c.isCapturing)
+            XCTAssertTrue(c.isGhostVisible)
+            XCTAssertEqual(c.currentBundle?.suggestions.first?.id, before.id)
+            XCTAssertTrue(c.currentDisplayedTokens.isEmpty)
+            XCTAssertEqual(c.keyAction(for: .tab(modifiers: [])), .passThrough)
+            chat.holdCapture = false
+            chat.captureContinuation?.resume()
+            await task.value
+            if changed {
+                XCTAssertNotEqual(c.activeDisplayedToken?.suggestionID, before.id)
+            } else {
+                XCTAssertEqual(c.activeDisplayedToken?.suggestionID, before.id)
+                XCTAssertEqual(chat.requests.count, 1)
+            }
+            XCTAssertFalse(c.canKeepPreview(whenFocusing: preview))
+            XCTAssertTrue(chat.inserts.isEmpty)
+        }
+    }
+
     @MainActor func testStableTimestampedCaptureKeepsDisplayedReply() async {
         let chat = ChatFixture()
         chat.transcriptToReturn = "Dinner tonight?\n12:34"

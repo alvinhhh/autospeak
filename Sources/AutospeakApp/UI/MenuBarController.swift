@@ -22,6 +22,26 @@ private enum ConfigStore {
   }
 }
 
+/// Coalesce short-lived completions during a burst of verified draft changes.
+/// The first edit, deliberate typing and returning to an empty editor are immediate.
+struct DraftPresentationTiming {
+  private static let interval: Duration = .milliseconds(100)
+  private var previous: (focus: UUID, time: ContinuousClock.Instant)?
+  private(set) var deadline: ContinuousClock.Instant?
+
+  mutating func observe(_ snapshot: FocusedComposerSnapshot?, now: ContinuousClock.Instant = .now) {
+    deadline = nil
+    guard let snapshot, snapshot.canSuggestInline, !snapshot.isEmpty, snapshot.draft != nil else {
+      previous = nil
+      return
+    }
+    if let previous, previous.focus == snapshot.focusToken, now - previous.time < Self.interval {
+      deadline = now + Self.interval
+    }
+    previous = (snapshot.focusToken, now)
+  }
+}
+
 @MainActor final class MenuBarController: NSObject, NSMenuDelegate {
   let capture: ScreenCaptureService
   private var overlay: GhostTextOverlayPanel?
@@ -45,7 +65,10 @@ private enum ConfigStore {
   lazy var keyboard = KeyboardInterceptor { [weak self] delivery in
     guard let self else { return }
     switch delivery.event {
-    case .mouseClick, .scrollOrWindowMoved, .otherPrintableOrEditingKey, .escape, .returnOrEnter:
+    case .mouseClick, .scrollOrWindowMoved:
+      self.tracker.recheckAfterPointer()
+      return
+    case .otherPrintableOrEditingKey, .escape, .returnOrEnter:
       break
     default:
       // The coordinator checks the live target again before accepting a token.
@@ -66,7 +89,17 @@ private enum ConfigStore {
   private var subscriptions = Set<AnyCancellable>()
   private var settings: NSWindow?
   private var timer: Timer?
-  private var latest: FocusedComposerSnapshot?
+  private var draftTiming = DraftPresentationTiming()
+  private var deferredRender: Task<Void, Never>?
+  private var latest: FocusedComposerSnapshot? {
+    didSet {
+      deferredRender?.cancel()
+      deferredRender = nil
+      if latest == nil || oldValue?.focusToken != latest?.focusToken || oldValue?.draft != latest?.draft {
+        draftTiming.observe(latest)
+      }
+    }
+  }
   private var lastRenderResult: GhostRenderResult = .hidden
   private var renderScheduled = false
   private var quickPollTask: Task<Void, Never>?
@@ -144,16 +177,20 @@ private enum ConfigStore {
 
     tracker.onSnapshotChange = { [weak self] snapshot in
       guard let self else { return }
+      let keepPreview = snapshot.map(self.c.canKeepPreview(whenFocusing:)) == true &&
+        self.lastRender?.snapshot == self.c.activeSnapshot && self.lastRender?.text == self.c.activeGhostText
       self.latest = snapshot
-      self.lastRenderResult = .hidden
       self.quickPollTask?.cancel()
       self.quickPollTask = nil
-      self.lastRender = nil
       // Leave a recovery check even if a Tab insertion is still finishing.
       self.pollNumber &+= 1
       self.nextPoll = Date().addingTimeInterval(self.c.config.conversation.checkInterval)
       self.keyboard.update(self.c, enabled: false, ghostRendered: false, isGhostTruncated: false)
-      self.overlay?.hide()
+      if !keepPreview {
+        self.lastRenderResult = .hidden
+        self.lastRender = nil
+        self.overlay?.hide()
+      }
       guard let snapshot else {
         self.keyboard.stop()
         self.c.clearMemory()
@@ -170,7 +207,7 @@ private enum ConfigStore {
         }
         if snapshot.hasKeyboardFocus { self.keyboard.start() } else { self.keyboard.stop() }
         await self.c.handleFocusUpdate(snapshot)
-        guard !Task.isCancelled, snapshot.canSuggestInline, self.latest == snapshot else { return }
+        guard !keepPreview, !Task.isCancelled, snapshot.canSuggestInline, self.latest == snapshot else { return }
         // AX notifications are already coalesced. Only network requests need a typing pause.
         await self.poll()
       }
@@ -183,12 +220,6 @@ private enum ConfigStore {
         if self.c.isGenerating { await self.c.checkIncomingWhileGenerating() }
         if self.latest == snapshot { await self.poll(incomingHint: true) }
       }
-    }
-    tracker.onWindowMovedOrScrolled = { [weak self] in
-      guard let self else { return }
-      self.lastRenderResult = .hidden
-      self.keyboard.update(self.c, enabled: false, ghostRendered: false, isGhostTruncated: false)
-      self.overlay?.hide()
     }
 
     RuntimeDiagnostics.record("Startup", "Menu controller started")
@@ -322,6 +353,21 @@ private enum ConfigStore {
   private func renderInline() {
     if !verifyingVisibleGhost {
       if let snapshot = c.activeSnapshot, latest == snapshot, let text = c.activeGhostText {
+        // Only delay a new bitmap. The editor stays uncovered, Tab stays
+        // disarmed and page checks and generation proceed at their usual speed.
+        if case .hidden = lastRenderResult, let deadline = draftTiming.deadline, deadline > .now {
+          if deferredRender == nil {
+            deferredRender = Task { @MainActor [weak self] in
+              try? await Task.sleep(until: deadline, clock: .continuous)
+              guard let self, !Task.isCancelled else { return }
+              self.deferredRender = nil
+              guard self.tracker.readLiveSnapshot()?.matchesComposer(self.latest) == true else { return }
+              self.renderInline()
+            }
+          }
+          syncKeyboard()
+          return
+        }
         let tabHint = detailPanel?.panel.isKeyWindow != true && keyboard.canHandleShortcuts(for: snapshot)
         if lastRender?.text != text || lastRender?.snapshot != snapshot ||
             lastRender?.image !== c.latestComposerPatch || lastRender?.tabHint != tabHint {

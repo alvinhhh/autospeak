@@ -14,6 +14,12 @@ public struct KeyboardStateMachine: Sendable {
         case tab(modifiers: KeyModifiers), keyD(modifiers: KeyModifiers), keyR(modifiers: KeyModifiers)
         case numberKey(Int, modifiers: KeyModifiers)
         case escape, returnOrEnter, otherPrintableOrEditingKey, mouseClick, scrollOrWindowMoved
+
+        /// macOS owns these shortcuts, including the Control variant for copying a capture.
+        public var isScreenshotShortcut: Bool {
+            guard case .numberKey(3...5, let modifiers) = self else { return false }
+            return modifiers == [.command, .shift] || modifiers == [.command, .shift, .control]
+        }
     }
 
     public enum KeyAction: Equatable, Sendable {
@@ -42,7 +48,7 @@ public struct KeyboardStateMachine: Sendable {
     }
 
     public mutating func handle(_ event: KeyEvent) -> KeyAction {
-        guard isAllowedContext else { return .passThrough }
+        guard isAllowedContext, !event.isScreenshotShortcut else { return .passThrough }
         switch event {
         case .keyD(.option): return .consumeAndToggleDetails
         case .keyR(.option): return .consumeAndRefresh

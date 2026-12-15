@@ -17,6 +17,7 @@ private struct LockedTapSnapshot: Sendable {
   var expectedBundle: String?
   var isBusy = false
   var usesEditorInput = false
+  var pointerCheck: (id: UUID, deadline: ContinuousClock.Instant)?
   /// All valid suggestion tokens for the current generation, indexed identically to `machine.suggestions`.
   var tokens: [DisplayedSuggestionToken] = []
 }
@@ -84,6 +85,7 @@ final class TapState: Sendable {
     let isBusy = c.isBusy
     let usesEditorInput = c.usesEditorInput
     locked.withLock { snap in
+      if !enabled || pid != snap.expectedPID { snap.pointerCheck = nil }
       snap.machine = machine
       snap.expectedPID = pid
       snap.expectedBundle = expectedBundle
@@ -91,6 +93,43 @@ final class TapState: Sendable {
       snap.usesEditorInput = usesEditorInput
       snap.frontmostPID = activeWorkspacePID == -1 && frontmostBundle == expectedBundle ? pid : activeWorkspacePID
       snap.tokens = tokens
+    }
+  }
+
+  // A wheel gesture can generate dozens of events. Keep the panel in place,
+  // disarm acceptance immediately, then check the editor once the host has
+  // handled the last event. Never do AX work or wait on the event tap.
+  fileprivate func pointerEvent(_ key: KeyboardStateMachine.KeyEvent, target: Int64) {
+    let ticket = locked.withLock { snap -> UUID? in
+      guard snap.machine.isAllowedContext, snap.expectedPID > 0,
+            target == Int64(snap.expectedPID), snap.frontmostPID == snap.expectedPID,
+            !snap.machine.isDetailsOpen, snap.machine.isGhostVisible || snap.isBusy else { return nil }
+      let deadline = ContinuousClock.now.advanced(by: .milliseconds(key == .mouseClick ? 24 : 60))
+      if snap.pointerCheck != nil {
+        snap.pointerCheck?.deadline = deadline
+        return nil
+      }
+      let id = UUID()
+      snap.pointerCheck = (id, deadline)
+      return id
+    }
+    guard let ticket else { return }
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      while let check = locked.withLock({ $0.pointerCheck }), check.id == ticket {
+        if check.deadline > .now {
+          try? await Task.sleep(until: check.deadline, clock: .continuous)
+          continue
+        }
+        await deliver(.init(event: key, expectedToken: nil, isGhostTruncated: false, acceptedKey: nil))
+        let done = locked.withLock { snap in
+          guard snap.pointerCheck?.id == ticket else { return true }
+          guard snap.pointerCheck?.deadline == check.deadline else { return false }
+          snap.pointerCheck = nil
+          return true
+        }
+        if done { return }
+      }
     }
   }
 
@@ -200,12 +239,20 @@ func handleKeyboardEvent(
 
   let target = event.getIntegerValueField(.eventTargetUnixProcessID)
   let key = keyboardAction(for: event, type: type)
+  // Leave the rendered reply and its acceptance token intact. The screenshot
+  // shortcut needs no focus query, model request or work on the main thread.
+  if key.isScreenshotShortcut { return original }
+  if key == .mouseClick || key == .scrollOrWindowMoved {
+    state.pointerEvent(key, target: target)
+    return original
+  }
   let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
   // Pure in-memory lock check — ZERO IPC (never call NSRunningApplication inside CGEventTap!).
   let outcome: (action: KeyboardStateMachine.KeyAction, token: DisplayedSuggestionToken?, truncated: Bool, shouldDeliver: Bool, editorPID: Int32?)? =
     state.locked.withLock { snap in
       guard snap.machine.isAllowedContext, snap.expectedPID > 0 else { return nil }
+      if snap.pointerCheck != nil, case .tab = key { return nil }
       let isFrontmost = snap.frontmostPID == snap.expectedPID
       guard KeyboardStateMachine.matchesDestination(
         target: target,
@@ -247,7 +294,7 @@ func handleKeyboardEvent(
         snap.tokens = []
         return (action, nil, truncatedBefore, true, nil)
       case .passThrough:
-        // Only wake MainActor on passthrough keys (Backspace/typing/clicks) if an active ghost/request needs dismissal.
+        // Only wake MainActor for typing if an active ghost/request needs dismissal.
         return (action, nil, truncatedBefore, hadActiveWork, nil)
       }
     }
@@ -269,7 +316,7 @@ func handleKeyboardEvent(
   if let acceptedKey {
     guard let text = acceptedKey.waitForText(), !IsSecureEventInputEnabled(),
           state.locked.withLock({ snapshot in
-            snapshot.machine.isAllowedContext && snapshot.usesEditorInput &&
+            snapshot.machine.isAllowedContext && snapshot.pointerCheck == nil && snapshot.usesEditorInput &&
               snapshot.expectedPID == acceptedKey.processID && snapshot.frontmostPID == acceptedKey.processID
           }),
           AcceptedKeyText.apply(text, to: event) else {

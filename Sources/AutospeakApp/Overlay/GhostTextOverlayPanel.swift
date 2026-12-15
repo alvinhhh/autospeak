@@ -26,6 +26,7 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
   // weak reference binds the metrics to exactly that patch without retaining it.
   private weak var placeholderPatch: CGImage?
   private var placeholderPlan: GhostOverlayRenderPlan?
+  private var shown: (plan: GhostOverlayRenderPlan, text: String, result: GhostRenderResult, glass: CGImage?)?
 
   init() {
     panel.isOpaque = false
@@ -49,28 +50,48 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
     guard let s = c.activeSnapshot, let app = c.activeApp, let text = c.activeGhostText,
       let plan = try? engine.buildRenderPlan(
         snapshot: s, app: app, profile: overlayProfile(for: app), displays: displays,
-        composerPatchImage: patch, tabHintEnabled: tabHintEnabled, reusingPlaceholder: reference),
-      let rendered = try? engine.renderOverlayImageDetailed(
-        plan: plan, ghostText: text, composerPatchImage: patch),
-      rendered.didDrawText
-    else {
-      RuntimeDiagnostics.record("Overlay", "Inline text could not be drawn. Check composer size and display geometry.", issue: true)
-      hide()
-      return .hidden
-    }
+        composerPatchImage: patch, tabHintEnabled: tabHintEnabled, reusingPlaceholder: reference)
+    else { return failedRender() }
     if s.isEmpty {
       placeholderPatch = patch
       placeholderPlan = patch == nil ? nil : plan
     }
-    view.image = NSImage(cgImage: rendered.image, size: plan.overlayFrameAppKit.size)
-    if panel.frame != plan.overlayFrameAppKit { panel.setFrame(plan.overlayFrameAppKit, display: true) }
-    panel.orderFrontRegardless()
+    // A fresh capture may differ only in the blinking caret. For a solid
+    // mask or a draft the plan completely specifies the output pixels.
+    let usesGlass = plan.strategy == .verticalGradientClone && !plan.maskRectLocal.isEmpty
+    let same = panel.isVisible && shown?.plan == plan && shown?.text == text
+    if same, let shown, !usesGlass || reference != nil {
+      return shown.result
+    }
+    guard let rendered = try? engine.renderOverlayImageDetailed(
+      plan: plan, ghostText: text, composerPatchImage: patch), rendered.didDrawText
+    else { return failedRender() }
+    // Glass uses actual background rows. Only skip a replacement if those
+    // rows also produced the same bitmap, including any alpha differences.
+    if same, let shown, let previous = shown.glass?.dataProvider?.data,
+       let current = rendered.image.dataProvider?.data, CFEqual(previous, current) {
+      return shown.result
+    }
+    let image = NSImage(cgImage: rendered.image, size: plan.overlayFrameAppKit.size)
+    if panel.frame != plan.overlayFrameAppKit { panel.setFrame(plan.overlayFrameAppKit, display: false) }
+    view.image = image
+    panel.displayIfNeeded()
+    if !panel.isVisible { panel.orderFrontRegardless() }
     RuntimeDiagnostics.record("Overlay", "Inline text displayed")
-    return .rendered(wasTruncated: rendered.wasTruncated)
+    let result = GhostRenderResult.rendered(wasTruncated: rendered.wasTruncated)
+    shown = (plan, text, result, usesGlass ? rendered.image : nil)
+    return result
+  }
+
+  private func failedRender() -> GhostRenderResult {
+    RuntimeDiagnostics.record("Overlay", "Inline text could not be drawn. Check composer size and display geometry.", issue: true)
+    hide()
+    return .hidden
   }
 
   func hide() {
-    if view.image != nil { view.image = nil }
+    shown = nil
     if panel.isVisible { panel.orderOut(nil) }
+    if view.image != nil { view.image = nil }
   }
 }

@@ -1,7 +1,42 @@
 import XCTest
+import AutospeakCore
 @testable import AutospeakApp
 
 final class FocusTests: XCTestCase {
+    func testDraftPresentationCoalescesRapidEditsOnlyInTheSameEditor() {
+        var timing = DraftPresentationTiming()
+        let start = ContinuousClock.now
+        let field = UUID()
+        func observe(_ draft: String?, _ ms: Int, focus: UUID? = nil) {
+            let s = FocusedComposerSnapshot(
+                focusToken: focus ?? field, bundleIdentifier: "com.apple.MobileSMS", appName: "Messages",
+                windowTitle: "Chat", windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650),
+                inputFrameAX: CGRect(x: 100, y: 400, width: 620, height: 40),
+                caretFrameAX: CGRect(x: 150, y: 410, width: 0, height: 17),
+                axRole: "AXTextField", isSecureField: false, isEmpty: draft == nil, draft: draft)
+            timing.observe(s, now: start + .milliseconds(ms))
+        }
+        observe(nil, 0)
+        observe("m", 10)
+        XCTAssertNil(timing.deadline)
+        observe("ma", 50)
+        XCTAssertEqual(timing.deadline, start + .milliseconds(150))
+        observe("may", 115)
+        observe("ma", 155)
+        XCTAssertEqual(timing.deadline, start + .milliseconds(255))
+        observe("mar", 260)
+        XCTAssertNil(timing.deadline)
+        observe("ma", 300)
+        observe(nil, 320)
+        XCTAssertNil(timing.deadline)
+        observe("h", 330)
+        XCTAssertNil(timing.deadline)
+        observe("hi", 350, focus: UUID())
+        XCTAssertNil(timing.deadline)
+        timing.observe(nil, now: start + .milliseconds(360))
+        XCTAssertNil(timing.deadline)
+    }
+
     func testLateWorkspaceDepartureCannotClearTheNewChat() {
         let discord = "com.hnc.Discord", messages = "com.apple.MobileSMS"
         func late(_ old: Int32, _ oldID: String?, _ front: Int32, _ frontID: String?,

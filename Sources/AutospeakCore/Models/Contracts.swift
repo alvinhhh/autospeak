@@ -177,7 +177,7 @@ public struct FocusedComposerSnapshot: Equatable, Sendable {
     /// True if the field currently has positive evidence of zero user-entered text.
     public let isEmpty: Bool
     /// A selected thread may expose a visible composer before it owns keyboard focus.
-    public let hasKeyboardFocus: Bool
+    public private(set) var hasKeyboardFocus: Bool
     /// Only populated with consent, a collapsed selection and a verified end-of-draft caret.
     public let draft: String?
     public var canSuggestInline: Bool {
@@ -203,6 +203,15 @@ public struct FocusedComposerSnapshot: Equatable, Sendable {
         guard var other else { return false }
         if draft == nil { other.caretFrameAX = caretFrameAX }
         return self == other
+    }
+
+    /// Only gaining focus in the same empty, already previewed editor can
+    /// keep the preview on screen. Losing focus is never equivalent.
+    func focusesPreview(_ other: Self?) -> Bool {
+        guard var other, !other.hasKeyboardFocus, hasKeyboardFocus,
+              isEmpty, draft == nil, !isSecureField, !isPrivateWindow else { return false }
+        other.hasKeyboardFocus = true
+        return matchesComposer(other)
     }
 
     public init(

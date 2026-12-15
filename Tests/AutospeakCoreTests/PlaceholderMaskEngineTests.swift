@@ -171,6 +171,79 @@ final class PlaceholderMaskEngineTests: XCTestCase {
         XCTAssertEqual(plans[0], plans[1])
     }
 
+    func testDiscordCoversLongGroupNamesToTheEndOfTheEditableArea() throws {
+        for scale in [1, 2] {
+            for light in [false, true] {
+                let width = 785 * scale, height = 56 * scale
+                let background = light ? RGBA8Color(r: 245, g: 246, b: 249) : RGBA8Color(r: 34, g: 35, b: 39)
+                let ink = light ? RGBA8Color(r: 118, g: 117, b: 124) : RGBA8Color(r: 108, g: 109, b: 118)
+                let ctx = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                    bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                ctx.setFillColor(background.cgColor)
+                ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                ctx.setFillColor(ink.cgColor)
+                ctx.fill(CGRect(x: 0, y: 16 * scale, width: scale, height: 24 * scale))
+                ctx.fill(CGRect(x: 2 * scale, y: 21 * scale, width: 110 * scale, height: 14 * scale))
+                // A gap, a dense group name across the usual sampling area, and a final ellipsis.
+                ctx.fill(CGRect(x: 503 * scale, y: 21 * scale, width: 195 * scale, height: 14 * scale))
+                ctx.fill(CGRect(x: width - 9 * scale, y: 23 * scale, width: 9 * scale, height: 2 * scale))
+                let patch = try XCTUnwrap(ctx.makeImage())
+                let plan = try compactPlan(.discord, width: 785, scale: CGFloat(scale), image: patch)
+                XCTAssertEqual(plan.maskRectLocal.maxX, 785)
+                XCTAssertEqual(plan.sampledBackgroundColor, background)
+                let result = try engine.renderOverlayImageDetailed(plan: plan, ghostText: "sounds good",
+                                                                  composerPatchImage: patch)
+                let merged = try engine.compositeOverlay(result.image, onto: patch, at: .zero)
+                let bytes = try XCTUnwrap(merged.dataProvider?.data) as Data
+                XCTAssertEqual(bytes[(28 * scale * width) * 4], ink.r)
+                for y in 20 * scale ..< 36 * scale {
+                    let row = y * merged.bytesPerRow
+                    let tail = stride(from: row + 500 * scale * 4, to: row + width * 4, by: 4)
+                    XCTAssertTrue(tail.allSatisfy { bytes[$0] == background.r })
+                }
+            }
+        }
+    }
+
+    func testInstagramCaretBlinkKeepsTheSameFontBaselineAndPixelsAtBrowserZoom() throws {
+        for height in [15, 19, 24] {
+            for scale in [1, 2] {
+                var previous: Data?
+                for cursor in [false, true] {
+                    let ctx = try XCTUnwrap(CGContext(data: nil, width: 400 * scale, height: height * scale,
+                        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                    ctx.setFillColor(RGBA8Color(r: 12, g: 16, b: 21).cgColor)
+                    ctx.fill(CGRect(x: 0, y: 0, width: ctx.width, height: ctx.height))
+                    let color = RGBA8Color(r: 177, g: 179, b: 184)
+                    ctx.setFillColor(color.cgColor)
+                    ctx.fill(CGRect(x: 2 * scale, y: 2 * scale, width: 55 * scale, height: (height - 4) * scale))
+                    if cursor { ctx.fill(CGRect(x: 0, y: scale, width: scale, height: ctx.height - scale)) }
+                    let patch = try XCTUnwrap(ctx.makeImage())
+                    let p = try compactPlan(.instagram, height: CGFloat(height), scale: CGFloat(scale), image: patch)
+                    let typed = try compactPlan(.instagram, height: CGFloat(height), scale: CGFloat(scale), draft: "maybe")
+                    XCTAssertEqual(p.fontSize, typed.fontSize)
+                    XCTAssertEqual(p.baseline, typed.baseline)
+                    XCTAssertEqual(p.ghostTextColor, color)
+                    if height == 15 {
+                        XCTAssertEqual(p.fontSize, 12, accuracy: 0.3)
+                        XCTAssertEqual(p.baseline, 4)
+                    }
+                    let result = try engine.renderOverlayImageDetailed(plan: p, ghostText: "sounds good",
+                                                                      composerPatchImage: patch)
+                    let data = try XCTUnwrap(result.image.dataProvider?.data) as Data
+                    if let previous { XCTAssertEqual(data, previous) }
+                    previous = data
+                    for y in 0..<result.image.height {
+                        let row = y * result.image.bytesPerRow
+                        XCTAssertTrue(data[row ..< row + scale * 4].allSatisfy { $0 == 0 })
+                    }
+                }
+            }
+        }
+    }
+
     func testDiscordPlaceholderWeightAtRetinaScale() throws {
         // Use the measured type metrics for the stock "Message" label. No
         // screenshot or downloaded Discord font is needed by this test.

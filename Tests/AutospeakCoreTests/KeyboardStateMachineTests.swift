@@ -2,6 +2,37 @@ import XCTest
 @testable import AutospeakCore
 
 final class KeyboardStateMachineTests: XCTestCase {
+    func testScreenshotShortcutsKeepTheDisplayedRowAndItsTruncationState() {
+        for modifiers: KeyboardStateMachine.KeyModifiers in [[.command, .shift], [.command, .shift, .control]] {
+            for number in 3...5 {
+                var keys = KeyboardStateMachine()
+                keys.isAllowedContext = true
+                keys.canInsertInline = true
+                keys.isGhostVisible = true
+                keys.isGhostTruncated = true
+                keys.suggestions = ["first", "second"]
+                keys.selectedSuggestionIndex = 1
+                XCTAssertEqual(keys.handle(.numberKey(number, modifiers: modifiers)), .passThrough)
+                XCTAssertTrue(keys.isGhostVisible)
+                XCTAssertEqual(keys.handle(.tab(modifiers: [])), .consumeAndPreviewTruncated(index: 1, text: "second"))
+            }
+        }
+    }
+
+    func testScreenshotExceptionDoesNotCoverOtherNumbersOrModifierCombinations() {
+        for event: KeyboardStateMachine.KeyEvent in [
+            .numberKey(4, modifiers: []), .numberKey(4, modifiers: .shift),
+            .numberKey(4, modifiers: .command), .numberKey(4, modifiers: [.command, .shift, .option]),
+            .numberKey(2, modifiers: [.command, .shift]), .numberKey(7, modifiers: [.command, .shift])
+        ] {
+            var keys = KeyboardStateMachine()
+            keys.isAllowedContext = true
+            keys.isGhostVisible = true
+            XCTAssertEqual(keys.handle(event), .dismissGhostAndPassThrough)
+            XCTAssertFalse(keys.isGhostVisible)
+        }
+    }
+
     func testUnaddressedKeyRequiresActiveExpectedProcess() {
         XCTAssertTrue(KeyboardStateMachine.matchesDestination(target: 0, expected: 42, active: true))
         XCTAssertFalse(KeyboardStateMachine.matchesDestination(target: 0, expected: 42, active: false))

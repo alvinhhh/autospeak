@@ -5,7 +5,6 @@ import Carbon
 
 @MainActor final class AccessibilityTracker: NSObject {
   var onSnapshotChange: ((FocusedComposerSnapshot?) -> Void)?
-  var onWindowMovedOrScrolled: (() -> Void)?
   var onTranscriptChange: (() -> Void)?
 
   private let configProvider: () -> AutospeakConfig
@@ -67,6 +66,16 @@ import Carbon
        Self.isLateDeactivation(departingPID: app.processIdentifier, departingBundle: app.bundleIdentifier,
                                foregroundPID: foreground.processIdentifier, foregroundBundle: foreground.bundleIdentifier,
                                trackedPID: previous.processID, trackedBundle: previous.bundleIdentifier) { return }
+    if activating, let app, let foreground, let previous,
+       Self.matchesFocusedProcess(workspacePID: app.processIdentifier, focusedPID: previous.processID,
+                                  bundleID: previous.bundleIdentifier, focusedBundleID: app.bundleIdentifier),
+       Self.matchesFocusedProcess(workspacePID: foreground.processIdentifier, focusedPID: previous.processID,
+                                  bundleID: previous.bundleIdentifier, focusedBundleID: foreground.bundleIdentifier) {
+      // A repeated activation for the current app still needs to verify the
+      // window, element, route and draft before replacing the reply.
+      refresh()
+      return
+    }
 
     timer?.invalidate()
     timer = nil
@@ -122,6 +131,12 @@ import Carbon
     clearCachedFocus()
     if hadFocus { onSnapshotChange?(nil) }
     refresh()
+  }
+
+  func recheckAfterPointer() {
+    guard let previous else { return }
+    refresh()
+    if previous.matchesComposer(self.previous) { scheduleTranscriptCheck() }
   }
 
   func conversationAnchor(for snapshot: FocusedComposerSnapshot) -> ConversationAnchor? {
@@ -755,11 +770,6 @@ import Carbon
     let next = result?.0
     if next?.matchesComposer(previous) == true { return }
     if next != previous {
-      if previous?.windowFrameAX != next?.windowFrameAX
-        || previous?.inputFrameAX != next?.inputFrameAX
-      {
-        onWindowMovedOrScrolled?()
-      }
       previous = next
       onSnapshotChange?(next)
     }

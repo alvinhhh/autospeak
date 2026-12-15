@@ -236,12 +236,24 @@ import Foundation
     public func pause() { config.isEnabled = false }
     public func resume() { config.isEnabled = true }
 
+    public func canKeepPreview(whenFocusing snapshot: FocusedComposerSnapshot) -> Bool {
+        !isDetailsOpen && activeGhostText != nil && snapshot.focusesPreview(activeSnapshot)
+    }
+
     public func handleFocusUpdate(_ snapshot: FocusedComposerSnapshot?) async {
         guard let snapshot, case .allow(let app) = privacy.evaluate(snapshot: snapshot, config: config) else {
             clearMemory()
             return
         }
         let old = activeSnapshot
+        if canKeepPreview(whenFocusing: snapshot) {
+            // Verify the messages before the preview can acquire a Tab token.
+            // The existing pixels can remain while the read is in flight.
+            activeSnapshot = snapshot
+            activeApp = app
+            await runOperation(.ambientGhost, force: false)
+            return
+        }
         let changed = old?.focusToken != snapshot.focusToken ||
             old?.bundleIdentifier != snapshot.bundleIdentifier ||
             old?.windowTitle != snapshot.windowTitle ||

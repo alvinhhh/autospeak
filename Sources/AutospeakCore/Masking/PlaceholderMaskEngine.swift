@@ -90,13 +90,14 @@ public struct PlaceholderMaskEngine: Sendable {
     /// Measure the visible placeholder against each scanline's clean background.
     /// AX supplies the editable area in these apps, with the surrounding buttons outside it.
     private func measureInk(_ image: CGContext, box: CGRect, left: CGFloat, background: RGBA8Color,
-                            lineHeight: CGFloat) -> PlaceholderInk? {
+                            lineHeight: CGFloat, uniformBackground: Bool) -> PlaceholderInk? {
         guard image.width >= 40, image.height >= 10, image.height <= 512 else { return nil }
         let ctx = image
         let sx = CGFloat(image.width) / box.width, sy = CGFloat(image.height) / box.height
         let x0 = max(0, min(image.width - 1, Int((left * sx).rounded())))
         let sample = (image.width * 7 / 10)..<(image.width * 9 / 10)
-        let end = min(image.width - 1, Int(ceil(500 * sx)))
+        // A group name can reach the last column of the editable area.
+        let end = image.width
         guard end > x0 else { return nil }
         var minX = end, maxX = x0, minY = image.height, maxY = 0
         // The channel name can contain emoji and taller glyphs. Estimate color
@@ -112,14 +113,18 @@ public struct PlaceholderMaskEngine: Sendable {
         // Only search for ink in the vertical band the text can occupy.
         let margin = max(0, (image.height - Int(ceil(lineHeight * sy))) / 2)
         for y in margin..<(image.height - margin) {
-            let base = rowColor(ctx, y: y, xs: sample)
+            let base = uniformBackground ? background : rowColor(ctx, y: y, xs: sample)
+            let row = bytes + y * ctx.bytesPerRow
             for x in x0..<end {
-                let p = bytes + y * ctx.bytesPerRow + x * 4
+                let p = row + x * 4
+                if p[0] == base.r && p[1] == base.g && p[2] == base.b { continue }
                 let delta = sign * (Int(p[0]) + Int(p[1]) + Int(p[2]) - Int(base.r) - Int(base.g) - Int(base.b)) / 3
-                guard delta >= 6 else { continue }
+                // Emoji in a group name may be darker or more saturated than the label.
+                guard delta >= 6 || (uniformBackground && (abs(Int(p[0]) - Int(base.r)) >= 4
+                    || abs(Int(p[1]) - Int(base.g)) >= 4 || abs(Int(p[2]) - Int(base.b)) >= 4)) else { continue }
                 minX = min(x, minX); maxX = max(x, maxX)
                 minY = min(y, minY); maxY = max(y, maxY)
-                if x >= colorStart && x < colorEnd {
+                if x >= colorStart && x < colorEnd && delta >= 6 {
                     samples += 1
                     counts[delta] += 1
                     offsets[delta] = y * ctx.bytesPerRow + x * 4
@@ -169,11 +174,11 @@ public struct PlaceholderMaskEngine: Sendable {
         var left = min(box.width / 3, max(0, p.leadingTextInset))
         var right = box.width - min(max(0, p.trailingIconInset), box.width * 0.75)
         if compact || continuing {
-            // Discord's insertion bar is one point wide, even when AX has no
+            // The web editors' insertion bar is one point wide, even when AX has no
             // range for the empty field. Keep both Retina pixels transparent.
             switch app {
             case .messages: left = 5
-            case .discord: left = 1
+            case .discord, .instagram: left = 1
             default: left = 1 / display.scaleFactor
             }
             right = box.width - 2
@@ -206,7 +211,15 @@ public struct PlaceholderMaskEngine: Sendable {
         if compact {
             switch app {
             case .messages: fontSize = min(19, max(11, box.height * 0.405))
-            case .instagram: fontSize = min(20, max(10, box.height * 0.82))
+            case .instagram:
+                // Chrome scales the 15 pt font and 19 pt line together. Ink
+                // height changes with the caret and the letters in the field.
+                var line = box.height
+                if continuing, let caret = snapshot.caretFrameAX,
+                   caret.midY - box.midY > caret.height / 4, line > 1.5 * caret.height {
+                    line = caret.height
+                }
+                fontSize = min(24, max(10, (line * 15 / 19 * 4).rounded() / 4))
             case .discord:
                 // A 56 pt field holds a 16 pt line. When opening an existing
                 // wrapped draft, the bottom padding and final caret still give
@@ -237,18 +250,31 @@ public struct PlaceholderMaskEngine: Sendable {
                 width: (left + text.width * 0.88 - start) * sx, height: text.height * 0.84 * sy
             )
             let sampled = try pixels(image)
-            (color, strategy) = try sampleInteriorBackground(sampled, in: region)
-            if compact, !continuing, let ink = measureInk(sampled, box: box, left: left, background: color,
-                                                         lineHeight: min(32, fontSize * 1.4)) {
-                let pixel = 1 / display.scaleFactor
-                let end = min(right, ink.bounds.maxX + 2)
-                mask = CGRect(x: left, y: max(0, ink.bounds.minY - pixel),
-                              width: end - left, height: ink.bounds.height + 2 * pixel)
-                if app == .instagram {
-                    let measured = (ink.bounds.height / 0.94 * 2).rounded() / 2
-                    fontSize = min(fontSize * 1.1, max(fontSize * 0.9, measured))
-                    baseline = ((ink.bounds.maxY - fontSize * 0.72) * display.scaleFactor).rounded() / display.scaleFactor
+            // A long Discord name may fill even the usual background sample.
+            // Check the padding above and below the line before sampling through it.
+            var uniformBackground = false
+            if compact, !continuing, app == .discord, box.height >= fontSize * 1.8 {
+                let xs = (image.width / 10)..<(image.width - image.width / 10)
+                let upper = rowColor(sampled, y: image.height / 5, xs: xs)
+                let lower = rowColor(sampled, y: image.height * 4 / 5, xs: xs)
+                if upper == lower {
+                    color = upper
+                    strategy = .flatSolidColor
+                    uniformBackground = true
+                    mask.size.width = box.width - left
                 }
+            }
+            if !uniformBackground {
+                (color, strategy) = try sampleInteriorBackground(sampled, in: region)
+            }
+            if compact, !continuing, let ink = measureInk(sampled, box: box, left: left, background: color,
+                                                         lineHeight: min(32, fontSize * 1.4),
+                                                         uniformBackground: uniformBackground) {
+                let pixel = 1 / display.scaleFactor
+                let end = min(app == .discord ? box.width : right, ink.bounds.maxX + 2)
+                let bottom = max(0, ink.bounds.minY - pixel)
+                mask = CGRect(x: left, y: bottom, width: end - left,
+                              height: min(box.height, ink.bounds.maxY + pixel) - bottom)
                 nativeColor = ink.color
                 if app == .messages { strategy = .verticalGradientClone }
             }
@@ -268,6 +294,8 @@ public struct PlaceholderMaskEngine: Sendable {
         }
         if app == .discord {
             baseline = ((text.midY - fontSize * 5.5 / 16) * display.scaleFactor).rounded() / display.scaleFactor
+        } else if compact, app == .instagram {
+            baseline = ((text.midY - fontSize * 0.30) * display.scaleFactor).rounded() / display.scaleFactor
         } else if compact, app == .messages {
             baseline = ((text.midY - fontSize * 0.36) * display.scaleFactor).rounded() / display.scaleFactor
         }
@@ -409,11 +437,11 @@ public struct PlaceholderMaskEngine: Sendable {
                 let baseline = plan.baseline.flatMap { $0.isFinite && $0 > rect.minY && $0 < rect.maxY ? $0 : nil }
                     ?? rect.midY - (ascent - descent) / 2
                 var origin = rect.minX
-                // Spend one pixel of the leading side bearing, when available,
-                // to line up with the placeholder without clipping the glyph.
-                if plan.app == .discord, !mask.isNull, rect.minX == 1, sx >= 2,
-                   CTLineGetBoundsWithOptions(visible, .useGlyphPathBounds).minX >= 1 / sx {
-                    origin -= 1 / sx
+                // Use only the first glyph's available side bearing. Keep
+                // the caret transparent even when the line starts with emoji.
+                if !mask.isNull, rect.minX == 1, plan.app == .instagram || (plan.app == .discord && sx >= 2) {
+                    let bearing = CTLineGetBoundsWithOptions(visible, .useGlyphPathBounds).minX
+                    origin -= min(plan.app == .discord ? 1 / sx : 1, floor(max(0, bearing) * sx) / sx)
                 }
                 ctx.textPosition = CGPoint(x: origin, y: (baseline * sy).rounded() / sy)
                 // Core Graphics can thicken strokes on the opaque mask while

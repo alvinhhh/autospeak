@@ -9,6 +9,7 @@ import AutospeakCore
     var prepare: (() -> Void)?
     var inserted: [String] = []
     var captures = 0
+    var recheckPatch: CGImage?
 
     init(_ app: SupportedChatApp, label: String) throws {
         patch = try VisualSimulationHarness.scene(app, placeholder: label)
@@ -32,7 +33,7 @@ import AutospeakCore
     }
 
     func recheckText(for snapshot: FocusedComposerSnapshot) async throws -> CapturedWindowContext {
-        .init(transcript: "", page: page)
+        .init(transcript: "", page: page, composerBackgroundPatch: recheckPatch)
     }
 
     func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
@@ -80,6 +81,8 @@ import AutospeakCore
                 }
             }
             var elapsed: [Double] = []
+            let rechecks = 24
+            var replacements = 0
             for i in 0..<34 {
                 let draft = i == 0 ? nil : (i.isMultiple(of: 2) ? "what" : "I saw it! How did")
                 let expected = i == 0 ? "what time?" : (i.isMultiple(of: 2) ? " time?" : " it go?")
@@ -108,6 +111,25 @@ import AutospeakCore
                 }
                 window.displayIfNeeded()
                 elapsed.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+                if i == 0 {
+                    guard let view = window.contentView as? NSImageView, let token = c.activeDisplayedToken else {
+                        throw AutospeakError.invalidGeometry("Missing initial preview")
+                    }
+                    let unlit = try VisualSimulationHarness.scene(app, placeholder: label, caret: false)
+                    for step in 0..<rechecks {
+                        let prior = view.image
+                        fixture.recheckPatch = step.isMultiple(of: 2) ? unlit : fixture.patch
+                        await c.pollCaptureIfNeeded(incomingHint: true)
+                        guard window.isVisible, c.activeDisplayedToken == token,
+                              panel.show(c, displays: [display]) == .rendered(wasTruncated: false),
+                              window.isVisible, !window.isKeyWindow, view.image != nil else {
+                            throw AutospeakError.invalidGeometry("An unchanged editor lost its preview")
+                        }
+                        if view.image !== prior { replacements += 1 }
+                    }
+                    fixture.recheckPatch = nil
+                    guard replacements == 0 else { throw AutospeakError.invalidGeometry("Repeated inline redraw") }
+                }
                 panel.hide()
                 guard !window.isVisible else { throw AutospeakError.invalidGeometry("Panel stayed visible") }
             }
@@ -118,6 +140,7 @@ import AutospeakCore
             let result: [String: Any] = [
                 "scenario": "panel/" + app.rawValue, "overlap": overlap, "simulatedReadMS": 50,
                 "firstMS": elapsed[0], "edits": edits.count, "editMS50": edits[edits.count / 2],
+                "rechecks": rechecks, "replacements": replacements,
                 "editMS95": edits[Int(ceil(Double(edits.count) * 0.95)) - 1],
                 "captures": fixture.captures, "insertions": fixture.inserted.count
             ]
