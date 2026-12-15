@@ -55,6 +55,7 @@ private enum ConfigStore {
   private var latest: FocusedComposerSnapshot?
   private var lastRenderResult: GhostRenderResult = .hidden
   private var renderScheduled = false
+  private var quickPollTask: Task<Void, Never>?
 
   init(mock: Bool, requestPermissionsOnLaunch: Bool = false) {
     CodexBackend.reapStaleTempDirectories()
@@ -115,9 +116,27 @@ private enum ConfigStore {
       guard let self else { return }
       self.latest = snapshot
       self.lastRenderResult = .hidden
+      self.quickPollTask?.cancel()
+      self.quickPollTask = nil
       self.keyboard.update(self.c, enabled: false, ghostRendered: false, isGhostTruncated: false)
       self.ghost.hide()
-      Task { await self.c.handleFocusUpdate(self.latest) }
+      self.quickPollTask = Task { [weak self] in
+        guard let self else { return }
+        await self.c.handleFocusUpdate(snapshot)
+        guard !Task.isCancelled, snapshot?.isEmpty == true,
+              AXIsProcessTrusted(), self.capture.hasScreenRecordingPermission(), self.c.config.isEnabled
+        else { return }
+        // Fast initial capture (200ms settle) + targeted debounce follow-up instead of waiting for 1.5s ticks.
+        try? await Task.sleep(for: .milliseconds(200))
+        guard !Task.isCancelled, self.latest == snapshot else { return }
+        await self.c.pollCaptureIfNeeded()
+        if !Task.isCancelled, self.c.awaitingDebounce, self.latest == snapshot {
+          let waitMs = max(150, Int((self.c.config.debounceSeconds + 0.08) * 1000))
+          try? await Task.sleep(for: .milliseconds(waitMs))
+          guard !Task.isCancelled, self.latest == snapshot else { return }
+          await self.c.pollCaptureIfNeeded()
+        }
+      }
     }
     tracker.onWindowMovedOrScrolled = { [weak self] in
       guard let self else { return }
@@ -271,6 +290,8 @@ private enum ConfigStore {
   @objc func refresh() { Task { await c.handleKeyEvent(.keyR(modifiers: .option)) } }
 
   @objc func clear() {
+    quickPollTask?.cancel()
+    quickPollTask = nil
     latest = nil
     lastRenderResult = .hidden
     tracker.clearCachedFocus()

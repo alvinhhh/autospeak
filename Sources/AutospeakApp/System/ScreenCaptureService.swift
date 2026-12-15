@@ -67,11 +67,17 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
       throw AutospeakError.captureUnavailable("Unable to isolate conversation pane from composer bounds")
     }
 
-    // Intersect strictly inward (ceil min, floor max) so the crop NEVER expands outside the verified content viewport.
+    // Expand horizontally by composer pill icon margins (left '+'/'☺' ~48pt, right mic/emoji/heart ~130pt)
+    // clamped strictly inside contentCrop so left/right message bubbles in Messages & Instagram are never chopped off.
+    let pixelScale = max(1, CGFloat(image.width) / max(1, window.frame.width))
+    let leftMarginPx = 48 * pixelScale
+    let rightMarginPx = 130 * pixelScale
+    let expandedMinX = max(contentCrop.minX, composerCrop.minX - leftMarginPx)
+    let expandedMaxX = min(contentCrop.maxX, composerCrop.maxX + rightMarginPx)
     let intersection = CGRect(
-      x: composerCrop.minX,
+      x: expandedMinX,
       y: 0,
-      width: composerCrop.width,
+      width: max(0, expandedMaxX - expandedMinX),
       height: max(0, composerCrop.minY)
     ).intersection(contentCrop)
 

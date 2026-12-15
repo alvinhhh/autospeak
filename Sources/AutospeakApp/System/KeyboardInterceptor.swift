@@ -12,6 +12,8 @@ struct InterceptedKeyDelivery: Sendable {
 private struct LockedTapSnapshot: Sendable {
   var machine = KeyboardStateMachine()
   var expectedPID: Int32 = 0
+  var frontmostPID: Int32 = 0
+  var isBusy = false
   /// All valid suggestion tokens for the current generation, indexed identically to `machine.suggestions`.
   var tokens: [DisplayedSuggestionToken] = []
 }
@@ -38,9 +40,21 @@ private final class TapState: @unchecked Sendable {
 
 @MainActor final class KeyboardInterceptor {
   private let state: TapState
+  private var workspaceObserver: NSObjectProtocol?
 
   init(_ deliver: @escaping @MainActor @Sendable (InterceptedKeyDelivery) -> Void) {
     state = TapState(deliver)
+    let initialPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    state.locked.withLock { $0.frontmostPID = initialPID }
+    workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didActivateApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { [weak state] note in
+      let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+      let pid = app?.processIdentifier ?? 0
+      state?.locked.withLock { $0.frontmostPID = pid }
+    }
   }
 
   func update(_ c: AutospeakCoordinator, enabled: Bool, ghostRendered: Bool, isGhostTruncated: Bool) {
@@ -53,9 +67,19 @@ private final class TapState: @unchecked Sendable {
     m.isDetailsOpen = c.isDetailsOpen
     m.suggestions = tokens.map(\.text)
     m.selectedSuggestionIndex = c.selectedSuggestionIndex
+    let machine = m
     let pid = enabled ? (c.activeSnapshot?.processID ?? 0) : 0
-    let next = LockedTapSnapshot(machine: m, expectedPID: pid, tokens: tokens)
-    state.locked.withLock { $0 = next }
+    let activeWorkspacePID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    let isBusy = c.isBusy
+    state.locked.withLock { snap in
+      snap.machine = machine
+      snap.expectedPID = pid
+      snap.isBusy = isBusy
+      if activeWorkspacePID > 0 {
+        snap.frontmostPID = activeWorkspacePID
+      }
+      snap.tokens = tokens
+    }
   }
 
   func start() {
@@ -106,62 +130,60 @@ private final class TapState: @unchecked Sendable {
             }
           }
 
-          let outcome: (action: KeyboardStateMachine.KeyAction, token: DisplayedSuggestionToken?, truncated: Bool)? =
+          // Pure in-memory lock check — ZERO IPC (never call NSRunningApplication inside CGEventTap!).
+          let outcome: (action: KeyboardStateMachine.KeyAction, token: DisplayedSuggestionToken?, truncated: Bool, shouldDeliver: Bool)? =
             state.locked.withLock { snap in
               guard snap.machine.isAllowedContext, snap.expectedPID > 0 else { return nil }
+              let isFrontmost = snap.frontmostPID == snap.expectedPID || snap.frontmostPID == -1
               guard KeyboardStateMachine.matchesDestination(
-                target: target, expected: snap.expectedPID,
-                active: target == 0 && type == .keyDown &&
-                  NSRunningApplication(processIdentifier: snap.expectedPID)?.isActive == true
+                target: target,
+                expected: snap.expectedPID,
+                active: target == 0 && type == .keyDown && isFrontmost
               ) else { return nil }
               let truncatedBefore = snap.machine.isGhostTruncated
+              let hadActiveWork = snap.machine.isGhostVisible || snap.isBusy
               let action = snap.machine.handle(key)
               switch action {
               case .consumeAndAcceptSuggestion(let index, let text):
-                // Bind strictly to the exact row's token (fixes numbered Details shortcut vs inline ghost mismatch).
                 guard snap.tokens.indices.contains(index), snap.tokens[index].text == text else {
-                  return (.passThrough, nil, truncatedBefore)
+                  return (.passThrough, nil, truncatedBefore, false)
                 }
                 let matchedToken = snap.tokens[index]
                 snap.tokens = []
-                return (action, matchedToken, truncatedBefore)
+                return (action, matchedToken, truncatedBefore, true)
               case .consumeAndPreviewTruncated(let index, let text):
                 guard snap.tokens.indices.contains(index), snap.tokens[index].text == text else {
-                  return (.passThrough, nil, truncatedBefore)
+                  return (.passThrough, nil, truncatedBefore, false)
                 }
                 let token = snap.tokens[index]
                 snap.tokens = []
-                return (action, token, truncatedBefore)
+                return (action, token, truncatedBefore, true)
               case .consumeAndCycleSuggestion(let index, _):
-                guard snap.tokens.indices.contains(index) else { return (.passThrough, nil, truncatedBefore) }
+                guard snap.tokens.indices.contains(index) else { return (.passThrough, nil, truncatedBefore, false) }
                 let token = snap.tokens[index]
-                // Clear acceptance tokens immediately until the newly cycled row is actually rendered and measured!
                 snap.tokens = []
                 snap.machine.isGhostVisible = false
-                return (action, token, true)
+                return (action, token, true, true)
+              case .consumeAndToggleDetails, .consumeAndRefresh:
+                return (action, nil, truncatedBefore, true)
               case .dismissGhostAndPassThrough:
                 snap.tokens = []
-                return (action, nil, truncatedBefore)
-              default:
-                return (action, nil, truncatedBefore)
+                return (action, nil, truncatedBefore, true)
+              case .passThrough:
+                // Only wake MainActor on passthrough keys (Backspace/typing/clicks) if an active ghost/request needs dismissal.
+                return (action, nil, truncatedBefore, hadActiveWork)
               }
             }
 
           guard let outcome else { return original }
-          if outcome.action == .passThrough {
-            switch key {
-            case .escape, .returnOrEnter, .otherPrintableOrEditingKey, .mouseClick,
-              .scrollOrWindowMoved:
-              break
-            default: return original
-            }
+          if outcome.shouldDeliver {
+            let delivery = InterceptedKeyDelivery(
+              event: key,
+              expectedToken: outcome.token,
+              isGhostTruncated: outcome.truncated
+            )
+            Task { @MainActor in state.deliver(delivery) }
           }
-          let delivery = InterceptedKeyDelivery(
-            event: key,
-            expectedToken: outcome.token,
-            isGhostTruncated: outcome.truncated
-          )
-          Task { @MainActor in state.deliver(delivery) }
           switch outcome.action {
           case .consumeAndAcceptSuggestion, .consumeAndPreviewTruncated, .consumeAndCycleSuggestion,
             .consumeAndToggleDetails, .consumeAndRefresh:
@@ -182,5 +204,15 @@ private final class TapState: @unchecked Sendable {
     RuntimeDiagnostics.record("Keyboard", "Keyboard tap enabled")
   }
 
-  func stop() { state.stop() }
+  func stop() {
+    state.stop()
+  }
+
+  func shutdown() {
+    if let workspaceObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
+      self.workspaceObserver = nil
+    }
+    state.stop()
+  }
 }

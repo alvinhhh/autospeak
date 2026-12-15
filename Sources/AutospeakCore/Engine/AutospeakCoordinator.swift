@@ -19,6 +19,7 @@ import Foundation
     @Published public private(set) var isDetailsOpen = false
     @Published public private(set) var isCapturing = false
     @Published public private(set) var isGenerating = false
+    @Published public private(set) var awaitingDebounce = false
     @Published public private(set) var lastErrorMessage: String?
     @Published public private(set) var latestComposerPatch: CGImage?
     @Published public private(set) var currentGenerationID: UInt64 = 0
@@ -107,6 +108,11 @@ import Foundation
     private var bundleTranscriptFingerprint: String?
     private var nextAllowedCaptureAt: Date = .distantPast
     private var activeOperationTask: Task<Void, Never>?
+    /// Bounded in-memory cache (keyed by opaque SHA-256 conversation+transcript hash) so returning to an unanswered chat
+    /// restores suggestions immediately instead of staying silent. Wiped completely on `clearMemory()`, pause, quit, or secure/excluded focus.
+    private var cachedBundles: [String: SuggestionBundle] = [:]
+    private var cachedBundleOrder: [String] = []
+    private static let maxCachedBundles = 8
 
     public init(
         config: AutospeakConfig = .init(),
@@ -139,6 +145,7 @@ import Foundation
         activeOperationTask = nil
         isCapturing = false
         isGenerating = false
+        awaitingDebounce = false
         updateStatus()
     }
 
@@ -157,9 +164,25 @@ import Foundation
         activeSnapshot = nil
         activeApp = nil
         nextAllowedCaptureAt = .distantPast
+        cachedBundles.removeAll()
+        cachedBundleOrder.removeAll()
         detector.reset()
         dismiss()
         memoryClearEpoch &+= 1
+    }
+
+    private func storeCachedBundle(_ bundle: SuggestionBundle, for cacheKey: String) {
+        cachedBundles[cacheKey] = bundle
+        cachedBundleOrder.removeAll { $0 == cacheKey }
+        cachedBundleOrder.append(cacheKey)
+        while cachedBundleOrder.count > Self.maxCachedBundles {
+            let evicted = cachedBundleOrder.removeFirst()
+            cachedBundles.removeValue(forKey: evicted)
+        }
+    }
+
+    private func bundleCacheKey(conversationKey: String, transcriptFingerprint: String) -> String {
+        ChangeDetector.fingerprint(conversationKey) + ":" + transcriptFingerprint
     }
 
     public func pause() { config.isEnabled = false }
@@ -279,20 +302,56 @@ import Foundation
 
             try Task.checkCancellation()
             let now = clock()
+            let convKey = key(snapshot)
+            let normalizedFingerprint = ChangeDetector.fingerprint(ChangeDetector.normalizedTranscript(transcript))
+            let cacheKey = bundleCacheKey(conversationKey: convKey, transcriptFingerprint: normalizedFingerprint)
             let hash: String
             if force {
-                hash = ChangeDetector.fingerprint(ChangeDetector.normalizedTranscript(transcript))
+                awaitingDebounce = false
+                hash = normalizedFingerprint
             } else {
-                guard case .trigger(let fingerprint) = detector.evaluateCapture(
-                    conversationKey: key(snapshot),
+                var decision = detector.evaluateCapture(
+                    conversationKey: convKey,
                     rawTranscript: transcript,
                     now: now,
                     config: config
-                ) else {
+                )
+                // If user returned to an unanswered chat whose bundle was dismissed on focus switch,
+                // restore from in-memory cache instantly (0ms, zero extra quota) or re-trigger instead of staying silent!
+                if case .unchanged = decision, currentBundle == nil {
+                    if let cached = cachedBundles[cacheKey] {
+                        awaitingDebounce = false
+                        currentGenerationID = detector.generationID
+                        currentBundle = cached
+                        bundleGenerationID = currentGenerationID
+                        bundleTranscriptFingerprint = normalizedFingerprint
+                        selectedSuggestionIndex = 0
+                        isGhostVisible = (activeSnapshot?.isEmpty == true) && !(cached.suggestions.first?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                        updateStatus()
+                        return
+                    } else {
+                        detector.forgetDispatched(conversationKey: convKey, transcriptHash: normalizedFingerprint)
+                        decision = detector.evaluateCapture(
+                            conversationKey: convKey,
+                            rawTranscript: transcript,
+                            now: now,
+                            config: config
+                        )
+                    }
+                }
+                switch decision {
+                case .trigger(let fingerprint):
+                    awaitingDebounce = false
+                    hash = fingerprint
+                case .waiting:
+                    awaitingDebounce = !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    updateStatus()
+                    return
+                case .unchanged:
+                    awaitingDebounce = false
                     updateStatus()
                     return
                 }
-                hash = fingerprint
             }
             generation = detector.generationID
             currentGenerationID = generation
@@ -324,10 +383,13 @@ import Foundation
             if let dispatchedHash {
                 detector.markRequestDispatched(transcriptHash: dispatchedHash, now: clock())
             }
+            if mode == .ambientGhost {
+                storeCachedBundle(bundle, for: cacheKey)
+            }
             RuntimeDiagnostics.record("Coordinator", "Suggestions received")
             currentBundle = bundle
             bundleGenerationID = generation
-            bundleTranscriptFingerprint = ChangeDetector.fingerprint(ChangeDetector.normalizedTranscript(transcript))
+            bundleTranscriptFingerprint = normalizedFingerprint
             selectedSuggestionIndex = 0
             isGhostVisible = (activeSnapshot?.isEmpty == true) && !(bundle.suggestions.first?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             updateStatus()

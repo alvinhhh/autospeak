@@ -29,9 +29,12 @@ final class TextInsertionService: TextInserting {
           let field = tracker.resolveVerifiedElement(for: snapshot, requireEmpty: true)
     else { return false }
 
-    // Chromium can acknowledge an AX write before the editor commits (or rejects) it.
-    // Wait for readback on the original element before attempting a second strategy.
-    for key in [kAXValueAttribute, kAXSelectedTextAttribute] {
+    // Never write kAXValueAttribute directly onto Electron/Chromium contenteditable AXTextAreas (e.g., Discord Slate.js),
+    // which can desync the editor's internal model and break Backspace; use kAXSelectedTextAttribute there instead.
+    let strategies: [String] = snapshot.axRole == "AXTextArea"
+      ? [kAXSelectedTextAttribute]
+      : [kAXValueAttribute, kAXSelectedTextAttribute]
+    for key in strategies {
       guard let verified = tracker.resolveVerifiedElement(for: snapshot, requireEmpty: true),
             CFEqual(verified, field) else { return false }
       if key == kAXSelectedTextAttribute {

@@ -109,4 +109,10 @@ public struct ChangeDetector: Sendable {
     public mutating func markRequestFailed(now: Date) {
         lastDispatch = now
     }
+
+    /// Removes a specific transcript hash from dispatched history when no cached suggestion exists to restore on revisit.
+    public mutating func forgetDispatched(conversationKey: String, transcriptHash: String) {
+        let hashedKey = Self.fingerprint(conversationKey)
+        dispatched[hashedKey]?.removeAll { $0 == transcriptHash }
+    }
 }

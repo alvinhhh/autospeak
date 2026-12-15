@@ -282,4 +282,34 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.currentBundle)
         XCTAssertFalse(coordinator.isGenerating)
     }
+
+    @MainActor func testReturningToUnansweredChatRestoresGhostAndSecureFocusWipesCache() async {
+        let chat = ChatFixture()
+        let snapA = composerFixture(title: "Chat A")
+        let snapB = composerFixture(title: "Chat B")
+        let coordinator = AutospeakCoordinator(config: .init(debounceSeconds: 0, minimumRequestIntervalSeconds: 0), backend: chat, capturer: chat, inserter: chat)
+
+        await coordinator.handleFocusUpdate(snapA)
+        chat.transcriptToReturn = "Still waiting on your answer"
+        await coordinator.pollCaptureIfNeeded()
+        XCTAssertTrue(coordinator.isGhostVisible)
+        XCTAssertEqual(chat.requests.count, 1)
+
+        // Switch to Chat B (dismisses Chat A's live overlay), then return to Chat A with same unread transcript.
+        await coordinator.handleFocusUpdate(snapB)
+        XCTAssertFalse(coordinator.isGhostVisible)
+        await coordinator.handleFocusUpdate(snapA)
+        await coordinator.pollCaptureIfNeeded()
+        // Restores immediately from in-memory cache with 0 extra backend calls instead of staying silent forever!
+        XCTAssertTrue(coordinator.isGhostVisible)
+        XCTAssertEqual(coordinator.activeGhostText, "hi")
+        XCTAssertEqual(chat.requests.count, 1)
+
+        // Focusing a secure/excluded field wipes the in-memory cache; returning afterward regenerates cleanly.
+        await coordinator.handleFocusUpdate(composerFixture(secure: true))
+        await coordinator.handleFocusUpdate(snapA)
+        await coordinator.pollCaptureIfNeeded()
+        XCTAssertTrue(coordinator.isGhostVisible)
+        XCTAssertEqual(chat.requests.count, 2)
+    }
 }

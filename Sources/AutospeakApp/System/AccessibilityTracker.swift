@@ -298,19 +298,27 @@ import Carbon
       RuntimeDiagnostics.record("Focus", "Unable to confirm the foreground process. Refocus the chat.", issue: true)
       return nil
     }
-    let needsEnhancedAX = ["discord", "chrome", "brave", "edgemac", "thebrowser.browser", "chromium"].contains(
-      where: id.lowercased().contains)
-    if needsEnhancedAX, enhancedPID != pid, Date() >= nextEnhanceRetryAt {
-      var succeeded = false
-      for key in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
-        if AXUIElementSetAttributeValue(root, key as CFString, kCFBooleanTrue) == .success {
-          succeeded = true
+    // Electron apps (Discord) MUST ONLY use AXManualAccessibility — setting AXEnhancedUserInterface
+    // puts Electron/Slate.js into macOS VoiceOver mode which breaks Backspace in Discord's composer!
+    let lowerID = id.lowercased()
+    let isElectronApp = lowerID.contains("discord")
+    let isChromiumBrowser = ["chrome", "brave", "edgemac", "thebrowser.browser", "chromium"].contains(where: lowerID.contains)
+    if (isElectronApp || isChromiumBrowser), enhancedPID != pid, Date() >= nextEnhanceRetryAt {
+      if isElectronApp {
+        if AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success {
+          enhancedPID = pid
+        } else {
+          nextEnhanceRetryAt = Date().addingTimeInterval(2.0)
         }
-      }
-      if succeeded {
-        enhancedPID = pid
       } else {
-        nextEnhanceRetryAt = Date().addingTimeInterval(2.0)
+        // Only enable AXEnhancedUserInterface on Chromium browsers if the focused element isn't already exposed.
+        if Self.element(Self.attr(root, "AXFocusedUIElement")) != nil {
+          enhancedPID = pid
+        } else if AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) == .success {
+          enhancedPID = pid
+        } else {
+          nextEnhanceRetryAt = Date().addingTimeInterval(2.0)
+        }
       }
     }
 
