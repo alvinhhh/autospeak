@@ -164,36 +164,41 @@ import Foundation
         status = config.isEnabled ? .idle : .paused
     }
 
+    // A key event can dismiss the ghost before the editor reports its new
+    // value. A second reset must not publish every already-cleared field again.
     private func revokeCurrentBundle() {
-        currentBundle = nil
-        bundleGenerationID = 0
+        if currentBundle != nil { currentBundle = nil }
+        if bundleGenerationID != 0 { bundleGenerationID = 0 }
         bundleTranscriptFingerprint = nil
-        selectedSuggestionIndex = 0
-        isGhostVisible = false
-        previewedTruncatedSuggestion = nil
+        if selectedSuggestionIndex != 0 { selectedSuggestionIndex = 0 }
+        if isGhostVisible { isGhostVisible = false }
+        if previewedTruncatedSuggestion != nil { previewedTruncatedSuggestion = nil }
     }
 
-    private func invalidate() {
+    private func invalidate(conversationKey: String? = nil) {
         nextDraftRead = .distantPast
-        detector.invalidate()
+        if let conversationKey {
+            detector.onConversationChanged(conversationKey)
+        } else {
+            detector.invalidate()
+        }
         currentGenerationID = detector.generationID
         activeOperationTask?.cancel()
         activeOperationTask = nil
-        isCapturing = false
-        isGenerating = false
-        awaitingDebounce = false
+        if isCapturing { isCapturing = false }
+        if isGenerating { isGenerating = false }
+        if awaitingDebounce { awaitingDebounce = false }
         updateStatus()
     }
 
-    private func dismiss() {
-        invalidate()
+    private func dismiss(conversationKey: String? = nil) {
+        invalidate(conversationKey: conversationKey)
         transcript = ""
         revokeCurrentBundle()
-        isDetailsOpen = false
-        lastErrorMessage = nil
-        latestComposerPatch = nil
-        pendingManualCopyReply = nil
-        updateStatus()
+        if isDetailsOpen { isDetailsOpen = false }
+        if lastErrorMessage != nil { lastErrorMessage = nil }
+        if latestComposerPatch != nil { latestComposerPatch = nil }
+        if pendingManualCopyReply != nil { pendingManualCopyReply = nil }
     }
 
     public func clearMemory() {
@@ -229,15 +234,19 @@ import Foundation
         }
     }
 
-    private func bundleCacheKey(conversationKey: String, transcriptFingerprint: String) -> String {
-        ChangeDetector.fingerprint(conversationKey) + ":" + transcriptFingerprint
+    private func conversationID(for snapshot: FocusedComposerSnapshot) -> String {
+        detector.keyHash ?? ChangeDetector.fingerprint(key(snapshot))
+    }
+
+    private func bundleCacheKey(for snapshot: FocusedComposerSnapshot, transcriptFingerprint: String) -> String {
+        conversationID(for: snapshot) + ":" + transcriptFingerprint
     }
 
     public func pause() { config.isEnabled = false }
     public func resume() { config.isEnabled = true }
 
     public func canKeepPreview(whenFocusing snapshot: FocusedComposerSnapshot) -> Bool {
-        !isDetailsOpen && activeGhostText != nil && snapshot.focusesPreview(activeSnapshot)
+        snapshot.focusesPreview(activeSnapshot) && !isDetailsOpen && activeGhostText != nil
     }
 
     public func handleFocusUpdate(_ snapshot: FocusedComposerSnapshot?) async {
@@ -246,11 +255,12 @@ import Foundation
             return
         }
         let old = activeSnapshot
+        if old == snapshot && activeApp == app { return }
         if canKeepPreview(whenFocusing: snapshot) {
             // Verify the messages before the preview can acquire a Tab token.
             // The existing pixels can remain while the read is in flight.
             activeSnapshot = snapshot
-            activeApp = app
+            if activeApp != app { activeApp = app }
             await runOperation(.ambientGhost, force: false)
             return
         }
@@ -265,7 +275,8 @@ import Foundation
             old?.contentFrameAX != snapshot.contentFrameAX ||
             old?.axRole != snapshot.axRole ||
             old?.placeholderValue != snapshot.placeholderValue
-        if old?.focusToken != snapshot.focusToken || old.map(key) != key(snapshot) {
+        let newConversation = changed && (old?.focusToken != snapshot.focusToken || old.map(key) != key(snapshot))
+        if newConversation {
             history = ConversationHistory()
             personalMessageCount = 0
             contextSummary = nil
@@ -277,13 +288,14 @@ import Foundation
         }
         if changed { verifyCurrentPage = nil }
         activeSnapshot = snapshot
-        activeApp = app
+        if activeApp != app { activeApp = app }
         if changed || old?.isEmpty != snapshot.isEmpty || old?.hasKeyboardFocus != snapshot.hasKeyboardFocus || old?.draft != snapshot.draft {
             dismissedFingerprint = nil
-            dismiss()
+            // Edits invalidate the generation and debounce candidate, but the
+            // window and chat identity still have the same opaque digest.
+            if !newConversation { detector.restartDebounce() }
+            dismiss(conversationKey: newConversation ? key(snapshot) : nil)
             nextAllowedCaptureAt = .distantPast
-            detector.onConversationChanged(key(snapshot))
-            currentGenerationID = detector.generationID
             prepareDraftRead(snapshot)
             memoryClearEpoch &+= 1
         }
@@ -296,7 +308,7 @@ import Foundation
               config.conversation.continueWhileTyping, contextSummary != nil,
               snapshot.canSuggestInline, let draft = snapshot.draft, !canReuseTypingCandidates else { return }
         let hash = fingerprint(snapshot)
-        let cacheKey = bundleCacheKey(conversationKey: key(snapshot), transcriptFingerprint: hash)
+        let cacheKey = bundleCacheKey(for: snapshot, transcriptFingerprint: hash)
         guard cachedBundles[cacheKey] == nil,
               InstantSuggestions.suggest(in: history, draft: draft, config: config) == nil else { return }
         let now = clock()
@@ -375,7 +387,7 @@ import Foundation
     /// Apply the same time, size and redaction policy on first read, after generation and on Tab.
     @discardableResult
     private func ingest(_ capture: CapturedWindowContext, for snapshot: FocusedComposerSnapshot) -> String {
-        let result = history.read(capture, identity: ChangeDetector.fingerprint(key(snapshot)),
+        let result = history.read(capture, identity: conversationID(for: snapshot),
                                   now: clock(), settings: config.conversation)
         if result.summary != contextSummary { contextSummary = result.summary }
         if personalMessageCount != history.voice.sampleCount { personalMessageCount = history.voice.sampleCount }
@@ -413,13 +425,13 @@ import Foundation
             currentGenerationID = detector.generationID
             localSuggestionCount += 1
         }
-        lastErrorMessage = nil
+        if lastErrorMessage != nil { lastErrorMessage = nil }
         currentBundle = bundle
         bundleGenerationID = currentGenerationID
         bundleTranscriptFingerprint = hash
-        selectedSuggestionIndex = 0
+        if selectedSuggestionIndex != 0 { selectedSuggestionIndex = 0 }
         isGhostVisible = snapshot.canSuggestInline && !bundle.suggestions.isEmpty
-        awaitingDebounce = false
+        if awaitingDebounce { awaitingDebounce = false }
         updateStatus()
     }
 
@@ -518,7 +530,7 @@ import Foundation
             if latestComposerPatch == nil, let candidatePatch { latestComposerPatch = candidatePatch }
             if !force && (!config.conversation.automaticSuggestions ||
                           (currentBundle != nil && bundleTranscriptFingerprint == normalizedFingerprint)) {
-                awaitingDebounce = false
+                if awaitingDebounce { awaitingDebounce = false }
                 updateStatus()
                 return
             }
@@ -531,9 +543,8 @@ import Foundation
 
             try Task.checkCancellation()
             let now = clock()
-            let convKey = key(snapshot)
             let baseHash = history.textFingerprint
-            let cacheKey = bundleCacheKey(conversationKey: convKey, transcriptFingerprint: normalizedFingerprint)
+            let cacheKey = bundleCacheKey(for: snapshot, transcriptFingerprint: normalizedFingerprint)
             let hash: String
             if force {
                 awaitingDebounce = false
@@ -568,6 +579,7 @@ import Foundation
                     return
                 }
                 guard now >= retryBackendAt else { updateStatus(); return }
+                let convKey = key(snapshot)
                 let screenText = contextSummary?.isScreenText == true && snapshot.draft == nil
                 func evaluate() -> ChangeDecision {
                     if screenText {
@@ -710,16 +722,15 @@ import Foundation
     }
 
     private func updateStatus() {
-        guard let app = activeApp else {
-            status = config.isEnabled ? .idle : .paused
-            return
-        }
-        // Derive "Ready" strictly from the exact condition that makes acceptance possible (`activeGhostText != nil`).
-        if activeGhostText != nil {
-            status = .showingGhost(app: app, suggestionIndex: selectedSuggestionIndex, total: currentBundle?.suggestions.count ?? 0)
+        let next: AutospeakStatus
+        if let app = activeApp {
+            next = activeGhostText != nil
+                ? .showingGhost(app: app, suggestionIndex: selectedSuggestionIndex, total: currentBundle?.suggestions.count ?? 0)
+                : .watching(app)
         } else {
-            status = .watching(app)
+            next = config.isEnabled ? .idle : .paused
         }
+        if next != status { status = next }
     }
 
     public func submitSteeringPrompt(_ prompt: String) async {

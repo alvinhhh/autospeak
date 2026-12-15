@@ -11,7 +11,7 @@ public struct ChangeDetector: Sendable {
 
     public private(set) var generationID: UInt64 = 0
     /// Opaque SHA-256 hash of the active conversation key (never stores raw window titles or URLs).
-    private var keyHash: String?
+    private(set) var keyHash: String?
     private var candidate = ""
     private var since = Date.distantPast
     private var dispatched: [String: [String]] = [:]

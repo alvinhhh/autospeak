@@ -1,4 +1,5 @@
 import AutospeakCore
+import Combine
 import CoreGraphics
 import CryptoKit
 import Darwin
@@ -220,9 +221,15 @@ private struct Counts {
             let data = Replay(count: size, verified: verified, model: live ? CodexBackend(config: config) : nil)
             if novel { data.change("Do you think the express route is worth trying or should we stick with the old one?") }
             let c = AutospeakCoordinator(config: config, backend: data, capturer: data, inserter: data)
+            // The menu observes objectWillChange. Count invalidations separately
+            // from actual image replacements, which the panel replay measures.
+            var publications = 0
+            let observer = c.objectWillChange.sink { publications += 1 }
+            defer { observer.cancel() }
             let id = UUID()
             let n = live ? 1 : (size >= 500 ? 20 : 100) * (soak ? 50 : 1)
             func sample(_ name: String, times: Int, _ action: (Int) async -> Void) async throws {
+                let previousPublications = publications
                 let before = Counts(), calls = data.calls, bytes = data.promptBytes, reads = data.reads, patches = data.patches
                 var latencies = [Double]()
                 for i in 0..<times {
@@ -241,6 +248,7 @@ private struct Counts {
                     "msMean": latencies.reduce(0,+) / Double(times), "cpuMS": after.cpu - before.cpu,
                     "childCPUMS": after.childCPU - before.childCPU, "memBytes": after.footprint, "peakBytes": after.peak,
                     "wakeups": after.wakeups - before.wakeups, "promptBytes": data.promptBytes - bytes,
+                    "publications": publications - previousPublications,
                     "writes": after.logicalWrites - before.logicalWrites, "reads": data.reads - reads, "patches": data.patches - patches
                 ]
                 print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
@@ -250,6 +258,11 @@ private struct Counts {
                     let p95 = latencies[Int(ceil(Double(times) * 0.95)) - 1]
                     func require(_ condition: Bool, _ detail: String) throws {
                         if !condition { throw NSError(domain: "\(kind)/\(name) regression, \(detail)", code: 6) }
+                    }
+                    if name == "poll" {
+                        try require(publications - previousPublications <= 2 * times, "published unchanged display state")
+                    } else if name == "type" || name == "revisit" {
+                        try require(publications - previousPublications <= 22 * times, "redundant editor updates")
                     }
                     if name == "burst" {
                         try require(count == 0 && data.promptBytes == bytes, "model call during typing")
