@@ -87,6 +87,22 @@ final class InstantSuggestionsTests: XCTestCase {
         XCTAssertTrue(answer([.init("hey")], config: settings).isEmpty)
     }
 
+    func testInstantRepliesUseLastIncomingIntentEvenWhenTheUserSpokeLast() {
+        let thanks = ChatMessage("thanks", author: .other)
+        for matching in [false, true] {
+            var config = AutospeakConfig()
+            config.conversation.matchMyStyle = matching
+            let reply = answer([thanks, .init("good morning", author: .me),
+                                .init("hey", author: .unknown)], config: config)
+            XCTAssertEqual(reply, answer([thanks], config: config))
+            XCTAssertTrue(answer([.init("thanks", author: .me)], config: config).isEmpty)
+            XCTAssertTrue(answer([.init("thanks", author: .unknown)], config: config).isEmpty)
+            config.conversation.continueWhileTyping = true
+            XCTAssertEqual(answer([.init("thanks", author: .me)], draft: "I was wond", config: config).first,
+                           "I was wondering if")
+        }
+    }
+
     func testFamiliarEndingsRequireRepeatedSafePersonalExamples() {
         var config = AutospeakConfig()
         config.conversation.continueWhileTyping = true
@@ -130,11 +146,12 @@ final class InstantSuggestionsTests: XCTestCase {
             return history.read(.init(transcript: "", page: page), identity: "key",
                                 now: now.addingTimeInterval(clock), settings: settings).text
         }
-        XCTAssertEqual(read("hello", .me, 0), "[Me] hello")
+        XCTAssertEqual(read("hello", .me, 0), "")
+        XCTAssertEqual(history.voice.sampleCount, 1)
         let first = history.textFingerprint
-        XCTAssertEqual(read("hello", .me, 5), "[Me] hello")
+        XCTAssertEqual(read("hello", .me, 5), "")
         XCTAssertEqual(first, history.textFingerprint)
-        XCTAssertEqual(read("Hello", .me, 6), "[Me] Hello")
+        XCTAssertEqual(read("Hello", .me, 6), "")
         XCTAssertNotEqual(first, history.textFingerprint)
         XCTAssertEqual(read("Hello", .other, 10), "[Other] Hello")
         XCTAssertEqual(history.voice.sampleCount, 0)

@@ -194,6 +194,81 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertNotEqual(c.activeDisplayedToken, token)
     }
 
+    @MainActor func testOnlyIncomingTextReachesAutomaticManualAndDetailsRequests() async throws {
+        for matching in [false, true] {
+            let chat = ChatFixture()
+            var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+            config.conversation.matchMyStyle = matching
+            config.conversation.historyMinutes = 0
+            config.attachScreenshotForDetails = true
+            let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+            let field = draftSnapshot(nil, id: UUID())
+            let rows: [ChatMessage] = [
+                .init("how did the hike go?", author: .participant("guest"), id: "first"),
+                .init("private schedule", author: .me, id: "a"),
+                .init("another personal detail", author: .me, id: "b"),
+                .init("[Shared a GIF]", author: .participant("guest"), id: "media"),
+                .init("my own follow-up", author: .me, id: "c"),
+                .init("uncertain sender", author: .unknown, id: "unconfirmed")
+            ]
+            chat.page = .init(messages: rows)
+            chat.transcriptToReturn = "unfiltered screen"
+            await c.handleFocusUpdate(field)
+            await c.pollCaptureIfNeeded()
+            let token = try XCTUnwrap(c.activeDisplayedToken)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeDisplayedToken, token)
+            XCTAssertEqual(chat.requests.count, 1)
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            await c.handleKeyEvent(.keyD(modifiers: .option))
+            await c.submitSteeringPrompt("shorter")
+            XCTAssertEqual(chat.requests.map(\.mode), [.ambientGhost, .ambientGhost, .moreDetails, .steerOrAsk])
+            for request in chat.requests {
+                XCTAssertTrue(request.hasSpeakerLabels)
+                XCTAssertEqual(request.ocrTranscript, "[Speaker 1] how did the hike go?\n[Speaker 1] [Shared a GIF]")
+                XCTAssertEqual(request.voice?.sampleCount ?? 0, matching ? 3 : 0)
+                XCTAssertNil(request.screenshotPNGData)
+                let prompt = PromptSanitizer.buildPrompt(for: request, customStylePrompt: "")
+                for row in rows where !row.author.isIncoming { XCTAssertFalse(prompt.contains(row.text)) }
+                XCTAssertFalse(prompt.contains(chat.transcriptToReturn))
+                XCTAssertFalse(prompt.contains("follow up if the user spoke last"))
+            }
+            chat.page = .init(messages: [rows[0]])
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            XCTAssertEqual(chat.requests.last?.screenshotPNGData, Data([1]))
+        }
+    }
+
+    @MainActor func testNoIncomingMessagesRevokeTheTokenAndAllowOnlyAnExplicitDraft() async throws {
+        let chat = ChatFixture()
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.continueWhileTyping = true
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+        let field = UUID()
+        chat.page = .init(messages: [.init("hey", author: .other, id: "same")])
+        await c.handleFocusUpdate(draftSnapshot(nil, id: field))
+        await c.pollCaptureIfNeeded()
+        let token = try XCTUnwrap(c.activeDisplayedToken)
+        chat.page = .init(messages: [.init("hey", author: .me, id: "same")])
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
+        XCTAssertTrue(chat.inserts.isEmpty)
+        await c.pollCaptureIfNeeded()
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertNil(c.activeDisplayedToken)
+        XCTAssertTrue(chat.requests.isEmpty)
+        await c.handleFocusUpdate(draftSnapshot("I was wond", id: field))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "ering if")
+        XCTAssertTrue(chat.requests.isEmpty)
+        await c.handleFocusUpdate(draftSnapshot("I took", id: field))
+        chat.modelReply = "I took a walk"
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(chat.requests.last?.draftPrefix, "I took")
+        XCTAssertEqual(chat.requests.last?.ocrTranscript, "")
+        XCTAssertEqual(c.activeGhostText, " a walk")
+    }
+
     @MainActor func testInstantRepliesPrecedeDebounceAndManualAndDetailsStillRequestModel() async throws {
         let chat = ChatFixture()
         let now = Date()
@@ -343,7 +418,7 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
             let time = OSAllocatedUnfairLock(initialState: now)
             let checks = OSAllocatedUnfairLock(initialState: 0)
             let sameRows = OSAllocatedUnfairLock(initialState: true)
-            chat.page = .init(messages: [.init("today?", sentAt: now)]) {
+            chat.page = .init(messages: [.init("today?", author: .other, sentAt: now)]) {
                 checks.withLock { $0 += 1 }
                 return sameRows.withLock { $0 }
             }
@@ -361,7 +436,7 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
             switch condition {
             case "edited":
                 sameRows.withLock { $0 = false }
-                chat.page = .init(messages: [.init("tomorrow?", sentAt: now)])
+                chat.page = .init(messages: [.init("tomorrow?", author: .other, sentAt: now)])
             case "expired":
                 time.withLock { $0 = now.addingTimeInterval(61) }
             case "changed focus":

@@ -46,6 +46,14 @@ public struct ConversationPreferences: Codable, Equatable, Sendable {
 public struct ChatMessage: Equatable, Sendable {
     public enum Author: Equatable, Sendable {
         case me, other, participant(String), unknown
+
+        public var isIncoming: Bool {
+            switch self {
+            case .other: true
+            case .participant(let name): !name.isEmpty
+            case .me, .unknown: false
+            }
+        }
     }
     public let text: String
     public let author: Author
@@ -65,6 +73,9 @@ public struct ChatMessage: Equatable, Sendable {
 public struct ConversationPage: Sendable {
     public let messages: [ChatMessage]
     public let reachedReadLimit: Bool
+    public var containsOnlyIncomingMessages: Bool {
+        !messages.isEmpty && !reachedReadLimit && messages.allSatisfy { $0.author.isIncoming }
+    }
     /// Recheck the same transcript without exposing or retaining the original page text.
     /// A false result always requires a new read.
     public let verifyUnchanged: (@Sendable () async -> Bool)?
@@ -85,8 +96,8 @@ public struct ContextSummary: Equatable, Sendable {
 
     public var label: String {
         if isScreenText { return messageCount == 0 ? "No readable messages" : "Visible screen text" }
-        if messageCount == 0 { return "No messages in the selected interval" }
-        var parts = ["\(messageCount) " + (messageCount == 1 ? "message" : "messages")]
+        if messageCount == 0 { return "No identified incoming messages in the selected interval" }
+        var parts = ["\(messageCount) incoming " + (messageCount == 1 ? "message" : "messages")]
         if includesUndated { parts.append("some times unavailable") }
         if limited { parts.append("limit reached") }
         return parts.joined(separator: " · ")
@@ -209,7 +220,8 @@ struct ConversationHistory {
         for (message, text) in zip(pageRows, texts) {
             let range = NSRange(location: offset, length: text.utf16.count)
             offset += range.length + 1
-            guard !text.isEmpty, withinWindow(message) else { continue }
+            guard !text.isEmpty, withinWindow(message),
+                  message.author.isIncoming || (message.author == .me && settings.matchMyStyle) else { continue }
             let redacted: String
             if sensitive.contains(where: { NSIntersectionRange($0, range).length > 0 }) {
                 let part = NSMutableString(string: text)
@@ -256,20 +268,32 @@ struct ConversationHistory {
         var participants: [String: Int] = [:]
         var parts: [String] = []
         var kept: [Turn] = []
+        var samples: [Turn] = []
+        var sampleBudget = limit
         var left = limit
+        var targetKey: String?
         var limited = page.reachedReadLimit || page.messages.count > Self.rowLimit || prefix.count + incoming.count > Self.rowLimit
         var hasUndated = false
         for row in eligible.reversed() {
             let speaker: String
             switch row.author {
-            case .me: speaker = "[Me] "
+            case .me:
+                // Keep style samples local. An outgoing post, even a very
+                // long one, must never push the reply target out of the chat.
+                if settings.matchMyStyle, sampleBudget >= row.text.count, samples.count < 60 {
+                    samples.append(Turn(text: row.text, author: .me))
+                }
+                sampleBudget -= row.text.count + 1
+                continue
             case .other: speaker = "[Other] "
-            case .unknown: speaker = row.text.hasPrefix("[") && !row.text.hasPrefix("[REDACTED]") ? "[Unknown] " : ""
+            case .unknown: continue
             case .participant(let key):
                 if participants[key] == nil { participants[key] = participants.count + 1 }
                 speaker = "[Speaker \(participants[key]!)] "
             }
+            if targetKey == nil { targetKey = row.key }
             let line = speaker + row.text
+            sampleBudget -= line.count + 1
             if line.count > left {
                 limited = true
                 if parts.isEmpty {
@@ -287,13 +311,15 @@ struct ConversationHistory {
         let text = parts.reversed().joined(separator: "\n")
         // Only complete, in-budget rows with structural sender metadata can influence personal style.
         turns = kept.reversed()
-        voice = settings.matchMyStyle ? PersonalVoice(turns: turns) : PersonalVoice()
+        samples.reverse()
+        voice = PersonalVoice(turns: samples)
         familiarPhrases = settings.matchMyStyle && settings.continueWhileTyping && settings.instantSuggestions
-            ? InstantSuggestions.repeatedPhrases(in: turns) : []
+            ? InstantSuggestions.repeatedPhrases(in: samples) : []
         // An identically worded message can be a new turn. Keep the local row
         // identity in the acceptance token's context, never in the model input.
-        let tailKey = eligible.last.map { ChangeDetector.fingerprint($0.key) } ?? ""
-        textFingerprint = ChangeDetector.fingerprint("page\u{0}" + tailKey + text)
+        let tailKey = targetKey.map(ChangeDetector.fingerprint) ?? ""
+        let style = samples.isEmpty ? "" : ChangeDetector.fingerprint(samples.map(\.text).joined(separator: "\n"))
+        textFingerprint = ChangeDetector.fingerprint("page\u{0}" + tailKey + "\u{0}" + style + "\u{0}" + text)
         // A byte-identical page can still age out, or a future timestamp can enter the interval.
         if onlyVisible || !pageRows.contains(where: { ($0.sentAt ?? now) > now.addingTimeInterval(60) }) {
             let oldest = eligible.lazy.map { $0.sentAt ?? $0.firstSeen }.min()

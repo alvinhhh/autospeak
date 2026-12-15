@@ -8,10 +8,12 @@ enum InstantSuggestions {
     }
 
     static func suggest(in history: ConversationHistory, draft: String?, config: AutospeakConfig) -> SuggestionBundle? {
-        guard config.conversation.instantSuggestions, config.personaStyle != .custom,
-              let latest = history.turns.last, !latest.text.contains("[REDACTED]") else { return nil }
+        guard config.conversation.instantSuggestions, config.personaStyle != .custom else { return nil }
+        let latest = history.turns.last
+        guard draft != nil || latest?.author.isIncoming == true else { return nil }
+        if latest?.text.contains("[REDACTED]") == true { return nil }
         let voice = history.voice
-        let intent = latest.author == .me ? nil : classify(latest.text)
+        let intent = latest.flatMap { $0.author.isIncoming ? classify($0.text) : nil }
         let short = voice.brief || config.personaStyle == .conciseDirect
         let options = intent.map { replies(to: $0, short: short) } ?? []
         func originals() -> [String] {
@@ -52,7 +54,7 @@ enum InstantSuggestions {
         var best: [ReplySuggestion] = []
         for text in completions {
             guard !text.isEmpty, text.count <= maxLength, seen.insert(text.lowercased()).inserted,
-                  text.lowercased() != latest.text.lowercased(),
+                  text.lowercased() != latest?.text.lowercased(),
                   !PrivacyGuard().containsSensitivePatterns(in: text) else { continue }
             if let draft, DraftCompletion.suffix(of: text, after: draft) == nil { continue }
             best.append(.init(text: text, tone: "conversational"))

@@ -55,19 +55,24 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     }
     // Independent window capture and AX traversal are separate IPC paths. Overlap
     // them on the first read. Steady-state text checks never start a screen capture.
-    let tryCrop = needsPatch && !(includePNGData && anchor.settings.window == 0)
-      && [.messages, .discord, .instagram].contains(anchor.app)
+    let requiresSender = [.messages, .discord, .instagram].contains(anchor.app)
+    let tryCrop = needsPatch && !(includePNGData && anchor.settings.window == 0) && requiresSender
     async let appearance = tryCrop ? capture(snapshot, windowID: windowID, composerOnly: true) : nil
     let reading = try ConversationReader(anchor: anchor, snapshot: snapshot).read()
     if let watch = reading.watch, !Task.isCancelled {
       await tracker.watchTranscript(watch, for: snapshot)
     }
-    if let page = reading.page, !needsPatch, !includePNGData {
+    // Bare OCR has no sender boundaries. On a supported messenger, wait
+    // for a verified transcript instead of guessing that its last line is incoming.
+    let page = reading.page ?? (requiresSender ? ConversationPage(messages: []) : nil)
+    let attach = includePNGData && anchor.settings.window == 0 && reading.pane != nil &&
+      page?.containsOnlyIncomingMessages == true
+    if let page, !needsPatch, !attach {
       return CapturedWindowContext(transcript: "", page: page)
     }
 
     let shot: WindowImage
-    if reading.page != nil, let cropped = try await appearance {
+    if page != nil, let cropped = try await appearance {
       shot = cropped
     } else {
       shot = try await capture(snapshot, windowID: windowID, composerOnly: false)
@@ -77,8 +82,7 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     let patch = Self.detachedPatch(from: image, crop: shot.crop, empty: snapshot.isEmpty)
     // A screenshot cannot obey a time window when the visible page also contains
     // older messages. Restrict opt-in Details images to visible-only mode.
-    let attach = includePNGData && anchor.settings.window == 0 && reading.pane != nil
-    if let page = reading.page, !attach {
+    if let page, !attach {
       switch anchor.app {
       case .messages: RuntimeDiagnostics.record("Capture", "Read Messages transcript")
       case .discord: RuntimeDiagnostics.record("Capture", "Read Discord channel messages")

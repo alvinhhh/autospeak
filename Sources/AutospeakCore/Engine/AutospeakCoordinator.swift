@@ -508,7 +508,11 @@ import Foundation
                     return
                 }
                 normalizedFingerprint = ingest(capture, for: snapshot)
-                screenshot = capture.screenshotPNGData
+                // An unfiltered image must not reintroduce outgoing messages
+                // that have already been removed from the text transcript.
+                if png, capture.page?.containsOnlyIncomingMessages == true {
+                    screenshot = capture.screenshotPNGData
+                }
             }
             isCapturing = false
             if latestComposerPatch == nil, let candidatePatch { latestComposerPatch = candidatePatch }

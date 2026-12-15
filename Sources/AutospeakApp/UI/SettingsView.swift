@@ -88,7 +88,7 @@ struct SettingsView: View {
         }
         Toggle("Match my messages", isOn: $c.config.conversation.matchMyStyle)
         if c.config.conversation.matchMyStyle {
-          Text("Uses your phrasing and punctuation in the active chat, within the selected history window.")
+          Text("Learns phrasing and punctuation from your messages. Replies target the latest post from someone else.")
             .font(.caption).foregroundStyle(.secondary)
         }
         if c.config.personaStyle == .custom {
@@ -170,7 +170,7 @@ struct SettingsView: View {
           .disabled(c.config.conversation.historyMinutes != 0)
       } footer: {
         Text(c.config.conversation.historyMinutes == 0
-             ? "Includes a screenshot of the conversation pane. Text recognition may miss sensitive details."
+             ? "Only available when all identified messages are incoming. Text recognition may miss sensitive details."
              : "Select Visible only to allow screenshots. An image could include older messages.")
       }
     }
@@ -195,7 +195,7 @@ struct SettingsView: View {
             }
         }
       }
-      if c.config.enabledApps.contains(.discord) && c.config.conversation.matchMyStyle {
+      if c.config.enabledApps.contains(.discord) {
         Section {
           TextField("Other display names", text: $discordNames)
             .onChange(of: discordNames) { _, value in

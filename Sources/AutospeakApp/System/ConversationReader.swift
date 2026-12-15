@@ -186,7 +186,7 @@ struct ConversationReader: Sendable {
   // Discord exposes a local profile label in a separate status region. Never traverse
   // the server or channel navigation trees or use their names to identify a speaker.
   private func discordProfile() -> String? {
-    guard anchor.settings.matchMyStyle, let document = contentFrame else { return nil }
+    guard let document = contentFrame else { return nil }
     for index in (1..<anchor.path.count).reversed() {
       let parent = Node(anchor.path[index])
       guard parent.role == "AXGroup", parent.frame.width >= document.width * 0.9,
@@ -206,7 +206,7 @@ struct ConversationReader: Sendable {
           guard (4...16).contains(controls.children.count) else { continue }
           let buttons = controls.children.map { Node($0, reading: "AXDescription") }
           guard buttons.contains(where: { $0.role == "AXButton" && $0.extra == "User Settings" }),
-                buttons.contains(where: { $0.role == "AXSwitch" && ["Mute", "Unmute"].contains($0.extra) }),
+                buttons.contains(where: { Self.isDiscordMuteSwitch(role: $0.role, subrole: $0.subrole, label: $0.extra) }),
                 let profile = buttons.first, profile.role == "AXGroup", profile.children.count == 3,
                 Node(profile.children[0]).string("AXDescription").localizedCaseInsensitiveContains("status") else { continue }
           let label = Node(profile.children[1])
@@ -221,10 +221,47 @@ struct ConversationReader: Sendable {
     return nil
   }
 
+  static func isDiscordMuteSwitch(role: String, subrole: String, label: String) -> Bool {
+    // Electron can expose a switch as the subrole of an AXCheckBox.
+    (role == "AXSwitch" || (role == "AXCheckBox" && subrole == "AXSwitch")) &&
+      (label == "Mute" || label == "Unmute")
+  }
+
   static func discordAuthor(_ name: String, profile: String?, settings: ConversationPreferences) -> ChatMessage.Author {
     guard !name.isEmpty else { return .unknown }
-    if settings.matchMyStyle && (name == profile || settings.discordDisplayNames.contains(name)) { return .me }
+    if name == profile || settings.discordDisplayNames.contains(name) { return .me }
+    guard profile?.isEmpty == false || !settings.discordDisplayNames.isEmpty else { return .unknown }
     return .participant(name)
+  }
+
+  // A media-only post has no message-content node. Inspect only the matching
+  // accessories subtree. Reactions, reply previews and file names are not posts.
+  static func mediaLabel(role: String, description: String, width: CGFloat) -> String? {
+    guard width >= 48 else { return nil }
+    if role == "AXButton" {
+      switch description.lowercased() {
+      case "gif": return "[Shared a GIF]"
+      case "image", "open image": return "[Shared an image]"
+      case "video", "play video": return "[Shared a video]"
+      default: return nil
+      }
+    }
+    return role == "AXImage" ? "[Shared an image]" : nil
+  }
+
+  private func discordMedia(in accessories: Node) -> String? {
+    var stack = [(accessories, 0)]
+    for _ in 0..<24 {
+      guard !Task.isCancelled, let (node, depth) = stack.popLast() else { break }
+      if let label = Self.mediaLabel(role: node.role, description: node.extra, width: node.frame.width) {
+        return label
+      }
+      guard node.role == "AXGroup", depth < 6 else { continue }
+      for child in node.children.prefix(6).reversed() {
+        stack.append((Node(child, reading: "AXDescription"), depth + 1))
+      }
+    }
+    return nil
   }
 
   /// Look only at siblings above the composer, in the same column, below the nearest
@@ -337,12 +374,18 @@ struct ConversationReader: Sendable {
     for info in candidates {
       if Task.isCancelled { return unavailable }
       let row = info.node
-      guard let article = row.children.lazy.map(Node.init).first(where: { $0.subrole == "AXDocumentArticle" }) else { continue }
+      guard let article = row.children.lazy.map(Node.init).first(where: { $0.subrole == "AXDocumentArticle" }) else {
+        author = .unknown
+        continue
+      }
       var value = ""
+      var accessories: Node?
       for child in article.children.prefix(15) {
         let node = Node(child)
         if node.identifier == "message-content-" + info.id {
           value = node.text()
+        } else if node.identifier == "message-accessories-" + info.id {
+          accessories = node
         } else if node.role == "AXHeading" {
           author = .unknown
           if let user = node.children.lazy.map(Node.init).first(where: { $0.identifier == "message-username-" + info.id }),
@@ -351,6 +394,9 @@ struct ConversationReader: Sendable {
             author = Self.discordAuthor(name, profile: profile, settings: anchor.settings)
           }
         }
+      }
+      if value.isEmpty, author.isIncoming, let accessories {
+        value = discordMedia(in: accessories) ?? ""
       }
       guard !value.isEmpty else { continue }
       rows.append(ChatMessage(value, author: author, sentAt: info.sentAt, id: info.id, visible: info.visible))

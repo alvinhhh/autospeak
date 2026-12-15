@@ -4,6 +4,19 @@ import AutospeakCore
 @testable import AutospeakApp
 
 final class ConversationReaderTests: XCTestCase {
+  func testDiscordProfileRecognizesBothAccessibilitySwitchLayouts() {
+    for label in ["Mute", "Unmute"] {
+      XCTAssertTrue(ConversationReader.isDiscordMuteSwitch(role: "AXSwitch", subrole: "", label: label))
+      XCTAssertTrue(ConversationReader.isDiscordMuteSwitch(role: "AXCheckBox", subrole: "AXSwitch", label: label))
+      XCTAssertFalse(ConversationReader.isDiscordMuteSwitch(role: "AXCheckBox", subrole: "", label: label))
+      XCTAssertFalse(ConversationReader.isDiscordMuteSwitch(role: "AXButton", subrole: "AXSwitch", label: label))
+    }
+    XCTAssertFalse(ConversationReader.isDiscordMuteSwitch(role: "AXSwitch", subrole: "", label: "Other"))
+    XCTAssertEqual(ConversationReader.mediaLabel(role: "AXButton", description: "GIF", width: 400), "[Shared a GIF]")
+    XCTAssertNil(ConversationReader.mediaLabel(role: "AXImage", description: "reaction", width: 16))
+    XCTAssertNil(ConversationReader.mediaLabel(role: "AXButton", description: "Open thread", width: 120))
+  }
+
   func testSenderMatchingUsesExactProfileOrNicknameAndRejectsAmbiguousAlignment() {
     var settings = ConversationPreferences()
     settings.discordDisplayNames = ["Sky"]
@@ -12,7 +25,9 @@ final class ConversationReaderTests: XCTestCase {
     XCTAssertEqual(ConversationReader.discordAuthor("sky", profile: "Example", settings: settings), .participant("sky"))
     XCTAssertEqual(ConversationReader.discordAuthor("", profile: "", settings: settings), .unknown)
     settings.matchMyStyle = false
-    XCTAssertEqual(ConversationReader.discordAuthor("Sky", profile: "Sky", settings: settings), .participant("Sky"))
+    XCTAssertEqual(ConversationReader.discordAuthor("Sky", profile: "Sky", settings: settings), .me)
+    XCTAssertEqual(ConversationReader.discordAuthor("Sky", profile: "Example", settings: settings), .me)
+    XCTAssertEqual(ConversationReader.discordAuthor("Example", profile: nil, settings: .init()), .unknown)
     let list = CGRect(x: 0, y: 0, width: 400, height: 500)
     func sender(_ x: CGFloat) -> ChatMessage.Author {
       ConversationReader.directAuthor(article: CGRect(x: x, y: 0, width: 120, height: 30), list: list)

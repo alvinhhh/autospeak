@@ -44,38 +44,40 @@ final class ConversationHistoryTests: XCTestCase {
         settings.historyMinutes = 5
         var history = ConversationHistory()
         let page = ConversationPage(messages: [
-            .init("ancient", sentAt: now.addingTimeInterval(-301)),
+            .init("ancient", author: .other, sentAt: now.addingTimeInterval(-301)),
             .init("first", author: .me, sentAt: now.addingTimeInterval(-300), visible: false),
-            .init("hidden", visible: false),
+            .init("hidden", author: .other, visible: false),
             .init("second", author: .other, sentAt: now.addingTimeInterval(-1)),
-            .init("third")
+            .init("third", author: .other)
         ])
         let capture = CapturedWindowContext(transcript: "sidebar", page: page)
         let first = history.read(capture, identity: "A", now: now, settings: settings)
-        XCTAssertEqual(first.text, "[Me] first\n[Other] second\nthird")
+        XCTAssertEqual(first.text, "[Other] second\n[Other] third")
+        XCTAssertEqual(history.voice.sampleCount, 1)
         XCTAssertTrue(first.summary.includesUndated)
-        XCTAssertEqual(first.summary.messageCount, 3)
+        XCTAssertEqual(first.summary.messageCount, 2)
         settings.includeUndatedVisible = false
         let strict = history.read(capture, identity: "A", now: now, settings: settings)
-        XCTAssertEqual(strict.text, "[Me] first\n[Other] second")
+        XCTAssertEqual(strict.text, "[Other] second")
         XCTAssertTrue(history.read(.init(transcript: "unknown age"), identity: "A", now: now, settings: settings).text.isEmpty)
         settings.historyMinutes = 0
         let visible = history.read(capture, identity: "A", now: now, settings: settings)
-        XCTAssertEqual(visible.text, "ancient\n[Other] second\nthird")
+        XCTAssertEqual(visible.text, "[Other] ancient\n[Other] second\n[Other] third")
+        XCTAssertEqual(history.voice.sampleCount, 0)
     }
 
     func testRollingPageOverlapUpdatesEditsAndIsolatesConversations() {
         var history = ConversationHistory()
         let settings = ConversationPreferences()
         func read(_ values: [(String, String)], key: String = "chat") -> String {
-            let rows = values.map { ChatMessage($0.1, sentAt: now, id: $0.0) }
+            let rows = values.map { ChatMessage($0.1, author: .other, sentAt: now, id: $0.0) }
             return history.read(.init(transcript: "", page: .init(messages: rows)),
                                 identity: key, now: now, settings: settings).text
         }
-        XCTAssertEqual(read([("1", "one"), ("2", "two"), ("3", "three")]), "one\ntwo\nthree")
-        XCTAssertEqual(read([("2", "edited"), ("3", "three"), ("4", "four")]), "one\nedited\nthree\nfour")
-        XCTAssertEqual(read([("4", "four"), ("5", "five")], key: "second"), "four\nfive")
-        XCTAssertEqual(read([("7", "new")], key: "second"), "new")
+        XCTAssertEqual(read([("1", "one"), ("2", "two"), ("3", "three")]), "[Other] one\n[Other] two\n[Other] three")
+        XCTAssertEqual(read([("2", "edited"), ("3", "three"), ("4", "four")]), "[Other] one\n[Other] edited\n[Other] three\n[Other] four")
+        XCTAssertEqual(read([("4", "four"), ("5", "five")], key: "second"), "[Other] four\n[Other] five")
+        XCTAssertEqual(read([("7", "new")], key: "second"), "[Other] new")
         XCTAssertTrue(read([], key: "second").isEmpty)
     }
 
@@ -88,7 +90,7 @@ final class ConversationHistoryTests: XCTestCase {
         XCTAssertFalse(history.read(shot, identity: "A", now: now.addingTimeInterval(59), settings: settings).text.isEmpty)
         let changedClock = CapturedWindowContext(transcript: "hey\n11:35")
         XCTAssertTrue(history.read(changedClock, identity: "A", now: now.addingTimeInterval(61), settings: settings).text.isEmpty)
-        let page = CapturedWindowContext(transcript: "", page: .init(messages: [.init("hello")]))
+        let page = CapturedWindowContext(transcript: "", page: .init(messages: [.init("hello", author: .other)]))
         XCTAssertFalse(history.read(page, identity: "B", now: now, settings: settings).text.isEmpty)
         XCTAssertTrue(history.read(page, identity: "B", now: now.addingTimeInterval(62), settings: settings).text.isEmpty)
     }
@@ -107,15 +109,64 @@ final class ConversationHistoryTests: XCTestCase {
         for secret in ["private sender", "123456", "example.com"] { XCTAssertFalse(output.text.contains(secret)) }
     }
 
+    func testStyleSamplesNeverEnterTheReplyOrDisplaceTheLatestIncomingPost() {
+        for matching in [true, false] {
+            var settings = ConversationPreferences()
+            settings.contextCharacters = 500
+            settings.matchMyStyle = matching
+            var history = ConversationHistory()
+            let page = ConversationPage(messages: [
+                .init("anyone free later?", author: .participant("one"), id: "1"),
+                .init("private detail", author: .me, id: "2"),
+                .init("[Shared a GIF]", author: .participant("two"), id: "3"),
+                .init(String(repeating: "someone ", count: 100), author: .me, id: "4"),
+                .init("see u soon", author: .me, id: "5"),
+                .init("unattributed line", author: .unknown, id: "6")
+            ])
+            for _ in 0..<2 {
+                let result = history.read(.init(transcript: "unfiltered", page: page), identity: "chat",
+                                          now: now, settings: settings)
+                XCTAssertEqual(result.text, "[Speaker 2] anyone free later?\n[Speaker 1] [Shared a GIF]")
+                XCTAssertEqual(result.summary.messageCount, 2)
+                XCTAssertEqual(history.verifiedText, result.text)
+                XCTAssertTrue(history.turns.allSatisfy { $0.author.isIncoming })
+                XCTAssertEqual(history.turns.last?.text, "[Shared a GIF]")
+                XCTAssertEqual(history.voice.sampleCount, matching ? 1 : 0)
+            }
+            XCTAssertFalse(page.containsOnlyIncomingMessages)
+        }
+    }
+
+    func testNoReplyContextWhenLastIncomingPostExpiresOrIsReattributed() {
+        var history = ConversationHistory()
+        var settings = ConversationPreferences()
+        settings.historyMinutes = 1
+        func read(_ author: ChatMessage.Author, offset: Double = 0) -> String {
+            let page = ConversationPage(messages: [
+                .init("why?", author: author, sentAt: now.addingTimeInterval(-59), id: "a"),
+                .init("i have a question", author: .me, sentAt: now, id: "b")
+            ])
+            return history.read(.init(transcript: "", page: page), identity: "chat",
+                                now: now.addingTimeInterval(offset), settings: settings).text
+        }
+        XCTAssertEqual(read(.other), "[Other] why?")
+        XCTAssertTrue(read(.me).isEmpty)
+        XCTAssertTrue(read(.unknown).isEmpty)
+        XCTAssertEqual(read(.other), "[Other] why?")
+        XCTAssertTrue(read(.other, offset: 2).isEmpty)
+        XCTAssertEqual(history.voice.sampleCount, 1)
+        XCTAssertTrue(history.turns.isEmpty)
+    }
+
     func testSensitiveLabelOutsideIntervalStillProtectsItsValue() {
         let page = ConversationPage(messages: [
             .init("login code:", sentAt: now.addingTimeInterval(-86_401)),
-            .init("197234", sentAt: now),
+            .init("197234", author: .other, sentAt: now),
         ])
         var history = ConversationHistory()
         let result = history.read(.init(transcript: "", page: page), identity: "A", now: now, settings: .init())
         XCTAssertEqual(result.summary.messageCount, 1)
-        XCTAssertEqual(result.text, "[REDACTED]")
+        XCTAssertEqual(result.text, "[Other] [REDACTED]")
     }
 
     func testNewestRowsAreBoundedAndPromptPreservesLargerHistoryWhenRequested() {
@@ -123,7 +174,8 @@ final class ConversationHistoryTests: XCTestCase {
         var settings = ConversationPreferences()
         settings.contextCharacters = 8_000
         let messages: [ChatMessage] = [
-            .init("start-marker"), .init(String(repeating: "x", count: 5_000)), .init("last-marker")
+            .init("start-marker", author: .other), .init(String(repeating: "x", count: 5_000), author: .other),
+            .init("last-marker", author: .other)
         ]
         let result = history.read(.init(transcript: "", page: .init(messages: messages)),
                                   identity: "test", now: now, settings: settings)
@@ -135,13 +187,13 @@ final class ConversationHistoryTests: XCTestCase {
         settings.contextCharacters = 500
         let clipped = history.read(.init(transcript: "", page: .init(messages: messages)),
                                    identity: "test", now: now, settings: settings)
-        XCTAssertEqual(clipped.text, "last-marker")
+        XCTAssertEqual(clipped.text, "[Other] last-marker")
         XCTAssertTrue(clipped.summary.limited)
-        let huge = history.read(.init(transcript: "", page: .init(messages: [.init(String(repeating: "a", count: 2100), author: .me)])),
+        let huge = history.read(.init(transcript: "", page: .init(messages: [.init(String(repeating: "a", count: 2100), author: .other)])),
                                 identity: "test", now: now, settings: settings)
         XCTAssertEqual(huge.text.count, 500)
-        XCTAssertTrue(huge.text.hasPrefix("[Me] …"))
-        let many = (0..<700).map { ChatMessage("line \($0)") }
+        XCTAssertTrue(huge.text.hasPrefix("[Other] …"))
+        let many = (0..<700).map { ChatMessage("line \($0)", author: .other) }
         let capped = history.read(.init(transcript: "", page: .init(messages: many)), identity: "B", now: now, settings: .init())
         XCTAssertEqual(capped.summary.messageCount, ConversationHistory.rowLimit)
         XCTAssertTrue(capped.text.hasSuffix("line 699"))
