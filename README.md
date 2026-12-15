@@ -2,7 +2,7 @@
 
 # Autospeak
 
-Autospeak is a macOS menu bar app for inline reply suggestions in Discord, Messages and Instagram Direct in a browser. Open a conversation and focus the textbox. A suggestion appears in the empty field. Typing dismisses it. You decide when to send the draft.
+Autospeak is a macOS menu bar app for inline reply suggestions in Discord, Messages and Instagram Direct in a browser. Open a conversation and focus the textbox. Suggestions appear in place of the placeholder. Start typing to change direction, or press Tab to accept. Autospeak never presses Send.
 
 | Shortcut | Action |
 | --- | --- |
@@ -20,10 +20,13 @@ In Discord and Instagram Direct, click a reply in More Details to preview it in 
 Open the text bubble in the menu bar and choose **Settings**.
 
 - **Suggestions** lists models from the local Codex model cache. Select Codex default, choose a listed model or apply a custom model ID. Account and model availability depend on the signed-in Codex installation.
-- **Continue While Typing** is off by default. Turn it on in Settings or the menu bar to complete a single-line draft at the end of the text. After a pause, the model can receive the draft and the active chat. If you type part of an existing suggestion, Autospeak can show the remainder locally. Tab adds only the ending. Moving the caret into the text or selecting text suspends completion.
-- **Suggest automatically** controls background requests. Turn it off for manual requests. Adjust the typing pause and minimum request interval to limit automatic usage. Checking the active chat locally does not call the model. More Details and manual refresh can bypass the automatic interval. The request count includes attempts that are cancelled or fail.
+- **Instant suggestions** is on by default. Common greetings, thanks, invitations and familiar endings can appear on device. For other messages or a custom style, Autospeak asks the selected model. **Option–R** always asks the model for a new reply. **More Details** still provides explanations and alternatives. The two counters in Suggestions distinguish local results from model requests.
+- **Match my messages** uses up to 40 recent outgoing messages within the active chat’s time and character limits. It adjusts phrasing, capitalization, length, punctuation and abbreviations. A repeated emoji can follow the same expression. Local completions use a restricted vocabulary for repeated endings. The model receives style cues along with the usual conversation context. Turn this off to use just the selected reply style.
+- **Continue While Typing** is off by default. Turn it on in Settings or the menu bar to complete a single-line draft at the end of the text. After a pause, the model can receive the draft and the active chat. Matching prefixes and common phrases can complete locally, even partway through a new sentence. Tab adds only the ending. Moving the caret into the text or selecting text suspends completion.
+- **Suggest automatically** controls background requests. Turn it off for manual requests. With Instant suggestions on, **Empty textbox pause** defaults to 0.15 seconds for chat history read directly from the app. **Typing pause** applies to drafts and screen text. The minimum interval still limits automatic model calls. Checking the active chat locally does not call the model. More Details and manual refresh can bypass the automatic interval. The request count includes attempts that are cancelled or fail.
 - **History** defaults to 24 hours and 16,000 characters. Choose Visible only or a window from one minute to seven days, change the character budget, and set how often to check for changes. Newest messages take priority. The menu shows how much context was available.
 - **Apps & Privacy** controls supported applications, additional browser hosts and excluded title or URL keywords. Use **Pause** to stop reading chat context and clear the active session.
+- Under **Apps & Privacy → Discord**, add server nicknames in **Other display names** if they differ from the name near User Settings. Autospeak uses exact display names. Two people with the same name can be mistaken for each other. Instagram uses message alignment when available. Messages uses outgoing bubble labels. Screen text and unassigned senders are excluded from the local style profile.
 - **System** shows permissions, Codex login status, the executable path and the optional Open at login setting.
 
 ## What Autospeak can read
@@ -34,7 +37,13 @@ Messages uses the transcript beside the editor. Discord uses the current channel
 
 The active app window can be captured locally for textbox appearance and text recognition. Automatic requests use text. When history is set to **Visible only**, an optional More Details setting can include an image of the verified conversation area. Pattern-based redaction and private-window detection have limits. Exclude sensitive chats or pause the app before opening them.
 
-Autospeak keeps recent context and suggestions in memory. It uses the local Codex CLI to send requests to the selected model. Request files are temporary. Clearing memory cannot retract a request already sent. Settings, including custom style text, persist on this Mac.
+Autospeak keeps the active history and style profile in memory. It can reuse up to eight responses for an exact chat and transcript match, for up to five minutes. Draft endings are limited to the same field for 30 seconds. A changed message, expired history or different draft requires verification. Tab checks the target and conversation again before inserting. Pause, Clear Memory, a settings change or leaving a supported chat for another app clears the session.
+
+Autospeak uses the local Codex CLI to send model requests. Request files are temporary. Clearing memory cannot retract a request already sent. Settings, including custom style text and Discord nicknames, persist on this Mac.
+
+## Performance checks
+
+Run `./scripts/benchmark.sh --check --soak` to exercise the suggestion engine and renderer offline. Run `./scripts/benchmark.sh --idle` with the installed app running and a non-chat app in front to collect 90 seconds of macOS process counters. See [Benchmark results and methodology](Benchmarks/README.md) for workloads, measurements and the optional model test.
 
 ## Setup
 

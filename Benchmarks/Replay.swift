@@ -1,0 +1,339 @@
+import AutospeakCore
+import CoreGraphics
+import CryptoKit
+import Darwin
+import Foundation
+
+// Fictional text only. This executable has no window reader, keyboard tap or editor access.
+private struct Counts {
+    var cpu: Double
+    var childCPU: Double
+    var footprint: UInt64
+    var logicalWrites: UInt64
+    var peak: UInt64
+    var wakeups: UInt64
+
+    init() {
+        var r = rusage_info_v4()
+        let code = withUnsafeMutablePointer(to: &r) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0)
+            }
+        }
+        precondition(code == 0)
+        var scale = mach_timebase_info_data_t()
+        mach_timebase_info(&scale)
+        let factor = Double(scale.numer) / Double(scale.denom) / 1_000_000
+        cpu = Double(r.ri_user_time + r.ri_system_time) * factor
+        childCPU = Double(r.ri_child_user_time + r.ri_child_system_time) * factor
+        footprint = r.ri_phys_footprint
+        peak = r.ri_lifetime_max_phys_footprint
+        logicalWrites = r.ri_logical_writes
+        wakeups = r.ri_interrupt_wkups
+    }
+}
+
+@MainActor private final class Replay: WindowContextCapturing, TextInserting, SuggestionBackend {
+    let backend: CodexBackend?
+    let anchor = Date()
+    var rows: [ChatMessage] = []
+    var reads = 0, patches = 0, calls = 0, promptBytes = 0, replies = 0
+    var inputs = [String]()
+    let verified: Bool
+    let patch: CGImage
+
+    init(count: Int, verified: Bool, model: CodexBackend?) {
+        self.verified = verified
+        backend = model
+        let bitmap = CGContext(data: nil, width: 1440, height: 68, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        bitmap.setFillColor(gray: 0.14, alpha: 1)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 1440, height: 68))
+        patch = bitmap.makeImage()!
+        let sample = ["did you catch the train?", "yeah, just got here", "still up for a walk?",
+                      "hmm what time were you thinking?", "the view from here is great", "lol how was it?",
+                      "got a second to talk?", "hey what's up?"]
+        for index in 0..<(count - 1) {
+            let sender: ChatMessage.Author = index % 2 == 1 ? .me : .other
+            let time = anchor.addingTimeInterval(-Double(count - index) * 15)
+            rows.append(ChatMessage(sample[index % sample.count], author: sender, sentAt: time,
+                                    id: String(index), visible: index >= count - 6))
+        }
+        change("want to grab dinner tomorrow?")
+    }
+
+    func change(_ message: String) {
+        rows.append(ChatMessage(message, author: .other, sentAt: anchor, id: "r\(rows.count)"))
+    }
+
+    func page() -> ConversationPage {
+        if verified { return ConversationPage(messages: rows, verifyUnchanged: { true }) }
+        return ConversationPage(messages: rows)
+    }
+
+    func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
+        precondition(!includePNGData)
+        patches += 1
+        return CapturedWindowContext(transcript: "", page: page(), composerBackgroundPatch: patch)
+    }
+
+    func recheckText(for snapshot: FocusedComposerSnapshot) async throws -> CapturedWindowContext {
+        reads += 1
+        return CapturedWindowContext(transcript: "", page: page())
+    }
+
+    func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
+        inputs.append(text)
+        return true
+    }
+
+    func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
+        calls += 1
+        promptBytes += PromptSanitizer.buildPrompt(for: request, customStylePrompt: "").utf8.count
+        if let backend {
+            let result = try await backend.generateSuggestions(for: request)
+            replies += result.suggestions.count
+            return result
+        }
+        let text = request.draftPrefix.map { $0 + " instead?" } ?? "what time were you thinking?"
+        return .init(suggestions: [.init(text: text, tone: "casual"), .init(text: "where were you thinking?", tone: "curious")])
+    }
+}
+
+@main private struct Benchmark {
+    static func measureRendering(check: Bool) throws {
+        let engine = PlaceholderMaskEngine()
+        let displays = [DisplayDescriptor(id: 1, appKitFrame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+                                          scaleFactor: 2, isPrimary: true)]
+        let n = 120
+        for kind in ["flat", "glass", "typing"] {
+            let field = snapshot(UUID(), kind == "typing" ? "we could" : nil)
+            let patch = CGContext(data: nil, width: 1440, height: 68, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            for y in 0..<68 {
+                let gray = kind == "glass" ? 0.15 + Double(y) * 0.002 : 0.15
+                patch.setFillColor(gray: gray, alpha: 1)
+                patch.fill(CGRect(x: 0, y: y, width: 1440, height: 1))
+            }
+            patch.setFillColor(gray: 0.48, alpha: 1)
+            for x in stride(from: 12, through: 177, by: 11) {
+                patch.fill(CGRect(x: x, y: 22, width: 6, height: 24))
+            }
+            let image = patch.makeImage()!
+            func render() throws -> CGImage {
+                let plan = try engine.buildRenderPlan(snapshot: field, app: kind == "glass" ? .messages : .discord,
+                                                       displays: displays, composerPatchImage: image)
+                let result = try engine.renderOverlayImageDetailed(plan: plan, ghostText: " go a little later?",
+                                                                    composerPatchImage: image)
+                guard result.didDrawText, !result.wasTruncated else { throw NSError(domain: "missing overlay", code: 7) }
+                return result.image
+            }
+            let reference = try render()
+            let checksum = Data(SHA256.hash(data: reference.dataProvider!.data! as Data)).base64EncodedString()
+            let before = Counts()
+            var times = [Double]()
+            for _ in 0..<n {
+                let start = DispatchTime.now().uptimeNanoseconds
+                try autoreleasepool { _ = try render() }
+                times.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            }
+            let after = Counts()
+            times.sort()
+            let stats: [String: Any] = [
+                "scenario": "render/" + kind, "n": n, "ms50": times[n / 2], "ms95": times[n * 95 / 100],
+                "msMean": times.reduce(0,+) / Double(n), "cpuMS": after.cpu - before.cpu,
+                "memBytes": after.footprint, "peakBytes": after.peak, "pixelDigest": checksum,
+                "requests": 0, "promptBytes": 0, "reads": 0, "patches": 0
+            ]
+            print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+            if check && times[n * 95 / 100] > 16.7 { throw NSError(domain: "slow \(kind) rendering", code: 8) }
+        }
+    }
+
+    // A fixed mix of brief exchanges and open questions. Run with the mock
+    // backend, never the network, so the request counts are reproducible.
+    private static let mixed: [(String, String?)] = [
+        ("hey, can we talk about yesterday?", nil), ("hey", nil),
+        ("have you decided what you want to do?", nil), ("thanks for the help!", nil),
+        ("good night!", nil), ("what did you think of the new ending?", nil),
+        ("got a sec?", nil), ("how should we split the grocery bill?", nil),
+        ("want to go for a walk?", nil), ("are you free this weekend?", nil),
+        ("we could also go somewhere else", "let me know"), ("does the blue one look better?", nil),
+        ("are you still working on it?", "i was thinking of making it"),
+        ("let's grab coffee", "What time"), ("what does that mean?", nil),
+        ("we won!", nil), ("can i call you?", nil), ("the game is on tonight", "how did"),
+        ("want to meet around 5?", nil), ("good luck on the test", nil),
+        ("did you find the book you lost?", nil), ("tell me what you think", "Thanks for"),
+        ("i need a little more time", nil), ("thanks for nothing", nil),
+        ("can you take the first shift?", nil), ("¿Qué tal la entrevista?", nil),
+        ("i got the job!", nil), ("are you here yet?", "i'm almost"),
+        ("guess what happened", nil), ("is there room for one more?", nil)
+    ]
+
+    static func snapshot(_ id: UUID, _ draft: String? = nil) -> FocusedComposerSnapshot {
+        .init(focusToken: id, bundleIdentifier: "com.apple.MobileSMS", appName: "Messages", windowTitle: "Example",
+              windowID: 10, windowFrameAX: CGRect(x: 0, y: 0, width: 1200, height: 750),
+              inputFrameAX: CGRect(x: 300, y: 700, width: 720, height: 34),
+              caretFrameAX: CGRect(x: draft == nil ? 305 : 395, y: 710, width: 0, height: 15),
+              axRole: "AXTextField", isSecureField: false, isEmpty: draft == nil, draft: draft,
+              placeholderValue: "iMessage", processID: 42)
+    }
+
+    @MainActor static func main() async {
+        do {
+            try await run()
+        } catch {
+            let failure = error as NSError
+            FileHandle.standardError.write(Data("Benchmark failed (\(failure.code)) \(failure.domain)\n".utf8))
+            exit(1)
+        }
+    }
+
+    @MainActor static func run() async throws {
+        let args = CommandLine.arguments.dropFirst()
+        let known: Set<String> = ["--codex", "--novel", "--focused", "--mixed", "--check", "--soak", "--render", "--burst"]
+        guard args.allSatisfy(known.contains),
+              args.filter({ ["--novel", "--mixed", "--render", "--burst"].contains($0) }).count <= 1 else {
+            throw NSError(domain: "Choose one workload and use only supported flags", code: 10)
+        }
+        let live = args.contains("--codex")
+        let novel = args.contains("--novel")
+        let focused = args.contains("--focused")
+        let mixedOnly = args.contains("--mixed")
+        let burst = args.contains("--burst")
+        let check = args.contains("--check")
+        let soak = args.contains("--soak")
+        guard !live || !(check || soak || burst || mixedOnly || args.contains("--render")) else {
+            throw NSError(domain: "Only the default and novel replays support live requests", code: 5)
+        }
+        if args.contains("--render") {
+            try measureRendering(check: check)
+            return
+        }
+        let cases = live ? [("model", 24, false)] : (focused || mixedOnly) ? [("stable", 24, false)] :
+            [("small", 8, false), ("stable", 24, false), ("long", 512, false), ("verified", 56, true)]
+        for (kind, size, verified) in cases {
+            var config = AutospeakConfig(debounceSeconds: burst ? 1.2 : 0, minimumRequestIntervalSeconds: 0)
+            config.conversation.continueWhileTyping = true
+            config.conversation.contextCharacters = 16_000
+            let data = Replay(count: size, verified: verified, model: live ? CodexBackend(config: config) : nil)
+            if novel { data.change("Do you think the express route is worth trying or should we stick with the old one?") }
+            let c = AutospeakCoordinator(config: config, backend: data, capturer: data, inserter: data)
+            let id = UUID()
+            let n = live ? 1 : (size >= 500 ? 20 : 100) * (soak ? 50 : 1)
+            func sample(_ name: String, times: Int, _ action: (Int) async -> Void) async throws {
+                let before = Counts(), calls = data.calls, bytes = data.promptBytes, reads = data.reads, patches = data.patches
+                var latencies = [Double]()
+                for i in 0..<times {
+                    let t0 = DispatchTime.now().uptimeNanoseconds
+                    await action(i)
+                    guard (c.activeGhostText == nil) == burst else {
+                        throw NSError(domain: "\(kind).\(name) unexpected reply state", code: 1)
+                    }
+                    latencies.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6)
+                }
+                let after = Counts()
+                latencies.sort()
+                let stats: [String: Any] = [
+                    "scenario": kind + "/" + name, "n": times, "rows": size, "requests": data.calls - calls,
+                    "ms50": latencies[(times-1)/2], "ms95": latencies[min(times-1,Int(ceil(Double(times)*0.95))-1)],
+                    "msMean": latencies.reduce(0,+) / Double(times), "cpuMS": after.cpu - before.cpu,
+                    "childCPUMS": after.childCPU - before.childCPU, "memBytes": after.footprint, "peakBytes": after.peak,
+                    "wakeups": after.wakeups - before.wakeups, "promptBytes": data.promptBytes - bytes,
+                    "writes": after.logicalWrites - before.logicalWrites, "reads": data.reads - reads, "patches": data.patches - patches
+                ]
+                print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+                fflush(stdout)
+                if check {
+                    let count = data.calls - calls
+                    let p95 = latencies[Int(ceil(Double(times) * 0.95)) - 1]
+                    func require(_ condition: Bool, _ detail: String) throws {
+                        if !condition { throw NSError(domain: "\(kind)/\(name) regression, \(detail)", code: 6) }
+                    }
+                    if name == "burst" {
+                        try require(count == 0 && data.promptBytes == bytes, "model call during typing")
+                        try require(data.reads - reads + data.patches - patches == 1, "redundant reads during typing")
+                    } else if name == "novel" {
+                        try require(count == 1, "missing model fallback")
+                    } else if name == "mixed" {
+                        try require(count == 15, "unexpected model routing")
+                        try require(data.promptBytes - bytes <= 36_000, "prompt volume grew")
+                        try require(data.patches - patches == 1, "captured the same empty field repeatedly")
+                    } else {
+                        try require(count == 0 && data.promptBytes == bytes, "unexpected model traffic")
+                        try require(data.patches - patches <= (name == "open" ? 1 : 0), "redundant capture")
+                        if verified && name != "open" { try require(data.reads == reads, "reread a verified page") }
+                    }
+                    if times >= 20 {
+                        // Generous relative to a warm laptop. The deterministic
+                        // routing and read counts also catch regressions on fast hosts.
+                        try require(p95 < (name == "mixed" ? 20 : 2), "slow p95")
+                        try require(after.footprint < before.footprint + 16_777_216, "growing memory")
+                    }
+                }
+            }
+            if burst {
+                let draft = "i need to check with someone before getting back to you"
+                try await sample("burst", times: draft.count) { index in
+                    await c.handleKeyEvent(.otherPrintableOrEditingKey)
+                    await c.handleFocusUpdate(snapshot(id, String(draft.prefix(index + 1))))
+                    await c.pollCaptureIfNeeded()
+                }
+                c.clearMemory()
+                continue
+            }
+            if mixedOnly {
+                try await sample("mixed", times: mixed.count) { index in
+                    let (incoming, draft) = mixed[index]
+                    data.change(incoming)
+                    await c.handleFocusUpdate(snapshot(id, draft))
+                    await c.pollCaptureIfNeeded()
+                }
+                c.clearMemory()
+                continue
+            }
+            try await sample(novel ? "novel" : "open", times: 1) { _ in
+                await c.handleFocusUpdate(snapshot(id))
+                await c.pollCaptureIfNeeded()
+            }
+            if novel {
+                guard data.calls == 1, !live || data.replies > 0 else {
+                    throw NSError(domain: "Novel input needs a model response", code: 9)
+                }
+                continue
+            }
+            guard let original = c.activeGhostText, original.count > 1 else {
+                throw NSError(domain: "Initial reply too short for typing replay", code: 11)
+            }
+            try await sample("poll", times: live ? 6 : n) { _ in await c.pollCaptureIfNeeded() }
+            let text = String(original.prefix(max(1, min(8, original.count - 1))))
+            try await sample("type", times: live ? 1 : n) { i in
+                let prefix = String(text.prefix(1 + i % text.count))
+                await c.handleKeyEvent(.otherPrintableOrEditingKey)
+                await c.handleFocusUpdate(snapshot(id, prefix))
+                await c.pollCaptureIfNeeded()
+            }
+            try await sample("revisit", times: live ? 1 : n) { _ in
+                await c.handleFocusUpdate(snapshot(id, "anyway"))
+                await c.handleFocusUpdate(snapshot(id))
+                await c.pollCaptureIfNeeded()
+            }
+            try await sample("redirect", times: live ? 1 : 12) { i in
+                let draft = i.isMultiple(of: 2) ? "actually how about going to the farmers market" : "could we do"
+                await c.handleFocusUpdate(snapshot(id, draft))
+                await c.pollCaptureIfNeeded()
+            }
+            if live {
+                try await sample("force", times: 1) { _ in
+                    await c.handleFocusUpdate(snapshot(id))
+                    await c.handleKeyEvent(.keyR(modifiers: .option))
+                }
+            }
+            guard let token = c.activeDisplayedToken else { throw NSError(domain: "missing token", code: 2) }
+            await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
+            guard data.inputs == [token.text] else { throw NSError(domain: "unexpected insertion", code: 3) }
+            c.clearMemory()
+        }
+    }
+}
