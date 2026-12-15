@@ -35,7 +35,12 @@ public struct CoordinateConverter: Sendable {
         let rect = targetAX.intersection(windowAX)
         guard usable(rect) else { return nil }
         func pixel(_ value: CGFloat, _ start: CGFloat, _ extent: CGFloat, _ pixels: Int) -> CGFloat {
-            min(1, max(0, (value - start) / extent)) * CGFloat(pixels)
+            // Compute the scale first so integral 1× and 2× coordinates stay
+            // integral. Otherwise CGRect.integral can add a stray pixel.
+            let scale = CGFloat(pixels) / extent
+            let delta = value - start
+            let position = scale.isFinite ? delta * scale : (delta / extent) * CGFloat(pixels)
+            return min(CGFloat(pixels), max(0, position))
         }
         let x = pixel(rect.minX, windowAX.minX, windowAX.width, imageWidthPixels)
         let y = pixel(rect.minY, windowAX.minY, windowAX.height, imageHeightPixels)

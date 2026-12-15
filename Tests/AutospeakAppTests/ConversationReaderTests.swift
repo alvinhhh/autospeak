@@ -1,4 +1,5 @@
 import XCTest
+import ScreenCaptureKit
 import AutospeakCore
 @testable import AutospeakApp
 
@@ -88,6 +89,63 @@ final class ConversationReaderTests: XCTestCase {
     XCTAssertGreaterThanOrEqual(fallback.minY, content.minY)
     XCTAssertNil(ScreenCaptureService.conversationBounds(content: content, composer: composer,
                                                         pane: CGRect(x: 0, y: 120, width: 250, height: 800)))
+  }
+
+  func testComposerCropFollowsOnlyTheHostWindowAcrossMovesAndScaleChanges() throws {
+    for origin in [CGPoint(x: 0, y: 38), CGPoint(x: 220, y: 93), CGPoint(x: -1792, y: -400)] {
+      let window = CGRect(origin: origin, size: CGSize(width: 1710, height: 973))
+      let field = CGRect(x: origin.x + 447, y: origin.y + 908, width: 785, height: 56)
+      for scale in [1, 2] {
+        let crop = try XCTUnwrap(CoordinateConverter.windowRelativePixelRect(
+          forAXRect: field, insideWindowAX: window,
+          imageWidthPixels: 1710 * scale, imageHeightPixels: 973 * scale)).integral
+        let full = try XCTUnwrap(ScreenCaptureService.captureConfiguration(
+          crop: crop, window: window, scale: CGFloat(scale), composerOnly: false, empty: true))
+        XCTAssertFalse(full.cropped)
+        XCTAssertEqual(full.config.width, 1710 * scale)
+        XCTAssertEqual(full.config.height, 973 * scale)
+        let empty = try XCTUnwrap(ScreenCaptureService.captureConfiguration(
+          crop: crop, window: window, scale: CGFloat(scale), composerOnly: true, empty: true))
+        let draft = try XCTUnwrap(ScreenCaptureService.captureConfiguration(
+          crop: crop, window: window, scale: CGFloat(scale), composerOnly: true, empty: false))
+        guard #available(macOS 14.2, *) else {
+          XCTAssertFalse(empty.cropped)
+          XCTAssertFalse(draft.cropped)
+          continue
+        }
+        for config in [full.config, empty.config, draft.config] {
+          XCTAssertFalse(config.includeChildWindows)
+          XCTAssertFalse(config.showsCursor)
+          XCTAssertTrue(config.ignoreShadowsSingleWindow)
+        }
+        XCTAssertTrue(empty.cropped)
+        XCTAssertEqual(empty.config.sourceRect.offsetBy(dx: origin.x, dy: origin.y), field)
+        XCTAssertEqual(empty.config.width, 785 * scale)
+        XCTAssertEqual(empty.config.height, 56 * scale)
+        let swatch = draft.config.sourceRect.offsetBy(dx: origin.x, dy: origin.y)
+        XCTAssertTrue(draft.cropped)
+        XCTAssertTrue(field.contains(swatch))
+        XCTAssertEqual(swatch.maxX, field.maxX)
+        XCTAssertEqual(swatch.midY, field.midY)
+        XCTAssertEqual(draft.config.width, 16)
+        XCTAssertEqual(draft.config.height, 16)
+        XCTAssertEqual(swatch.width, 16 / CGFloat(scale))
+      }
+    }
+  }
+
+  func testComposerCropRejectsInvalidOrOutOfWindowGeometry() {
+    let window = CGRect(x: 100, y: 38, width: 900, height: 710)
+    let crop = CGRect(x: 100, y: 1300, width: 1500, height: 112)
+    for scale: CGFloat in [.nan, .infinity, 0, -1, 1, 9] {
+      XCTAssertNil(ScreenCaptureService.captureConfiguration(crop: crop, window: window, scale: scale,
+                                                            composerOnly: true, empty: true))
+    }
+    for invalid in [crop.offsetBy(dx: -110, dy: 0), crop.offsetBy(dx: 0, dy: 10),
+                    crop.offsetBy(dx: 0.5, dy: 0), .zero, .null, .infinite] {
+      XCTAssertNil(ScreenCaptureService.captureConfiguration(crop: invalid, window: window, scale: 2,
+                                                            composerOnly: true, empty: false))
+    }
   }
 
   func testDraftCaptureKeepsOnlyASmallBackgroundSample() throws {

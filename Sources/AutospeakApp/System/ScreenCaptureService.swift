@@ -199,29 +199,49 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
           )?.integral, crop.width >= 40, crop.height >= 1 else {
       throw AutospeakError.captureUnavailable("Unable to isolate composer bounds")
     }
-    let config = SCStreamConfiguration()
-    config.ignoreShadowsSingleWindow = true
-    config.showsCursor = false
-    config.width = Int(frame.width * scale)
-    config.height = Int(frame.height * scale)
-    if composerOnly {
-      // Capture only the verified host window. A screen-coordinate capture could
-      // accidentally include a floating window from another app.
-      var region = crop
-      if !snapshot.isEmpty && crop.height >= 16 {
-        region = CGRect(x: crop.maxX - 16, y: floor(crop.midY - 8), width: 16, height: 16)
-      }
-      config.sourceRect = region.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
-      config.width = Int(region.width)
-      config.height = Int(region.height)
+    guard let (config, cropped) = Self.captureConfiguration(
+      crop: crop, window: frame, scale: scale, composerOnly: composerOnly, empty: snapshot.isEmpty
+    ) else {
+      throw AutospeakError.captureUnavailable("Composer region outside the focused window.")
     }
     let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     try Task.checkCancellation()
     guard image.width == config.width, image.height == config.height else {
       throw AutospeakError.captureUnavailable("The window resolution changed.")
     }
-    let area = composerOnly ? CGRect(x: 0, y: 0, width: image.width, height: image.height) : crop
+    let area = cropped ? CGRect(x: 0, y: 0, width: image.width, height: image.height) : crop
     return WindowImage(image: image, frame: frame, crop: area, origin: crop.origin)
+  }
+
+  static func captureConfiguration(crop: CGRect, window: CGRect, scale: CGFloat, composerOnly: Bool, empty: Bool)
+    -> (config: SCStreamConfiguration, cropped: Bool)?
+  {
+    guard scale.isFinite, scale > 0, scale <= 8, crop.width >= 40, crop.height >= 1,
+          crop.integral == crop, window.minX.isFinite, window.minY.isFinite,
+          (1...100_000).contains(window.width), (1...100_000).contains(window.height),
+          CGRect(origin: .zero, size: CGSize(width: floor(window.width * scale),
+                                             height: floor(window.height * scale))).contains(crop) else { return nil }
+    let config = SCStreamConfiguration()
+    config.ignoreShadowsSingleWindow = true
+    config.showsCursor = false
+    // Including child surfaces can change the capture origin when an Electron
+    // window opens a popover. Bind the region to the host window alone. Older
+    // systems without that switch use the existing in-memory window crop.
+    if #available(macOS 14.2, *) {
+      config.includeChildWindows = false
+      if composerOnly {
+        let region = !empty && crop.height >= 16
+          ? CGRect(x: crop.maxX - 16, y: floor(crop.midY - 8), width: 16, height: 16)
+          : crop
+        config.sourceRect = region.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+        config.width = Int(region.width)
+        config.height = Int(region.height)
+        return (config, true)
+      }
+    }
+    config.width = Int(window.width * scale)
+    config.height = Int(window.height * scale)
+    return (config, false)
   }
 
   /// A cropped CGImage can keep the whole captured window alive. Copy the needed
