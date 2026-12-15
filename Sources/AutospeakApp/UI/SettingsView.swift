@@ -17,6 +17,7 @@ struct SettingsView: View {
   @State private var launchError = false
   @State private var hosts = ""
   @State private var exclusions = ""
+  @State private var discordNames = ""
 
   private let windows = [0, 5, 15, 30, 60, 180, 360, 720, 1440, 4320, 10080]
   private let windowNames = ["Visible only", "5 minutes", "15 minutes", "30 minutes", "1 hour", "3 hours",
@@ -85,6 +86,11 @@ struct SettingsView: View {
         Picker("Reply style", selection: $c.config.personaStyle) {
           ForEach(ReplyPersonaStyle.allCases, id: \.self) { Text($0.displayName).tag($0) }
         }
+        Toggle("Match my messages", isOn: $c.config.conversation.matchMyStyle)
+        if c.config.conversation.matchMyStyle {
+          Text("Uses your phrasing and punctuation in the active chat, within the selected history window.")
+            .font(.caption).foregroundStyle(.secondary)
+        }
         if c.config.personaStyle == .custom {
           TextField("Style instructions", text: $c.config.customStylePrompt, axis: .vertical).lineLimit(1...3)
           Text("Saved on this Mac and included in requests.").font(.caption).foregroundStyle(.secondary)
@@ -92,20 +98,32 @@ struct SettingsView: View {
       }
       Section {
         Toggle("Suggest automatically", isOn: $c.config.conversation.automaticSuggestions)
+        if c.config.conversation.automaticSuggestions {
+          Toggle("Instant suggestions", isOn: $c.config.conversation.instantSuggestions)
+            .disabled(c.config.personaStyle == .custom)
+          Text(c.config.personaStyle == .custom
+               ? "Custom style uses the selected model for new replies."
+               : "Common replies and endings can appear on device. Other requests use the selected model. ⌥R always asks the model.")
+            .font(.caption).foregroundStyle(.secondary)
+        }
         Toggle("Continue while typing", isOn: $c.config.conversation.continueWhileTyping)
         Text("When enabled, Autospeak can send a single-line draft to the model. Tab adds only the suggested ending.")
           .font(.caption).foregroundStyle(.secondary)
         if c.config.conversation.automaticSuggestions {
-          secondsPicker("Typing pause", $c.config.debounceSeconds, [0.4, 0.8, 1.2, 2, 3])
+          if c.config.conversation.instantSuggestions && c.config.personaStyle != .custom {
+            secondsPicker("Empty textbox pause", $c.config.conversation.emptyEditorDelay, [0.15, 0.4, 0.8, 1.2, 2, 3])
+            secondsPicker("Typing pause", $c.config.debounceSeconds, [0.15, 0.4, 0.8, 1.2, 2, 3])
+          } else {
+            secondsPicker("Pause before model requests", $c.config.debounceSeconds, [0.15, 0.4, 0.8, 1.2, 2, 3])
+          }
           secondsPicker("Minimum time between requests", $c.config.minimumRequestIntervalSeconds, [2, 3, 5, 10, 15, 30, 60, 120])
         } else {
           Text("Press ⌥R in a chat to request a suggestion.").font(.caption).foregroundStyle(.secondary)
         }
       }
       Section {
-        LabeledContent("Requests since launch", value: "\(c.requestCount)")
-        Text("Local checks don’t use the model. ⌥R and More Details can request a reply immediately.")
-          .font(.caption).foregroundStyle(.secondary)
+        LabeledContent("Model requests since launch", value: "\(c.requestCount)")
+        LabeledContent("Local suggestions since launch", value: "\(c.localSuggestionCount)")
       }
     }
   }
@@ -175,6 +193,19 @@ struct SettingsView: View {
               let selected = Set(list)
               if selected != c.config.allowedBrowserChatHosts { c.config.allowedBrowserChatHosts = selected }
             }
+        }
+      }
+      if c.config.enabledApps.contains(.discord) && c.config.conversation.matchMyStyle {
+        Section {
+          TextField("Other display names", text: $discordNames)
+            .onChange(of: discordNames) { _, value in
+              let names = Array(Self.commaList(value).prefix(20))
+              if names != c.config.conversation.discordDisplayNames { c.config.conversation.discordDisplayNames = names }
+            }
+        } header: {
+          Text("Discord")
+        } footer: {
+          Text("Autospeak matches the name by User Settings. Add server nicknames separated by commas. Identical names can be mistaken for yours.")
         }
       }
       Section("Exclusions") {
@@ -264,6 +295,7 @@ struct SettingsView: View {
       modelID = c.config.codexModel ?? ""
       hosts = c.config.allowedBrowserChatHosts.sorted().joined(separator: ", ")
       exclusions = c.config.excludedTitleKeywords.joined(separator: ", ")
+      discordNames = c.config.conversation.discordDisplayNames.joined(separator: ", ")
       models = CodexModel.available()
       if login == "Unchecked" { runLoginCheck() }
     }

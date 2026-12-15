@@ -44,22 +44,32 @@ public struct PlaceholderMaskEngine: Sendable {
 
     private func rowColor(_ context: CGContext, y: Int, xs: Range<Int>) -> RGBA8Color {
         let bytes = context.data!.assumingMemoryBound(to: UInt8.self) + y * context.bytesPerRow
-        return median(stride(from: xs.lowerBound, to: xs.upperBound, by: max(1, xs.count / 48)).map { x in
+        let samples = stride(from: xs.lowerBound, to: xs.upperBound, by: max(1, xs.count / 48))
+        func read(_ x: Int) -> RGBA8Color {
             let p = bytes + x * 4
             func straight(_ c: UInt8) -> UInt8 { UInt8(clamping: Int(c) * 255 / max(1, Int(p[3]))) }
             return RGBA8Color(r: straight(p[0]), g: straight(p[1]), b: straight(p[2]), a: p[3])
-        })
+        }
+        // Most rows have a single color, including vertical gradients.
+        let first = UnsafeRawPointer(bytes + xs.lowerBound * 4).loadUnaligned(as: UInt32.self)
+        for x in samples where UnsafeRawPointer(bytes + x * 4).loadUnaligned(as: UInt32.self) != first {
+            return median(samples.map(read))
+        }
+        return read(xs.lowerBound)
     }
 
     /// Sample rectangle uses top-left image pixels.
     public func sampleInteriorBackground(_ image: CGImage, in region: CGRect) throws -> (color: RGBA8Color, strategy: MaskingStrategy) {
-        let clip = region.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        try sampleInteriorBackground(pixels(image), in: region)
+    }
+
+    private func sampleInteriorBackground(_ context: CGContext, in region: CGRect) throws -> (color: RGBA8Color, strategy: MaskingStrategy) {
+        let clip = region.intersection(CGRect(x: 0, y: 0, width: context.width, height: context.height))
         guard CoordinateConverter.usable(clip) else { throw AutospeakError.invalidGeometry("Empty sample region") }
-        let context = try pixels(image)
         let minX = max(0, Int(floor(clip.minX)))
-        let maxX = min(image.width, Int(ceil(clip.maxX)))
+        let maxX = min(context.width, Int(ceil(clip.maxX)))
         let minY = max(0, Int(floor(clip.minY)))
-        let maxY = min(image.height, Int(ceil(clip.maxY)))
+        let maxY = min(context.height, Int(ceil(clip.maxY)))
         guard minX < maxX, minY < maxY else { throw AutospeakError.invalidGeometry("Empty sample pixel range") }
         let xs = minX..<maxX
         let rows = stride(from: minY, to: maxY, by: max(1, (maxY - minY) / 64)).map {
@@ -77,9 +87,9 @@ public struct PlaceholderMaskEngine: Sendable {
 
     /// Measure the visible placeholder against each scanline's clean background.
     /// AX supplies the editable area in these apps, with the surrounding buttons outside it.
-    private func measureInk(_ image: CGImage, box: CGRect, left: CGFloat, background: RGBA8Color) throws -> PlaceholderInk? {
+    private func measureInk(_ image: CGContext, box: CGRect, left: CGFloat, background: RGBA8Color) -> PlaceholderInk? {
         guard image.width >= 40, image.height >= 10, image.height <= 512 else { return nil }
-        let ctx = try pixels(image)
+        let ctx = image
         let sx = CGFloat(image.width) / box.width, sy = CGFloat(image.height) / box.height
         let x0 = max(0, min(image.width - 1, Int((left * sx).rounded())))
         let sample = (image.width * 7 / 10)..<(image.width * 9 / 10)
@@ -171,7 +181,8 @@ public struct PlaceholderMaskEngine: Sendable {
                 x: start * sx, y: (inset + text.height * 0.08) * sy,
                 width: (left + text.width * 0.88 - start) * sx, height: text.height * 0.84 * sy
             )
-            (color, strategy) = try sampleInteriorBackground(image, in: region)
+            let sampled = try pixels(image)
+            (color, strategy) = try sampleInteriorBackground(sampled, in: region)
             if compact {
                 switch app {
                 case .messages: fontSize = min(19, max(11, box.height * 0.405))
@@ -179,7 +190,7 @@ public struct PlaceholderMaskEngine: Sendable {
                 case .discord: fontSize = min(22, max(12, box.height * 0.285))
                 default: break
                 }
-                if !continuing, let ink = try measureInk(image, box: box, left: left, background: color) {
+                if !continuing, let ink = measureInk(sampled, box: box, left: left, background: color) {
                     let pixel = 1 / display.scaleFactor
                     let end = min(right, ink.bounds.maxX + 2)
                     mask = CGRect(x: left, y: max(0, ink.bounds.minY - pixel),
@@ -276,15 +287,23 @@ public struct PlaceholderMaskEngine: Sendable {
                             guard localY >= mask.minY, localY < mask.maxY else { continue }
                             let srcY = max(0, min(image.height - 1, Int((CGFloat(y) + 0.5) / CGFloat(h) * CGFloat(image.height))))
                             let color = rowColor(source, y: srcY, xs: xs)
+                            let row = bytes + y * ctx.bytesPerRow
                             for x in xStart..<xEnd {
                                 let localX = (CGFloat(x) + 0.5) / sx
                                 let distance = min(localX - mask.minX, mask.maxX - localX)
                                 guard distance >= 0 else { continue }
-                                let fraction = plan.featherWidth > 0 ? min(1, distance / plan.featherWidth) : 1
-                                let alpha = (1 - cos(.pi * fraction)) / 2
-                                let pixel = bytes + y * ctx.bytesPerRow + x * 4
-                                for (i, c) in [color.r, color.g, color.b, UInt8(255)].enumerated() {
-                                    pixel[i] = UInt8((CGFloat(c) * alpha).rounded())
+                                let pixel = row + x * 4
+                                if distance >= plan.featherWidth {
+                                    pixel[0] = color.r
+                                    pixel[1] = color.g
+                                    pixel[2] = color.b
+                                    pixel[3] = 255
+                                } else {
+                                    let alpha = (1 - cos(.pi * (distance / plan.featherWidth))) / 2
+                                    pixel[0] = UInt8((CGFloat(color.r) * alpha).rounded())
+                                    pixel[1] = UInt8((CGFloat(color.g) * alpha).rounded())
+                                    pixel[2] = UInt8((CGFloat(color.b) * alpha).rounded())
+                                    pixel[3] = UInt8((255 * alpha).rounded())
                                 }
                             }
                         }

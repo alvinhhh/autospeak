@@ -14,12 +14,13 @@ if [[ "${1:-}" == "--install" ]]; then
 fi
 
 cd "$ROOT_DIR"
-swift build -c release
+swift build -c release --product AutospeakApp -Xswiftc -Osize -Xlinker -dead_strip
 
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$ROOT_DIR/.build/release/AutospeakApp" "$MACOS_DIR/AutospeakApp"
+strip -S -x "$MACOS_DIR/AutospeakApp"
 chmod 755 "$MACOS_DIR/AutospeakApp"
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 
@@ -82,9 +83,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>0.3.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

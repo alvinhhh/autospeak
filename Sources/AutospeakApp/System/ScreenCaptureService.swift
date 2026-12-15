@@ -42,45 +42,28 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     guard let anchor = await tracker.conversationAnchor(for: snapshot) else {
       throw AutospeakError.captureUnavailable("The active conversation changed.")
     }
+    // Independent window capture and AX traversal are separate IPC paths. Overlap
+    // them on the first read. Steady-state text checks never start a screen capture.
+    let tryCrop = needsPatch && !(includePNGData && anchor.settings.window == 0)
+      && [.messages, .discord, .instagram].contains(anchor.app)
+    async let appearance = tryCrop ? capture(snapshot, windowID: windowID, composerOnly: true) : nil
     let reading = try ConversationReader(anchor: anchor, snapshot: snapshot).read()
+    if let watch = reading.watch, !Task.isCancelled {
+      await tracker.watchTranscript(watch, for: snapshot)
+    }
     if let page = reading.page, !needsPatch, !includePNGData {
       return CapturedWindowContext(transcript: "", page: page)
     }
 
-    let content = try await SCShareableContent.excludingDesktopWindows(
-      false, onScreenWindowsOnly: true)
-    guard let window = content.windows.first(where: {
-      $0.windowID == windowID &&
-      $0.owningApplication?.processID == snapshot.processID &&
-      $0.windowLayer == 0
-    }),
-    AccessibilityTracker.distance(window.frame, snapshot.windowFrameAX) < 4
-    else {
-      throw AutospeakError.captureUnavailable("Focused window moved, changed, or closed")
+    let shot: WindowImage
+    if reading.page != nil, let cropped = try await appearance {
+      shot = cropped
+    } else {
+      shot = try await capture(snapshot, windowID: windowID, composerOnly: false)
     }
-
-    let filter = SCContentFilter(desktopIndependentWindow: window)
-    let config = SCStreamConfiguration()
-    config.ignoreShadowsSingleWindow = true
-    config.showsCursor = false
-    config.width = Int(window.frame.width * CGFloat(filter.pointPixelScale))
-    config.height = Int(window.frame.height * CGFloat(filter.pointPixelScale))
-    let image = try await SCScreenshotManager.captureImage(
-      contentFilter: filter, configuration: config)
     try Task.checkCancellation()
-
-    guard let composerCrop = CoordinateConverter.windowRelativePixelRect(
-      forAXRect: snapshot.inputFrameAX,
-      insideWindowAX: window.frame,
-      imageWidthPixels: image.width,
-      imageHeightPixels: image.height
-    ),
-    composerCrop.width >= 40, snapshot.windowFrameAX.insetBy(dx: -1, dy: -1).contains(snapshot.inputFrameAX)
-    else {
-      throw AutospeakError.captureUnavailable("Unable to isolate conversation pane from composer bounds")
-    }
-
-    let patch = Self.detachedPatch(from: image, crop: composerCrop, empty: snapshot.isEmpty)
+    let image = shot.image
+    let patch = Self.detachedPatch(from: image, crop: shot.crop, empty: snapshot.isEmpty)
     // A screenshot cannot obey a time window when the visible page also contains
     // older messages. Restrict opt-in Details images to visible-only mode.
     let attach = includePNGData && anchor.settings.window == 0 && reading.pane != nil
@@ -92,11 +75,11 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
       default: break
       }
       return CapturedWindowContext(transcript: "", page: page, composerBackgroundPatch: patch,
-                                   composerCropOriginInWindowPixels: composerCrop.origin)
+                                   composerCropOriginInWindowPixels: shot.origin)
     }
     guard let pane = Self.conversationBounds(content: contentFrameAX, composer: snapshot.inputFrameAX, pane: reading.pane),
           let intersection = CoordinateConverter.windowRelativePixelRect(
-            forAXRect: pane, insideWindowAX: window.frame,
+            forAXRect: pane, insideWindowAX: shot.frame,
             imageWidthPixels: image.width, imageHeightPixels: image.height)
     else { throw AutospeakError.captureUnavailable("Conversation pane unavailable.") }
 
@@ -172,8 +155,62 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
       page: reading.page,
       screenshotPNGData: png,
       composerBackgroundPatch: patch,
-      composerCropOriginInWindowPixels: composerCrop.origin
+      composerCropOriginInWindowPixels: shot.origin
     )
+  }
+
+  private struct WindowImage: Sendable {
+    let image: CGImage
+    let frame: CGRect
+    let crop: CGRect
+    let origin: CGPoint
+  }
+
+  private func capture(_ snapshot: FocusedComposerSnapshot, windowID: CGWindowID,
+                       composerOnly: Bool) async throws -> WindowImage {
+    try Task.checkCancellation()
+    let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+    try Task.checkCancellation()
+    guard let window = content.windows.first(where: {
+      $0.windowID == windowID && $0.owningApplication?.processID == snapshot.processID && $0.windowLayer == 0
+    }), AccessibilityTracker.distance(window.frame, snapshot.windowFrameAX) < 4,
+    snapshot.windowFrameAX.insetBy(dx: -1, dy: -1).contains(snapshot.inputFrameAX) else {
+      throw AutospeakError.captureUnavailable("Focused window moved, changed, or closed")
+    }
+
+    let filter = SCContentFilter(desktopIndependentWindow: window)
+    let scale = CGFloat(filter.pointPixelScale)
+    let frame = window.frame
+    guard scale.isFinite, scale > 0, scale <= 8, (1...100_000).contains(frame.width), (1...100_000).contains(frame.height),
+          let crop = CoordinateConverter.windowRelativePixelRect(
+            forAXRect: snapshot.inputFrameAX, insideWindowAX: frame,
+            imageWidthPixels: Int(frame.width * scale), imageHeightPixels: Int(frame.height * scale)
+          )?.integral, crop.width >= 40, crop.height >= 1 else {
+      throw AutospeakError.captureUnavailable("Unable to isolate composer bounds")
+    }
+    let config = SCStreamConfiguration()
+    config.ignoreShadowsSingleWindow = true
+    config.showsCursor = false
+    config.width = Int(frame.width * scale)
+    config.height = Int(frame.height * scale)
+    if composerOnly {
+      // Capture only the verified host window. A screen-coordinate capture could
+      // accidentally include a floating window from another app.
+      var region = crop
+      if !snapshot.isEmpty && crop.height >= 16 {
+        region = CGRect(x: crop.maxX - 16, y: floor(crop.midY - 8), width: 16, height: 16)
+      }
+      config.sourceRect = region.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+      config.width = Int(region.width)
+      config.height = Int(region.height)
+    }
+    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    try Task.checkCancellation()
+    guard image.width == config.width, image.height == config.height else {
+      throw AutospeakError.captureUnavailable("The window resolution changed.")
+    }
+    let area = composerOnly ? CGRect(x: 0, y: 0, width: image.width, height: image.height) : crop
+    return WindowImage(image: image, frame: frame, crop: area, origin: crop.origin)
   }
 
   /// A cropped CGImage can keep the whole captured window alive. Copy the needed

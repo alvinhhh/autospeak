@@ -3,6 +3,25 @@ import AutospeakCore
 @testable import AutospeakApp
 
 final class ConversationReaderTests: XCTestCase {
+  func testSenderMatchingUsesExactProfileOrNicknameAndRejectsAmbiguousAlignment() {
+    var settings = ConversationPreferences()
+    settings.discordDisplayNames = ["Sky"]
+    XCTAssertEqual(ConversationReader.discordAuthor("Example", profile: "Example", settings: settings), .me)
+    XCTAssertEqual(ConversationReader.discordAuthor("Sky", profile: nil, settings: settings), .me)
+    XCTAssertEqual(ConversationReader.discordAuthor("sky", profile: "Example", settings: settings), .participant("sky"))
+    XCTAssertEqual(ConversationReader.discordAuthor("", profile: "", settings: settings), .unknown)
+    settings.matchMyStyle = false
+    XCTAssertEqual(ConversationReader.discordAuthor("Sky", profile: "Sky", settings: settings), .participant("Sky"))
+    let list = CGRect(x: 0, y: 0, width: 400, height: 500)
+    func sender(_ x: CGFloat) -> ChatMessage.Author {
+      ConversationReader.directAuthor(article: CGRect(x: x, y: 0, width: 120, height: 30), list: list)
+    }
+    XCTAssertEqual(sender(20), .other)
+    XCTAssertEqual(sender(260), .me)
+    XCTAssertEqual(sender(141), .unknown)
+    XCTAssertEqual(ConversationReader.directAuthor(article: list, list: list), .unknown)
+  }
+
   func testFastVerificationRequiresEveryMessageInOrderIncludingRepeats() {
     let rows = [ChatMessage("can we meet?"), ChatMessage("yes"), ChatMessage("yes"), ChatMessage("📚 tomorrow")]
     XCTAssertTrue(ConversationReader.coversMessages("A 8:41 can we meet?B yes A yes B 📚tomorrow", messages: rows))

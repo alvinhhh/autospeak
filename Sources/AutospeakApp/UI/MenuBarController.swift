@@ -24,13 +24,24 @@ private enum ConfigStore {
 
 @MainActor final class MenuBarController: NSObject, NSMenuDelegate {
   let capture: ScreenCaptureService
-  let ghost = GhostTextOverlayPanel()
+  private var overlay: GhostTextOverlayPanel?
+  private var detailPanel: DetailsPopoverPanel?
   let c: AutospeakCoordinator
   let tracker: AccessibilityTracker
   private let codexBackend: CodexBackend?
   private let corruptedConfigOnLaunch: Bool
 
-  lazy var details = DetailsPopoverPanel(c)
+  private func details() -> DetailsPopoverPanel {
+    if let detailPanel { return detailPanel }
+    let panel = DetailsPopoverPanel(c)
+    detailPanel = panel
+    for notification in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+      NotificationCenter.default.publisher(for: notification, object: panel.panel).sink { [weak self] _ in
+        self?.syncKeyboard()
+      }.store(in: &subscriptions)
+    }
+    return panel
+  }
   lazy var keyboard = KeyboardInterceptor { [weak self] delivery in
     guard let self else { return }
     switch delivery.event {
@@ -60,10 +71,11 @@ private enum ConfigStore {
   private var renderScheduled = false
   private var quickPollTask: Task<Void, Never>?
   private var nextPoll = Date.distantPast
+  private var pollNumber: UInt64 = 0
   private var lastRender: (text: String, snapshot: FocusedComposerSnapshot, image: CGImage?)?
 
   init(mock: MockSuggestionBackend? = nil, requestPermissionsOnLaunch: Bool = false) {
-    CodexBackend.reapStaleTempDirectories()
+    Task.detached(priority: .utility) { CodexBackend.reapStaleTempDirectories() }
     let loaded = ConfigStore.load()
     corruptedConfigOnLaunch = loaded.corruptedSavedData
 
@@ -106,6 +118,11 @@ private enum ConfigStore {
       self?.codexBackend?.updateConfig(value)
       self?.nextPoll = .distantPast
       ConfigStore.save(value)
+      // Published properties call their subscribers before the new value is installed.
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.c.config == value else { return }
+        self.applyPreferences()
+      }
     }.store(in: &subscriptions)
 
     // Coalesce burst objectWillChange publications into a single bitmap render on the main loop.
@@ -126,35 +143,46 @@ private enum ConfigStore {
       self.quickPollTask?.cancel()
       self.quickPollTask = nil
       self.lastRender = nil
-      self.nextPoll = Date().addingTimeInterval(snapshot?.draft == nil ? 0.2 : 0.4)
+      // Leave a recovery check even if a Tab insertion is still finishing.
+      self.pollNumber &+= 1
+      self.nextPoll = Date().addingTimeInterval(self.c.config.conversation.checkInterval)
       self.keyboard.update(self.c, enabled: false, ghostRendered: false, isGhostTruncated: false)
-      self.ghost.hide()
+      self.overlay?.hide()
+      guard let snapshot else {
+        self.keyboard.stop()
+        self.c.clearMemory()
+        self.scheduleTick()
+        return
+      }
       self.quickPollTask = Task { [weak self] in
         guard let self, !Task.isCancelled, self.latest == snapshot else { return }
+        self.quickPollTask = nil
+        defer { self.scheduleTick() }
+        guard AXIsProcessTrusted(), self.capture.hasScreenRecordingPermission(), self.c.config.isEnabled else {
+          self.tick()
+          return
+        }
+        if snapshot.hasKeyboardFocus { self.keyboard.start() } else { self.keyboard.stop() }
         await self.c.handleFocusUpdate(snapshot)
-        guard !Task.isCancelled, snapshot?.canSuggestInline == true,
-              AXIsProcessTrusted(), self.capture.hasScreenRecordingPermission(), self.c.config.isEnabled
-        else { return }
-        // Let focus and the editor settle before reading. Edits cancel this task.
-        let delay = self.c.canReuseTypingCandidates ? 70 : (snapshot?.draft == nil ? 175 : 300)
-        try? await Task.sleep(for: .milliseconds(delay))
-        guard !Task.isCancelled, self.latest == snapshot else { return }
+        guard !Task.isCancelled, snapshot.canSuggestInline, self.latest == snapshot else { return }
+        // AX notifications are already coalesced. Only network requests need a typing pause.
         await self.poll()
+      }
+    }
+    tracker.onTranscriptChange = { [weak self] in
+      guard let self, let snapshot = self.latest, snapshot.canSuggestInline, !self.c.isDetailsOpen,
+            self.c.config.conversation.automaticSuggestions || self.c.isGhostVisible else { return }
+      Task { [weak self] in
+        guard let self, self.latest == snapshot else { return }
+        if self.c.isGenerating { await self.c.checkIncomingWhileGenerating() }
+        if self.latest == snapshot { await self.poll(incomingHint: true) }
       }
     }
     tracker.onWindowMovedOrScrolled = { [weak self] in
       guard let self else { return }
       self.lastRenderResult = .hidden
       self.keyboard.update(self.c, enabled: false, ghostRendered: false, isGhostTruncated: false)
-      self.ghost.hide()
-    }
-
-    for notification in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
-      NotificationCenter.default.publisher(for: notification, object: details.panel).sink {
-        [weak self] _ in
-        guard let self else { return }
-        self.syncKeyboard()
-      }.store(in: &subscriptions)
+      self.overlay?.hide()
     }
 
     RuntimeDiagnostics.record("Startup", "Menu controller started")
@@ -170,9 +198,6 @@ private enum ConfigStore {
     if !AXIsProcessTrusted() || !capture.hasScreenRecordingPermission() {
       openSettings()
     }
-    timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.tick() }
-    }
   }
 
   // Keep the exact pixels and tap tokens paired while OCR rechecks the visible reply.
@@ -180,12 +205,12 @@ private enum ConfigStore {
   private var verifyingVisibleGhost: Bool {
     guard case .rendered = lastRenderResult else { return false }
     return c.isCapturing && !c.isGenerating && c.isGhostVisible && c.config.isEnabled &&
-      latest != nil && latest == c.activeSnapshot && !details.panel.isKeyWindow
+      latest != nil && latest == c.activeSnapshot && detailPanel?.panel.isKeyWindow != true
   }
 
   private func syncKeyboard() {
     if verifyingVisibleGhost { return }
-    let enabled = c.config.isEnabled && latest == c.activeSnapshot && !details.panel.isKeyWindow
+    let enabled = c.config.isEnabled && latest == c.activeSnapshot && detailPanel?.panel.isKeyWindow != true
     switch lastRenderResult {
     case .rendered(let truncated):
       keyboard.update(c, enabled: enabled, ghostRendered: true, isGhostTruncated: truncated)
@@ -196,24 +221,49 @@ private enum ConfigStore {
 
   private var tracking = false
   private var permissionState: [Bool] = []
-  private var nextPermissionCheck = Date.distantPast
 
-  private func poll() async {
+  private func applyPreferences() {
+    quickPollTask?.cancel()
+    latest = nil
+    lastRender = nil
+    lastRenderResult = .hidden
+    keyboard.stop()
+    overlay?.hide()
+    if tracking && c.config.isEnabled { tracker.recheckFocus() }
+    tick()
+  }
+
+  private func poll(incomingHint: Bool = false) async {
     guard let snapshot = latest, snapshot.canSuggestInline, !c.isBusy,
           c.config.conversation.automaticSuggestions || c.isGhostVisible, !c.isDetailsOpen else { return }
+    pollNumber &+= 1
+    let started = pollNumber
+    nextPoll = .distantFuture
+    await c.pollCaptureIfNeeded(incomingHint: incomingHint)
+    guard started == pollNumber, latest == snapshot, !Task.isCancelled else { return }
     nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
-    await c.pollCaptureIfNeeded()
-    if c.awaitingDebounce && latest == snapshot {
-      nextPoll = min(nextPoll, Date().addingTimeInterval(max(0.15, c.config.debounceSeconds)))
+    if c.awaitingDebounce {
+      nextPoll = min(nextPoll, max(Date().addingTimeInterval(0.01), c.nextRequestDate))
     }
+    scheduleTick()
+  }
+
+  private func scheduleTick() {
+    timer?.invalidate()
+    timer = nil
+    let waitingOnPermission = permissionState.contains(false)
+    guard waitingOnPermission || (tracking && latest != nil) else { return }
+    let canPoll = latest?.canSuggestInline == true && !c.isBusy && !c.isDetailsOpen &&
+      (c.config.conversation.automaticSuggestions || c.isGhostVisible)
+    let delay = canPoll ? min(1.5, max(0.01, nextPoll.timeIntervalSinceNow)) : 1.5
+    timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+      MainActor.assumeIsolated { self?.tick() }
+    }
+    timer?.tolerance = min(0.075, delay * 0.05)
   }
 
   private func tick() {
-    if Date() < nextPermissionCheck && tracking == c.config.isEnabled {
-      if tracking && latest != nil && Date() >= nextPoll { Task { await poll() } }
-      return
-    }
-    nextPermissionCheck = Date().addingTimeInterval(1.5)
+    defer { scheduleTick() }
     let ax = AXIsProcessTrusted()
     let sc = capture.hasScreenRecordingPermission()
     let shouldTrack = ax && sc && c.config.isEnabled
@@ -226,7 +276,8 @@ private enum ConfigStore {
         tracker.stop()
         latest = nil
         lastRender = nil
-        ghost.hide()
+        lastRenderResult = .hidden
+        overlay?.hide()
       }
     }
     if permissionState != [ax, sc] {
@@ -235,21 +286,30 @@ private enum ConfigStore {
       RuntimeDiagnostics.record("ScreenRecording", sc ? "Screen Recording granted" : "Enable Screen & System Audio Recording in System Settings.", issue: !sc)
     }
     c.setPermissionsRequired(accessibility: ax, screenRecording: sc)
-    guard ax, sc, c.config.isEnabled else {
+    guard shouldTrack, let snapshot = latest else {
       keyboard.stop()
       return
     }
-    keyboard.start()
-    Task {
-      if latest != c.activeSnapshot { await c.handleFocusUpdate(latest) }
-      if Date() >= nextPoll { await poll() }
+    if c.activeSnapshot == nil && quickPollTask == nil && !c.isBusy && !c.isDetailsOpen {
+      tracker.recheckFocus()
+      return
+    }
+    if snapshot.hasKeyboardFocus { keyboard.start() }
+    if Date() >= nextPoll && !c.isBusy && !c.isDetailsOpen {
+      Task { [weak self] in await self?.poll() }
     }
   }
 
   private func render() {
+    if nextPoll == .distantFuture && !c.isBusy && c.isGhostVisible && !c.isDetailsOpen {
+      nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
+      scheduleTick()
+    }
     if !verifyingVisibleGhost {
       if let snapshot = c.activeSnapshot, latest == snapshot, let text = c.activeGhostText {
         if lastRender?.text != text || lastRender?.snapshot != snapshot || lastRender?.image !== c.latestComposerPatch {
+          let ghost = overlay ?? GhostTextOverlayPanel()
+          overlay = ghost
           lastRenderResult = ghost.show(c, displays: tracker.currentDisplayDescriptors())
           if case .rendered = lastRenderResult { lastRender = (text, snapshot, c.latestComposerPatch) }
           else { lastRender = nil }
@@ -257,18 +317,19 @@ private enum ConfigStore {
       } else {
         lastRender = nil
         lastRenderResult = .hidden
-        ghost.hide()
+        overlay?.hide()
       }
     }
     syncKeyboard()
     if c.isDetailsOpen, let s = c.activeSnapshot {
-      details.show(at: s.windowFrameAX)
+      details().show(at: s.windowFrameAX)
     } else {
-      details.panel.orderOut(nil)
+      detailPanel?.panel.orderOut(nil)
     }
   }
 
   func menuNeedsUpdate(_ menu: NSMenu) {
+    tick()
     menu.removeAllItems()
     let status: String
     if corruptedConfigOnLaunch && !c.config.isEnabled {
@@ -288,6 +349,9 @@ private enum ConfigStore {
     menu.addItem(withTitle: codexBackend == nil ? "Simulation · " + status : status, action: nil, keyEquivalent: "")
     if let summary = c.contextSummary {
       menu.addItem(withTitle: summary.label, action: nil, keyEquivalent: "")
+      if c.personalMessageCount > 0 {
+        menu.addItem(withTitle: "Style samples · \(c.personalMessageCount)", action: nil, keyEquivalent: "")
+      }
     }
     if let issue = RuntimeDiagnostics.shared.lastIssue, c.activeSnapshot == nil {
       menu.addItem(withTitle: "Last diagnostic · " + issue, action: nil, keyEquivalent: "")
@@ -311,21 +375,10 @@ private enum ConfigStore {
 
   @objc func toggle() {
     c.config.isEnabled.toggle()
-    if !c.config.isEnabled {
-      latest = nil
-      lastRenderResult = .hidden
-      ghost.hide()
-      keyboard.update(c, enabled: false, ghostRendered: false, isGhostTruncated: false)
-    }
-    tick()
   }
 
   @objc func toggleContinuation() {
     c.config.conversation.continueWhileTyping.toggle()
-    tracker.clearCachedFocus()
-    latest = nil
-    keyboard.update(c, enabled: false, ghostRendered: false, isGhostTruncated: false)
-    ghost.hide()
   }
 
   @objc func showDetails() { Task { await c.handleKeyEvent(.keyD(modifiers: .option)) } }
@@ -337,7 +390,7 @@ private enum ConfigStore {
     latest = nil
     lastRenderResult = .hidden
     tracker.clearCachedFocus()
-    ghost.hide()
+    overlay?.hide()
     keyboard.update(c, enabled: false, ghostRendered: false, isGhostTruncated: false)
     c.clearMemory()
   }

@@ -6,6 +6,7 @@ import Carbon
 @MainActor final class AccessibilityTracker: NSObject {
   var onSnapshotChange: ((FocusedComposerSnapshot?) -> Void)?
   var onWindowMovedOrScrolled: (() -> Void)?
+  var onTranscriptChange: (() -> Void)?
 
   private let configProvider: () -> AutospeakConfig
   private let privacy = PrivacyGuard()
@@ -18,6 +19,11 @@ import Carbon
   private var observer: AXObserver?
   private var observedElement: AXUIElement?
   private var observedWindow: AXUIElement?
+  private var observedPID: pid_t?
+  private var observedTranscript: TranscriptWatch?
+  private var transcriptTask: Task<Void, Never>?
+  private var nextTranscriptCheck = Date.distantPast
+  private static let transcriptEvents = ["AXRowCountChanged", "AXLiveRegionChanged", "AXValueChanged", "AXCreated"]
   private var enhancedPID: pid_t?
   private var nextEnhanceRetryAt: Date = .distantPast
 
@@ -37,19 +43,38 @@ import Carbon
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(refresh), name: NSWorkspace.didActivateApplicationNotification,
       object: nil)
-    timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.refresh() }
-    }
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(deactivated(_:)), name: NSWorkspace.didDeactivateApplicationNotification,
+      object: nil)
     refresh()
   }
 
+  @objc private func deactivated(_ notification: Notification) {
+    // A delayed notification about the old app can follow the new activation.
+    if let old = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+       old.processIdentifier > 0, let pid = observedPID ?? previous?.processID, old.processIdentifier != pid { return }
+    timer?.invalidate()
+    timer = nil
+    scheduledRefresh?.cancel()
+    scheduledRefresh = nil
+    detach()
+    let hadFocus = previous != nil
+    clearCachedFocus()
+    if hadFocus { onSnapshotChange?(nil) }
+  }
+
   private func detach() {
+    transcriptTask?.cancel()
+    transcriptTask = nil
+    observedTranscript = nil
+    nextTranscriptCheck = .distantPast
     if let observer {
       CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
     }
     observer = nil
     observedElement = nil
     observedWindow = nil
+    observedPID = nil
   }
 
   func stop() {
@@ -71,11 +96,45 @@ import Carbon
     anchor = nil
   }
 
+  func recheckFocus() {
+    let hadFocus = previous != nil
+    clearCachedFocus()
+    if hadFocus { onSnapshotChange?(nil) }
+    refresh()
+  }
+
   func conversationAnchor(for snapshot: FocusedComposerSnapshot) -> ConversationAnchor? {
     guard let previous, previous.matchesComposer(snapshot), activeFocusToken == snapshot.focusToken,
           case .allow(let app) = privacy.evaluate(snapshot: snapshot, config: configProvider()),
           let anchor, anchor.app == app else { return nil }
     return ConversationAnchor(path: anchor.path, app: app, settings: configProvider().conversation)
+  }
+
+  func watchTranscript(_ watch: TranscriptWatch, for snapshot: FocusedComposerSnapshot) {
+    guard let observer, snapshot.processID == observedPID, snapshot.focusToken == activeFocusToken,
+          snapshot.matchesComposer(previous), observedTranscript?.element != watch.element else { return }
+    if let old = observedTranscript {
+      for event in Self.transcriptEvents {
+        AXObserverRemoveNotification(observer, old.element, event as CFString)
+      }
+    }
+    observedTranscript = watch
+    for event in Self.transcriptEvents {
+      AXObserverAddNotification(observer, watch.element, event as CFString, Unmanaged.passUnretained(self).toOpaque())
+    }
+  }
+
+  private func scheduleTranscriptCheck() {
+    guard transcriptTask == nil, let token = activeFocusToken else { return }
+    let delay = max(0.05, nextTranscriptCheck.timeIntervalSinceNow)
+    transcriptTask = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(delay))
+      guard !Task.isCancelled, let self else { return }
+      self.transcriptTask = nil
+      guard self.activeFocusToken == token else { return }
+      self.nextTranscriptCheck = Date().addingTimeInterval(0.4)
+      self.onTranscriptChange?()
+    }
   }
 
   /// Verifies that `snapshot` still maps to the exact focused `AXUIElement`, conversation metadata, geometry, and (optionally) exact draft state.
@@ -109,6 +168,21 @@ import Carbon
   static func element(_ object: CFTypeRef?) -> AXUIElement? {
     guard let object, CFGetTypeID(object) == AXUIElementGetTypeID() else { return nil }
     return (object as! AXUIElement)
+  }
+
+  private static func attributes(_ node: AXUIElement, _ names: [String]) -> [Any]? {
+    var result: CFArray?
+    guard AXUIElementCopyMultipleAttributeValues(node, names as CFArray, [], &result) == .success,
+          let values = result as? [Any], values.count == names.count else { return nil }
+    return values
+  }
+
+  private static func rect(_ object: CFTypeRef) -> CGRect? {
+    var rect = CGRect.zero
+    guard CFGetTypeID(object) == AXValueGetTypeID(),
+          AXValueGetValue(object as! AXValue, .cgRect, &rect),
+          rect.width > 0, rect.height > 0 else { return nil }
+    return rect
   }
 
   private func frame(_ e: AXUIElement) -> CGRect? {
@@ -176,15 +250,9 @@ import Carbon
     return number
   }
 
-  private func detectPrivateWindow(window: AXUIElement, windowTitle: String, url: String?) -> Bool {
+  private func detectPrivateWindow(metadata: [Any], url: String?) -> Bool {
     let privateMarkers = ["private browsing", "incognito", "inprivate", "private window"]
-    let candidates: [String] = [
-      windowTitle,
-      url ?? "",
-      Self.attr(window, "AXDescription") as? String ?? "",
-      Self.attr(window, "AXSubrole") as? String ?? "",
-      Self.attr(window, "AXIdentifier") as? String ?? ""
-    ]
+    let candidates = metadata.compactMap { $0 as? String } + [url ?? ""]
     let combined = candidates.joined(separator: " ").lowercased()
     return privateMarkers.contains(where: { combined.contains($0) })
   }
@@ -200,7 +268,8 @@ import Carbon
   private func resolveTopLevelDocument(
     from field: AXUIElement,
     window: AXUIElement,
-    windowBounds: CGRect
+    windowBounds: CGRect,
+    rejectMessageBubble: Bool = false
   ) -> (reachedWindow: Bool, url: String?, contentFrame: CGRect?, path: [AXUIElement]) {
     var webAreas: [(element: AXUIElement, url: String?)] = []
     var path: [AXUIElement] = []
@@ -209,9 +278,9 @@ import Carbon
     for _ in 0..<64 {
       guard let e = ancestor else { break }
       path.append(e)
-      var result: CFArray?
-      guard AXUIElementCopyMultipleAttributeValues(e, ["AXRole", "AXParent"] as CFArray, [], &result) == .success,
-            let values = result as? [Any], values.count == 2 else { break }
+      let keys = rejectMessageBubble ? ["AXRole", "AXParent", "AXIdentifier"] : ["AXRole", "AXParent"]
+      guard let values = Self.attributes(e, keys) else { break }
+      if rejectMessageBubble && values[2] as? String == "TranscriptCollectionView" { break }
       if values[0] as? String == "AXWebArea" {
         webAreas.append((e, Self.documentURL(e)))
       }
@@ -452,28 +521,33 @@ import Carbon
       }
     }
 
-    guard let focused = Self.element(Self.attr(root, "AXFocusedUIElement")),
-          let window = Self.element(Self.attr(root, "AXFocusedWindow")),
-          let bounds = frame(window)
+    guard let focus = Self.attributes(root, ["AXFocusedUIElement", "AXFocusedWindow"]),
+          let focused = Self.element(focus[0] as CFTypeRef),
+          let window = Self.element(focus[1] as CFTypeRef),
+          let metadata = Self.attributes(window, ["AXTitle", "AXDescription", "AXSubrole", "AXIdentifier", "AXFrame"]),
+          let bounds = Self.rect(metadata[4] as CFTypeRef) ?? frame(window)
     else {
       RuntimeDiagnostics.record("Focus", "Waiting for a visible composer")
       return nil
     }
 
-    let windowTitle = Self.attr(window, "AXTitle") as? String ?? ""
+    let windowTitle = metadata[0] as? String ?? ""
     let isBrowser = config.enabledBrowserBundleIDs.contains(where: { $0.lowercased() == id.lowercased() })
     var field = focused
-    var docResult = resolveTopLevelDocument(from: focused, window: window, windowBounds: bounds)
+    let isMessages = lowerID == "com.apple.mobilesms"
+    let isMessageEditor = isMessages && Self.attr(focused, "AXRole") as? String == "AXTextField"
+    var docResult = resolveTopLevelDocument(from: focused, window: window, windowBounds: bounds,
+                                           rejectMessageBubble: isMessageEditor)
     // Require a completed ancestry walk binding the focused field to the focused window.
     guard docResult.reachedWindow else {
       RuntimeDiagnostics.record("Focus", "Waiting for a verified chat window")
       return nil
     }
     let url = docResult.url
-    let isPrivate = detectPrivateWindow(window: window, windowTitle: windowTitle, url: url)
+    let isPrivate = detectPrivateWindow(metadata: metadata, url: url)
     guard privacy.isWindowMetadataAllowed(windowTitle: windowTitle, browserURL: url,
                                           isPrivateWindow: isPrivate, config: config) else { return nil }
-    if let preview = previewComposer(root: root, focused: focused, path: docResult.path,
+    if !isMessageEditor, let preview = previewComposer(root: root, focused: focused, path: docResult.path,
                                      url: url, bounds: docResult.contentFrame ?? bounds,
                                      bundleID: id, config: config) {
       let document = resolveTopLevelDocument(from: preview, window: window, windowBounds: bounds)
@@ -482,19 +556,20 @@ import Carbon
       field = preview
       docResult = document
     }
-    if lowerID == "com.apple.mobilesms", docResult.path.contains(where: {
+    if isMessages && !isMessageEditor, docResult.path.contains(where: {
       Self.attr($0, "AXIdentifier") as? String == "TranscriptCollectionView"
     }) { return nil }
-    guard let box = frame(field) else { return nil }
+    guard let info = Self.attributes(field, ["AXRole", "AXSubrole", "AXDescription", "AXTitle", "AXPlaceholderValue", "AXFrame"]),
+          let box = Self.rect(info[5] as CFTypeRef) ?? frame(field) else { return nil }
     let hasKeyboardFocus = CFEqual(field, focused)
 
     // Evaluate FULL eligibility BEFORE reading AXNumberOfCharacters or AXValue.
-    let role = Self.attr(field, "AXRole") as? String ?? ""
-    let subrole = Self.attr(field, "AXSubrole") as? String
-    let rawDescription = Self.attr(field, "AXDescription") as? String
-    let fieldTitle = Self.attr(field, "AXTitle") as? String
+    let role = info[0] as? String ?? ""
+    let subrole = info[1] as? String
+    let rawDescription = info[2] as? String
+    let fieldTitle = info[3] as? String
     let axDescription = [rawDescription, fieldTitle].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
-    let placeholder = Self.attr(field, "AXPlaceholderValue") as? String
+    let placeholder = info[4] as? String
     let secure =
       IsSecureEventInputEnabled() || role == "AXSecureTextField" || subrole == "AXSecureTextField"
     guard case .allow(let chatApp) = privacy.evaluateEligibility(
@@ -588,52 +663,73 @@ import Carbon
   private func scheduleRefresh() {
     guard scheduledRefresh == nil else { return }
     scheduledRefresh = Task { [weak self] in
-      try? await Task.sleep(for: .milliseconds(16))
+      try? await Task.sleep(for: .milliseconds(8))
       guard !Task.isCancelled, let self else { return }
       self.scheduledRefresh = nil
       self.refresh()
     }
   }
 
+  private func observe(pid: pid_t, field: AXUIElement?, window: AXUIElement?) {
+    guard observedPID != pid || observedElement != field || observedWindow != window else { return }
+    detach()
+    var newObserver: AXObserver?
+    guard pid > 0, AXObserverCreate(pid, { _, element, name, context in
+      guard let context else { return }
+      let tracker = Unmanaged<AccessibilityTracker>.fromOpaque(context).takeUnretainedValue()
+      MainActor.assumeIsolated {
+        if tracker.observedTranscript?.element == element || name as String == "AXCreated" {
+          tracker.scheduleTranscriptCheck()
+        } else {
+          tracker.scheduleRefresh()
+        }
+      }
+    }, &newObserver) == .success, let newObserver else { return }
+    observer = newObserver
+    observedPID = pid
+    observedElement = field
+    observedWindow = window
+    func watch(_ target: AXUIElement, _ names: [String]) {
+      for name in names {
+        AXObserverAddNotification(newObserver, target, name as CFString, Unmanaged.passUnretained(self).toOpaque())
+      }
+    }
+    watch(AXUIElementCreateApplication(pid), ["AXFocusedUIElementChanged", "AXFocusedWindowChanged"])
+    if let field { watch(field, ["AXValueChanged", "AXSelectedTextChanged", "AXMoved", "AXResized", "AXUIElementDestroyed"]) }
+    if let window { watch(window, ["AXMoved", "AXResized", "AXTitleChanged", "AXUIElementDestroyed"]) }
+    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(newObserver), .commonModes)
+  }
+
   @objc private func refresh() {
-    let result = read()
+    timer?.invalidate()
+    timer = nil
+    let foreground = NSWorkspace.shared.frontmostApplication
+    let supported = foreground?.bundleIdentifier.map { privacy.isSupportedBundle($0, config: configProvider()) } == true
+    let result = supported ? read() : nil
     if let (s, field, window, context) = result {
       anchor = context
       activeElement = field
       activeFocusToken = s.focusToken
-      if observedElement != field || observedWindow != window {
-        detach()
-        var newObserver: AXObserver?
-        if AXObserverCreate(
-          s.processID,
-          { _, _, _, context in
-            guard let context else { return }
-            let tracker = Unmanaged<AccessibilityTracker>.fromOpaque(context).takeUnretainedValue()
-            MainActor.assumeIsolated { tracker.scheduleRefresh() }
-          }, &newObserver) == .success, let newObserver
-        {
-          observer = newObserver
-          observedElement = field
-          observedWindow = window
-          for (target, names) in [
-            (AXUIElementCreateApplication(s.processID), ["AXFocusedUIElementChanged"]),
-            (field, ["AXValueChanged", "AXSelectedTextChanged", "AXMoved", "AXResized"]),
-            (window, ["AXMoved", "AXResized"]),
-          ] {
-            for name in names {
-              AXObserverAddNotification(
-                newObserver, target, name as CFString, Unmanaged.passUnretained(self).toOpaque())
-            }
-          }
-          CFRunLoopAddSource(
-            CFRunLoopGetMain(), AXObserverGetRunLoopSource(newObserver), .commonModes)
-        }
-      }
+      observe(pid: s.processID, field: field, window: window)
     } else {
-      detach()
+      // Stay subscribed to focus changes in an enabled app even on a non-chat tab.
+      // No timers, AX reads or event taps are needed in other applications.
+      if supported, let pid = foreground?.processIdentifier, pid > 0 {
+        observe(pid: pid, field: nil, window: nil)
+      } else {
+        detach()
+      }
       anchor = nil
       activeElement = nil
       activeFocusToken = nil
+    }
+    if supported {
+      // Some hosts omit AX notifications, especially during an Electron route transition.
+      let delay = observer == nil ? 0.25 : (result == nil ? 2.0 : 1.0)
+      timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+        MainActor.assumeIsolated { self?.refresh() }
+      }
+      timer?.tolerance = delay * 0.1
     }
     let next = result?.0
     if next?.matchesComposer(previous) == true { return }
