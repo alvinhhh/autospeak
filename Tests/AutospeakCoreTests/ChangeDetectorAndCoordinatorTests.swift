@@ -884,6 +884,60 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertTrue(chat.inserts.isEmpty)
     }
 
+    @MainActor func testFocusingDuringGenerationKeepsOneRequestAndVerifiesTheNewField() async throws {
+        for changed in [false, true] {
+            let chat = ChatFixture()
+            let fixture = ChatMessage("where would you go on vacation?", author: .other, id: "1")
+            chat.page = .init(messages: [fixture])
+            let c = AutospeakCoordinator(config: .init(debounceSeconds: 0), backend: chat, capturer: chat, inserter: chat)
+            let focus = UUID()
+            let preview = draftSnapshot(nil, id: focus, focused: false)
+            let field = draftSnapshot(nil, id: focus)
+            var live = preview
+            c.focusRevalidator = { live }
+            let start = AsyncStream<Void>.makeStream()
+            chat.onRequest = { start.continuation.yield(()) }
+            await c.handleFocusUpdate(preview)
+            let pending = Task { await c.pollCaptureIfNeeded() }
+            for await _ in start.stream { break }
+            live = field
+            await c.handleFocusUpdate(field)
+            await c.pollCaptureIfNeeded()
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertTrue(c.isGenerating)
+            if changed { chat.page = .init(messages: [fixture, .init("already sent", author: .me)]) }
+            chat.onRequest = nil
+            chat.suspended?.resume()
+            await pending.value
+            XCTAssertEqual(chat.requests.count, 1)
+            XCTAssertEqual(c.activeDisplayedToken?.focusToken, changed ? nil : focus)
+            XCTAssertEqual(chat.captures, [false, false])
+            XCTAssertTrue(chat.inserts.isEmpty)
+        }
+    }
+
+    @MainActor func testFocusingDuringEmptyEditorDelayDoesNotRestartTheTimer() async {
+        let time = OSAllocatedUnfairLock(initialState: Date())
+        let chat = ChatFixture()
+        chat.page = .init(messages: [.init("where do you want to go on vacation?", author: .other)])
+        var config = AutospeakConfig(debounceSeconds: 2)
+        config.conversation.emptyEditorDelay = 0.4
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat,
+                                     clock: { time.withLock { $0 } })
+        let focus = UUID()
+        await c.handleFocusUpdate(draftSnapshot(nil, id: focus, focused: false))
+        await c.pollCaptureIfNeeded()
+        XCTAssertTrue(c.awaitingDebounce)
+        time.withLock { $0.addTimeInterval(0.3) }
+        await c.handleFocusUpdate(draftSnapshot(nil, id: focus))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 0)
+        time.withLock { $0.addTimeInterval(0.11) }
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 1)
+        XCTAssertEqual(c.activeDisplayedToken?.focusToken, focus)
+    }
+
     @MainActor func testFocusingPreviewKeepsOnlyAnUnchangedReplyAndRechecksBeforeTab() async throws {
         for changed in [false, true] {
             let chat = ChatFixture()

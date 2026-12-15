@@ -455,6 +455,16 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
     public var attachScreenshotForDetails: Bool
     public var codexExecutablePath: String?
     public var codexModel: String?
+    // Never silently carry a paid speed choice over to another model.
+    private var inlineSpeeds: [String: CodexSpeed]?
+    public var inlineSpeed: CodexSpeed {
+        get { inlineSpeeds?[codexModel ?? ""] ?? .standard }
+        set {
+            var selected = inlineSpeeds ?? [:]
+            selected[codexModel ?? ""] = newValue == .standard ? nil : newValue
+            inlineSpeeds = selected.isEmpty ? nil : selected
+        }
+    }
     public var codexTimeoutSeconds: TimeInterval
     public var maxGhostTextCharacters: Int
     // An absent key in pre-history preferences preserves all existing app and privacy settings.

@@ -1,10 +1,25 @@
 import Foundation
 
+public enum CodexSpeed: String, Codable, CaseIterable, Sendable {
+    case standard
+    case fast = "priority"
+    case ultrafast
+
+    public var title: String {
+        switch self {
+        case .standard: "Standard"
+        case .fast: "Fast"
+        case .ultrafast: "Ultrafast"
+        }
+    }
+}
+
 /// Use the models advertised by the same local Codex installation as the request runner.
 /// Absence of the cache leaves the CLI default and manual model IDs available.
 public struct CodexModel: Identifiable, Equatable, Sendable {
     public let id: String
     public let name: String
+    public let speeds: [CodexSpeed]
 
     public static func isValidID(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.count <= 128 && !value.hasPrefix("-") &&
@@ -34,7 +49,9 @@ public struct CodexModel: Identifiable, Equatable, Sendable {
             guard row["visibility"] as? String == "list",
                   let id = row["slug"] as? String, isValidID(id), seen.insert(id).inserted else { return nil }
             let name = PromptSanitizer.sanitizeSingleLinePreserveEmoji(row["display_name"] as? String ?? id)
-            return .init(id: id, name: name.isEmpty || name.count > 80 ? id : name)
+            let tiers = (row["service_tiers"] as? [[String: Any]])?.compactMap { $0["id"] as? String } ?? []
+            return .init(id: id, name: name.isEmpty || name.count > 80 ? id : name,
+                         speeds: CodexSpeed.allCases.filter { $0 == .standard || tiers.contains($0.rawValue) })
         }
     }
 }

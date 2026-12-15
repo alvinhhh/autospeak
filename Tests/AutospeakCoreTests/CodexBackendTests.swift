@@ -18,6 +18,93 @@ final class CodexBackendTests: XCTestCase {
         SuggestionRequest(generationID: 1, app: .discord, windowTitle: "", ocrTranscript: "nerfed secret", mode: mode, userSteeringPrompt: "what is nerfed?", screenshotPNGData: image)
     }
 
+    func testSpeedIsOptInPerModelAndOnlyForInlineReplies() async throws {
+        var preferences = config
+        let saved = try JSONEncoder().encode(preferences)
+        XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("inlineSpeeds"))
+        XCTAssertEqual(try JSONDecoder().decode(AutospeakConfig.self, from: saved).inlineSpeed, .standard)
+        preferences.codexModel = "first-model"
+        preferences.inlineSpeed = .fast
+        preferences.codexModel = "second-model"
+        XCTAssertEqual(preferences.inlineSpeed, .standard)
+        preferences.inlineSpeed = .ultrafast
+        preferences = try JSONDecoder().decode(AutospeakConfig.self, from: JSONEncoder().encode(preferences))
+        for (name, speed) in [("second-model", CodexSpeed.ultrafast), ("first-model", .fast), ("third-model", .standard)] {
+            preferences.codexModel = name
+            XCTAssertEqual(preferences.inlineSpeed, speed)
+            for mode: SuggestionRequestMode in [.ambientGhost, .moreDetails, .steerOrAsk] {
+                let runner = FixtureRunner { args, stdin, dir in
+                    let inline = mode == .ambientGhost
+                    let selected = args.filter { $0.hasPrefix("service_tier=") }
+                    XCTAssertEqual(selected, inline && speed != .standard ? ["service_tier=\"\(speed.rawValue)\""] : [])
+                    XCTAssertEqual(args.contains(#"model_instructions_file="inline.txt""#), inline)
+                    if inline {
+                        let url = dir.appendingPathComponent("inline.txt")
+                        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int, 0o600)
+                        XCTAssertFalse(try String(contentsOf: url, encoding: .utf8).contains("nerfed secret"))
+                    }
+                    XCTAssertTrue(String(decoding: stdin, as: UTF8.self).contains("nerfed secret"))
+                    let output = inline ? #"{"suggestions":["hey\nthere","a","b"]}"# :
+                        #"{"suggestions":[{"text":"hi","tone":"warm"}],"terms":[],"topicSummary":"","answerToUserQuestion":null}"#
+                    try Data(output.utf8).write(to: dir.appendingPathComponent("out.json"))
+                    return (0, "")
+                }
+                let result = try await CodexBackend(config: preferences, runner: runner).generateSuggestions(for: request(mode: mode))
+                XCTAssertEqual(result.suggestions.first?.text, mode == .ambientGhost ? "hey there" : "hi")
+            }
+        }
+        preferences.codexModel = "first-model"
+        preferences.inlineSpeed = .standard
+        preferences.codexModel = "second-model"
+        XCTAssertEqual(preferences.inlineSpeed, .ultrafast)
+    }
+
+    func testOnlyOneSuccessfulCompleteJSONTurnCanBeDisplayed() throws {
+        let start = #"{"type":"turn.started"}"# + "\n"
+        let item = #"{"type":"item.completed","item":{"type":"agent_message","text":"{\"suggestions\":[\"hi 🎈\"]}"}}"# + "\n"
+        let done = #"{"type":"turn.completed"}"# + "\n"
+        var reader = CodexTurnEvents()
+        for byte in (start + item + String(done.dropLast())).utf8 {
+            XCTAssertNil(reader.append([byte][...]))
+        }
+        let bytes = try XCTUnwrap(reader.append([10][...]))
+        XCTAssertNil(reader.append(Array((start + item + done).utf8)[...]))
+        let decoded = try CodexBackend.validatedResponse(bytes, request: request(mode: .ambientGhost), config: config)
+        XCTAssertEqual(decoded.suggestions.map(\.text), ["hi 🎈"])
+        XCTAssertThrowsError(try CodexBackend.validatedResponse(bytes, request: request(), config: config))
+        let rejected = [done, item + done, start + item + item + done,
+                        start + item + "{\"type\":\"turn.failed\"}\n" + done,
+                        start + "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\"}}\n" + item + done,
+                        start + "not an event\n" + item + done, start + String(repeating: " ", count: 262_145) + item + done]
+        for stream in rejected {
+            var reader = CodexTurnEvents()
+            XCTAssertNil(reader.append(Array(stream.utf8)[...]))
+        }
+        for bad in [#"{"suggestions":[]}"#, #"{"suggestions":["a",0]}"#, #"{"suggestions":["hello"],"extra":true}"#] {
+            XCTAssertThrowsError(try CodexBackend.validatedResponse(Data(bad.utf8), request: request(mode: .ambientGhost), config: config))
+        }
+    }
+
+    func testEventReaderDeliversBeforeChildExitAndLeavesStderrSeparate() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let receipt = root.appendingPathComponent("ack")
+        let runner = FoundationCodexProcessRunner { data in try? data.write(to: receipt) }
+        let script = #"""
+        echo '{"type":"turn.failed"}' >&2
+        echo '{"type":"turn.started"}'
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+        echo '{"type":"turn.completed"}'
+        while [ ! -e ack ]; do /bin/sleep 0.02; done
+        """#
+        let exit = try await runner.run(executable: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script],
+                                        stdin: Data(), directory: root, timeout: 3)
+        XCTAssertEqual(exit.status, 0)
+        XCTAssertTrue(exit.stderr.contains("turn.failed"))
+        XCTAssertEqual(try Data(contentsOf: receipt), Data("ok".utf8))
+    }
+
     func testChosenModelIsPassedAsOneArgumentAndInvalidIDDoesNotRun() async throws {
         var preferences = config
         preferences.codexModel = "example/fast-v2"

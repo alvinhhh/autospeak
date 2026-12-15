@@ -201,10 +201,13 @@ final class ConversationHistoryTests: XCTestCase {
     }
 
     func testAvailableModelsFilterHiddenMalformedAndDuplicateIDs() {
-        let cache = Data(#"{"models":[{"visibility":"list","slug":"chat-sol","display_name":"Sol"},{"visibility":"hide","slug":"internal"},{"visibility":"list","slug":"--switch"},{"visibility":"list","slug":"chat-sol"},{"visibility":"list","slug":"chat-astra"}]}"#.utf8)
+        let cache = Data(#"{"models":[{"visibility":"list","slug":"chat-sol","display_name":"Sol","service_tiers":[{"id":"priority"}]},{"visibility":"hide","slug":"internal"},{"visibility":"list","slug":"--switch"},{"visibility":"list","slug":"chat-sol"},{"visibility":"list","slug":"chat-astra"}]}"#.utf8)
         let models = CodexModel.parse(cache)
         XCTAssertEqual(models.map(\.id), ["chat-sol", "chat-astra"])
         XCTAssertEqual(models.map(\.name), ["Sol", "chat-astra"])
+        XCTAssertEqual(models.map(\.speeds), [[.standard, .fast], [.standard]])
+        let tiers = Data(#"{"models":[{"visibility":"list","slug":"two-speeds","service_tiers":[{"id":"ultrafast"},{"id":"priority"},{"id":"unused"}]}]}"#.utf8)
+        XCTAssertEqual(CodexModel.parse(tiers).first?.speeds, [.standard, .fast, .ultrafast])
         XCTAssertTrue(CodexModel.parse(Data()).isEmpty)
         for value in ["", "with space", "-m", "a\nb", "a\"b", String(repeating: "A", count: 150)] {
             XCTAssertFalse(CodexModel.isValidID(value))

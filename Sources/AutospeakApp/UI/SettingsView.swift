@@ -83,12 +83,25 @@ struct SettingsView: View {
               .foregroundStyle(.secondary).font(.caption)
           }
         }
+        let speeds = models.first { $0.id == c.config.codexModel }?.speeds ?? [.standard, .fast]
+        Picker("Inline speed", selection: $c.config.inlineSpeed) {
+          ForEach(speeds, id: \.self) { speed in Text(speed.title).tag(speed) }
+          if !speeds.contains(c.config.inlineSpeed) {
+            Text("\(c.config.inlineSpeed.title) (unavailable)").tag(c.config.inlineSpeed)
+          }
+        }
+        .pickerStyle(.segmented)
+        .disabled(speeds.count == 1 && c.config.inlineSpeed == .standard)
+        Text(speeds.count == 1
+             ? "Only Standard is available for this model."
+             : "Faster speeds use more of your plan allowance. More Details stays on Standard.")
+          .font(.caption).foregroundStyle(.secondary)
         Picker("Reply style", selection: $c.config.personaStyle) {
           ForEach(ReplyPersonaStyle.allCases, id: \.self) { Text($0.displayName).tag($0) }
         }
         Toggle("Match my messages", isOn: $c.config.conversation.matchMyStyle)
         if c.config.conversation.matchMyStyle {
-          Text("Learns phrasing and punctuation from your messages. Replies target the latest post from someone else.")
+          Text("Uses your messages for style. After you send, replies pause until someone else posts.")
             .font(.caption).foregroundStyle(.secondary)
         }
         if c.config.personaStyle == .custom {

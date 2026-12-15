@@ -270,6 +270,13 @@ import Foundation
         }
         let old = activeSnapshot
         if old == snapshot && activeApp == app { return }
+        if snapshot.focusesPreview(old), !isDetailsOpen, !isCapturing, isGenerating || awaitingDebounce {
+            // Focusing the selected, empty chat doesn't change the model input.
+            // Require a fresh page check in the newly focused field before display.
+            activeSnapshot = snapshot
+            verifyCurrentPage = nil
+            return
+        }
         if canKeepPreview(whenFocusing: snapshot) {
             // Verify the messages before the preview can acquire a Tab token.
             // The existing pixels can remain while the read is in flight.
@@ -501,6 +508,7 @@ import Foundation
         force: Bool,
         prompt: String?
     ) async {
+        var snapshot = snapshot
         let requireInlineTarget = (mode == .ambientGhost)
         var generation = detector.generationID
         var dispatchedHash: String?
@@ -673,6 +681,9 @@ import Foundation
             let response = try await backend.generateSuggestions(for: request)
             let bundle = snapshot.draft.map { DraftCompletion.continuations(response, after: $0) } ?? response
             guard generation == detector.generationID, !Task.isCancelled else { return }
+            if requireInlineTarget, let focused = activeSnapshot, focused.focusesPreview(snapshot) {
+                snapshot = focused
+            }
             guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
                 clearMemory()
                 return
