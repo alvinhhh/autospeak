@@ -37,7 +37,7 @@ private enum ConfigStore {
     detailPanel = panel
     for notification in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
       NotificationCenter.default.publisher(for: notification, object: panel.panel).sink { [weak self] _ in
-        self?.syncKeyboard()
+        self?.renderInline()
       }.store(in: &subscriptions)
     }
     return panel
@@ -72,7 +72,7 @@ private enum ConfigStore {
   private var quickPollTask: Task<Void, Never>?
   private var nextPoll = Date.distantPast
   private var pollNumber: UInt64 = 0
-  private var lastRender: (text: String, snapshot: FocusedComposerSnapshot, image: CGImage?)?
+  private var lastRender: (text: String, snapshot: FocusedComposerSnapshot, image: CGImage?, tabHint: Bool)?
 
   init(mock: MockSuggestionBackend? = nil, requestPermissionsOnLaunch: Bool = false) {
     Task.detached(priority: .utility) { CodexBackend.reapStaleTempDirectories() }
@@ -311,14 +311,25 @@ private enum ConfigStore {
       nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
       scheduleTick()
     }
+    renderInline()
+    if c.isDetailsOpen, let s = c.activeSnapshot {
+      details().show(at: s.windowFrameAX)
+    } else {
+      detailPanel?.panel.orderOut(nil)
+    }
+  }
+
+  private func renderInline() {
     if !verifyingVisibleGhost {
       if let snapshot = c.activeSnapshot, latest == snapshot, let text = c.activeGhostText {
-        if lastRender?.text != text || lastRender?.snapshot != snapshot || lastRender?.image !== c.latestComposerPatch {
+        let tabHint = detailPanel?.panel.isKeyWindow != true && keyboard.canHandleShortcuts(for: snapshot)
+        if lastRender?.text != text || lastRender?.snapshot != snapshot ||
+            lastRender?.image !== c.latestComposerPatch || lastRender?.tabHint != tabHint {
           let ghost = overlay ?? GhostTextOverlayPanel()
           overlay = ghost
           capture.onFirstComposerCapture = nil
-          lastRenderResult = ghost.show(c, displays: tracker.currentDisplayDescriptors())
-          if case .rendered = lastRenderResult { lastRender = (text, snapshot, c.latestComposerPatch) }
+          lastRenderResult = ghost.show(c, displays: tracker.currentDisplayDescriptors(), tabHintEnabled: tabHint)
+          if case .rendered = lastRenderResult { lastRender = (text, snapshot, c.latestComposerPatch, tabHint) }
           else { lastRender = nil }
         }
       } else {
@@ -328,11 +339,6 @@ private enum ConfigStore {
       }
     }
     syncKeyboard()
-    if c.isDetailsOpen, let s = c.activeSnapshot {
-      details().show(at: s.windowFrameAX)
-    } else {
-      detailPanel?.panel.orderOut(nil)
-    }
   }
 
   func menuNeedsUpdate(_ menu: NSMenu) {

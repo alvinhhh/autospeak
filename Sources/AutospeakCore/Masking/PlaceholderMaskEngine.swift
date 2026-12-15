@@ -6,11 +6,13 @@ public struct RenderedGhostOverlay: Sendable {
     public let image: CGImage
     public let wasTruncated: Bool
     public let didDrawText: Bool
+    public let tabHintFrame: CGRect?
 
-    public init(image: CGImage, wasTruncated: Bool, didDrawText: Bool) {
+    public init(image: CGImage, wasTruncated: Bool, didDrawText: Bool, tabHintFrame: CGRect? = nil) {
         self.image = image
         self.wasTruncated = wasTruncated
         self.didDrawText = didDrawText
+        self.tabHintFrame = tabHintFrame
     }
 }
 
@@ -87,7 +89,8 @@ public struct PlaceholderMaskEngine: Sendable {
 
     /// Measure the visible placeholder against each scanline's clean background.
     /// AX supplies the editable area in these apps, with the surrounding buttons outside it.
-    private func measureInk(_ image: CGContext, box: CGRect, left: CGFloat, background: RGBA8Color) -> PlaceholderInk? {
+    private func measureInk(_ image: CGContext, box: CGRect, left: CGFloat, background: RGBA8Color,
+                            lineHeight: CGFloat) -> PlaceholderInk? {
         guard image.width >= 40, image.height >= 10, image.height <= 512 else { return nil }
         let ctx = image
         let sx = CGFloat(image.width) / box.width, sy = CGFloat(image.height) / box.height
@@ -96,10 +99,18 @@ public struct PlaceholderMaskEngine: Sendable {
         let end = min(image.width - 1, Int(ceil(500 * sx)))
         guard end > x0 else { return nil }
         var minX = end, maxX = x0, minY = image.height, maxY = 0
-        var ink: [(Int, RGBA8Color)] = []
+        // The channel name can contain emoji and taller glyphs. Estimate color
+        // from the leading placeholder word, away from the blinking caret.
+        let colorStart = x0 + Int(ceil(2 * sx))
+        let colorEnd = x0 + Int(ceil(48 * sx))
+        var counts = [Int](repeating: 0, count: 256)
+        var offsets = [Int](repeating: 0, count: 256)
+        var samples = 0
         let sign = background.relativeLuminance < 0.5 ? 1 : -1
         let bytes = ctx.data!.assumingMemoryBound(to: UInt8.self)
-        let margin = max(0, (image.height - Int(32 * sy)) / 2)
+        // A glass field can have a bright border at the ends of every row.
+        // Only search for ink in the vertical band the text can occupy.
+        let margin = max(0, (image.height - Int(ceil(lineHeight * sy))) / 2)
         for y in margin..<(image.height - margin) {
             let base = rowColor(ctx, y: y, xs: sample)
             for x in x0..<end {
@@ -108,13 +119,23 @@ public struct PlaceholderMaskEngine: Sendable {
                 guard delta >= 6 else { continue }
                 minX = min(x, minX); maxX = max(x, maxX)
                 minY = min(y, minY); maxY = max(y, maxY)
-                if ink.count < 8192 { ink.append((delta, RGBA8Color(r: p[0], g: p[1], b: p[2], a: 255))) }
+                if x >= colorStart && x < colorEnd {
+                    samples += 1
+                    counts[delta] += 1
+                    offsets[delta] = y * ctx.bytesPerRow + x * 4
+                }
             }
         }
-        guard ink.count >= 16, CGFloat(minX - x0) / sx <= 10, maxX - minX > 8,
+        guard samples >= 16, CGFloat(minX - x0) / sx <= 10, maxX - minX > 8,
               CGFloat(maxY - minY + 1) / sy < 30 else { return nil }
-        let colors = ink.sorted { $0.0 < $1.0 }
-        let color = colors[colors.count * 9 / 10].1
+        var target = samples * 9 / 10
+        var index = 0
+        while index < 255 && target >= counts[index] {
+            target -= counts[index]
+            index += 1
+        }
+        let pixel = bytes + offsets[index]
+        let color = RGBA8Color(r: pixel[0], g: pixel[1], b: pixel[2])
         let bounds = CGRect(x: CGFloat(minX) / sx, y: box.height - CGFloat(maxY + 1) / sy,
                             width: CGFloat(maxX + 1 - minX) / sx, height: CGFloat(maxY + 1 - minY) / sy)
         return PlaceholderInk(bounds: bounds, color: color)
@@ -125,7 +146,9 @@ public struct PlaceholderMaskEngine: Sendable {
         app: SupportedChatApp,
         profile: ComposerVisualProfile? = nil,
         displays: [DisplayDescriptor],
-        composerPatchImage: CGImage? = nil
+        composerPatchImage: CGImage? = nil,
+        tabHintEnabled: Bool = true,
+        reusingPlaceholder reference: GhostOverlayRenderPlan? = nil
     ) throws -> GhostOverlayRenderPlan {
         let p = profile ?? .defaultProfile(for: app)
         let box = snapshot.inputFrameAX
@@ -146,11 +169,18 @@ public struct PlaceholderMaskEngine: Sendable {
         var left = min(box.width / 3, max(0, p.leadingTextInset))
         var right = box.width - min(max(0, p.trailingIconInset), box.width * 0.75)
         if compact || continuing {
-            left = app == .messages ? 5 : 1 / display.scaleFactor
+            // Discord's insertion bar is one point wide, even when AX has no
+            // range for the empty field. Keep both Retina pixels transparent.
+            switch app {
+            case .messages: left = 5
+            case .discord: left = 1
+            default: left = 1 / display.scaleFactor
+            }
             right = box.width - 2
-            if !continuing, let caret = snapshot.caretFrameAX, caret.width > 0,
-               box.contains(caret) {
-                left = max(left, caret.maxX - box.minX + 1 / display.scaleFactor)
+            if !continuing, let caret = snapshot.caretFrameAX, box.insetBy(dx: -1, dy: -1).contains(caret) {
+                // Messages reports a zero-width position for a two-point insertion bar.
+                let clearance: CGFloat = app == .messages && caret.width == 0 ? 1.5 : 1 / display.scaleFactor
+                left = max(left, ceil((caret.maxX - box.minX + clearance) * display.scaleFactor) / display.scaleFactor)
             }
         }
         if continuing, let caret = snapshot.caretFrameAX {
@@ -173,7 +203,32 @@ public struct PlaceholderMaskEngine: Sendable {
         var fontSize = max(1, p.fontSize)
         var baseline: CGFloat?
         var nativeColor: RGBA8Color?
-        if let image = composerPatchImage {
+        if compact {
+            switch app {
+            case .messages: fontSize = min(19, max(11, box.height * 0.405))
+            case .instagram: fontSize = min(20, max(10, box.height * 0.82))
+            case .discord:
+                // A 56 pt field holds a 16 pt line. When opening an existing
+                // wrapped draft, the bottom padding and final caret still give
+                // us the single-line height. Ignore small baseline offsets.
+                var lineBox = box.height
+                if continuing, let caret = snapshot.caretFrameAX,
+                   caret.midY - box.midY > caret.height / 4 {
+                    lineBox = 2 * (box.maxY - caret.midY)
+                }
+                fontSize = min(22, max(12, (lineBox * 16 / 56 * 2).rounded() / 2))
+            default: break
+            }
+        }
+        if continuing, let reference, reference.app == app,
+           reference.scaleFactor == display.scaleFactor, !reference.maskRectLocal.isEmpty,
+           reference.fontSize.isFinite, (1...256).contains(reference.fontSize) {
+            // A wrapped draft may have a taller field. Only the current caret
+            // controls placement. No part of the previous mask is drawn.
+            color = reference.sampledBackgroundColor
+            fontSize = reference.fontSize
+            nativeColor = reference.ghostTextColor
+        } else if let image = composerPatchImage {
             let sx = CGFloat(image.width) / box.width
             let sy = CGFloat(image.height) / box.height
             let start = min(left + text.width * 0.8, max(mask.maxX, left + text.width * 0.55))
@@ -183,24 +238,19 @@ public struct PlaceholderMaskEngine: Sendable {
             )
             let sampled = try pixels(image)
             (color, strategy) = try sampleInteriorBackground(sampled, in: region)
-            if compact {
-                switch app {
-                case .messages: fontSize = min(19, max(11, box.height * 0.405))
-                case .instagram: fontSize = min(20, max(10, box.height * 0.82))
-                case .discord: fontSize = min(22, max(12, box.height * 0.285))
-                default: break
-                }
-                if !continuing, let ink = measureInk(sampled, box: box, left: left, background: color) {
-                    let pixel = 1 / display.scaleFactor
-                    let end = min(right, ink.bounds.maxX + 2)
-                    mask = CGRect(x: left, y: max(0, ink.bounds.minY - pixel),
-                                  width: end - left, height: ink.bounds.height + 2 * pixel)
+            if compact, !continuing, let ink = measureInk(sampled, box: box, left: left, background: color,
+                                                         lineHeight: min(32, fontSize * 1.4)) {
+                let pixel = 1 / display.scaleFactor
+                let end = min(right, ink.bounds.maxX + 2)
+                mask = CGRect(x: left, y: max(0, ink.bounds.minY - pixel),
+                              width: end - left, height: ink.bounds.height + 2 * pixel)
+                if app == .instagram {
                     let measured = (ink.bounds.height / 0.94 * 2).rounded() / 2
                     fontSize = min(fontSize * 1.1, max(fontSize * 0.9, measured))
                     baseline = ((ink.bounds.maxY - fontSize * 0.72) * display.scaleFactor).rounded() / display.scaleFactor
-                    nativeColor = ink.color
-                    if app == .messages { strategy = .verticalGradientClone }
                 }
+                nativeColor = ink.color
+                if app == .messages { strategy = .verticalGradientClone }
             }
         }
         if continuing, let caret = snapshot.caretFrameAX {
@@ -209,8 +259,20 @@ public struct PlaceholderMaskEngine: Sendable {
             let height = min(box.height, max(caret.height, fontSize + 5))
             text.origin.y = max(0, min(box.height - height, center - height * 0.5))
             text.size.height = height
+        } else if compact && app == .messages && text.width >= 2 {
+            // Keep a pixel between the wider insertion bar and the first glyph
+            // without moving the mask away from the original placeholder.
+            let gap = min(1, 1 / display.scaleFactor)
+            text.origin.x += gap
+            text.size.width -= gap
+        }
+        if app == .discord {
+            baseline = ((text.midY - fontSize * 5.5 / 16) * display.scaleFactor).rounded() / display.scaleFactor
+        } else if compact, app == .messages {
+            baseline = ((text.midY - fontSize * 0.36) * display.scaleFactor).rounded() / display.scaleFactor
         }
         let gray: UInt8 = color.relativeLuminance < 0.5 ? 225 : 48
+        let blue = app == .discord && gray == 225 ? UInt8(242) : gray
         return GhostOverlayRenderPlan(
             overlayFrameAppKit: CoordinateConverter.axToAppKit(rect: box, primaryHeight: primary.appKitFrame.height),
             textRectLocal: text,
@@ -218,10 +280,12 @@ public struct PlaceholderMaskEngine: Sendable {
             scaleFactor: display.scaleFactor,
             strategy: strategy,
             sampledBackgroundColor: color,
-            ghostTextColor: nativeColor ?? RGBA8Color(r: gray, g: gray, b: gray, a: UInt8((255 * min(1, max(0, p.ghostTextAlpha))).rounded())),
+            ghostTextColor: nativeColor ?? RGBA8Color(r: gray, g: gray, b: blue, a: UInt8((255 * min(1, max(0, p.ghostTextAlpha))).rounded())),
             fontSize: fontSize,
             featherWidth: compact ? 0 : max(0, p.featherWidth),
-            baseline: baseline
+            baseline: baseline,
+            app: app,
+            showsTabHint: tabHintEnabled && snapshot.hasKeyboardFocus
         )
     }
 
@@ -271,13 +335,16 @@ public struct PlaceholderMaskEngine: Sendable {
 
         if !mask.isNull && CoordinateConverter.usable(mask) {
             if plan.strategy == .verticalGradientClone, let image = composerPatchImage, image.width > 0, image.height > 0 {
-                let source = try pixels(image)
                 let ratio = CGFloat(image.width) / size.width
                 let stop = min(image.width, max(1, Int(floor(rect.maxX * ratio))))
                 let start = max(0, min(Int(ceil(mask.maxX * ratio)), stop - min(stop, 20)))
                 let end = min(stop, start + 20)
                 if start < end {
-                    let xs = start..<end
+                    // A vertical gradient needs just one clean strip. Avoid
+                    // converting the whole textbox into a second RGBA bitmap.
+                    let source = try bitmap(end - start, image.height)
+                    source.draw(image, in: CGRect(x: -start, y: 0, width: image.width, height: image.height))
+                    let xs = 0..<source.width
                     let bytes = ctx.data!.assumingMemoryBound(to: UInt8.self)
                     let xStart = max(0, min(w, Int(floor(mask.minX * sx))))
                     let xEnd = max(0, min(w, Int(ceil(mask.maxX * sx))))
@@ -318,7 +385,7 @@ public struct PlaceholderMaskEngine: Sendable {
 
         ctx.clip(to: rect)
         let attrs: [NSAttributedString.Key: Any] = [
-            .init(kCTFontAttributeName as String): CTFontCreateUIFontForLanguage(.system, plan.fontSize, nil)!,
+            .init(kCTFontAttributeName as String): ComposerTypography.font(for: plan),
             .init(kCTForegroundColorAttributeName as String): plan.ghostTextColor.cgColor
         ]
         func makeLine(_ string: String) -> CTLine {
@@ -327,6 +394,7 @@ public struct PlaceholderMaskEngine: Sendable {
         let clean = DraftCompletion.cleanInsertion(ghostText, continuing: mask.isNull)
         var wasTruncated = false
         var didDrawText = false
+        var tabHintFrame: CGRect?
         if !clean.isEmpty {
             let full = makeLine(clean)
             let fullWidth = CTLineGetTypographicBounds(full, nil, nil, nil)
@@ -340,13 +408,31 @@ public struct PlaceholderMaskEngine: Sendable {
                 _ = CTLineGetTypographicBounds(visible, &ascent, &descent, nil)
                 let baseline = plan.baseline.flatMap { $0.isFinite && $0 > rect.minY && $0 < rect.maxY ? $0 : nil }
                     ?? rect.midY - (ascent - descent) / 2
-                ctx.textPosition = CGPoint(x: rect.minX, y: (baseline * sy).rounded() / sy)
+                var origin = rect.minX
+                // Spend one pixel of the leading side bearing, when available,
+                // to line up with the placeholder without clipping the glyph.
+                if plan.app == .discord, !mask.isNull, rect.minX == 1, sx >= 2,
+                   CTLineGetBoundsWithOptions(visible, .useGlyphPathBounds).minX >= 1 / sx {
+                    origin -= 1 / sx
+                }
+                ctx.textPosition = CGPoint(x: origin, y: (baseline * sy).rounded() / sy)
+                // Core Graphics can thicken strokes on the opaque mask while
+                // drawing lighter text over a transparent draft. Match the web
+                // editor's grayscale antialiasing in both cases.
+                if plan.app == .discord { ctx.setAllowsFontSmoothing(false) }
                 CTLineDraw(visible, ctx)
+                if plan.app == .discord { ctx.setAllowsFontSmoothing(true) }
                 didDrawText = true
+                if plan.showsTabHint, !wasTruncated,
+                   let hint = TabHint.layout(after: rect.minX + CGFloat(fullWidth), in: rect, scale: sx) {
+                    TabHint.draw(hint, in: ctx, background: plan.sampledBackgroundColor, scale: sx)
+                    tabHintFrame = hint.frame
+                }
             }
         }
         guard let result = ctx.makeImage() else { throw AutospeakError.invalidGeometry("Overlay image unavailable") }
-        return RenderedGhostOverlay(image: result, wasTruncated: wasTruncated, didDrawText: didDrawText)
+        return RenderedGhostOverlay(image: result, wasTruncated: wasTruncated, didDrawText: didDrawText,
+                                    tabHintFrame: tabHintFrame)
     }
 
     public func compositeOverlay(_ overlay: CGImage, onto scene: CGImage, at origin: CGPoint) throws -> CGImage {

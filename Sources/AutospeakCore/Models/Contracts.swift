@@ -85,8 +85,8 @@ public struct ComposerVisualProfile: Equatable, Codable, Sendable {
                 placeholderMaskWidth: 260,
                 caretClearance: 2,
                 featherWidth: 4,
-                fontSize: 15,
-                ghostTextAlpha: 0.45
+                fontSize: 16,
+                ghostTextAlpha: 0.39
             )
         case .messages:
             return ComposerVisualProfile(
@@ -552,7 +552,7 @@ public struct RGBA8Color: Equatable, Sendable {
 
     public var cgColor: CGColor {
         CGColor(
-            red: CGFloat(r) / 255.0,
+            srgbRed: CGFloat(r) / 255.0,
             green: CGFloat(g) / 255.0,
             blue: CGFloat(b) / 255.0,
             alpha: CGFloat(a) / 255.0
@@ -569,6 +569,8 @@ public struct RGBA8Color: Equatable, Sendable {
 }
 
 public struct GhostOverlayRenderPlan: Equatable, Sendable {
+    public let app: SupportedChatApp
+    public let showsTabHint: Bool
     /// Overlay window frame in AppKit global coordinates (points).
     public let overlayFrameAppKit: CGRect
     /// Local text drawing rect inside the overlay (points, origin bottom-left).
@@ -600,8 +602,12 @@ public struct GhostOverlayRenderPlan: Equatable, Sendable {
         ghostTextColor: RGBA8Color,
         fontSize: CGFloat,
         featherWidth: CGFloat,
-        baseline: CGFloat? = nil
+        baseline: CGFloat? = nil,
+        app: SupportedChatApp = .generic,
+        showsTabHint: Bool = false
     ) {
+        self.app = app
+        self.showsTabHint = showsTabHint
         self.overlayFrameAppKit = overlayFrameAppKit
         self.textRectLocal = textRectLocal
         self.maskRectLocal = maskRectLocal

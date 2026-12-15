@@ -129,8 +129,10 @@ private struct Fixture: WindowContextCapturing, TextInserting {
         snapshot: s, app: app, profile: overlayProfile(for: app),
         displays: [.init(id: 1, appKitFrame: box, scaleFactor: 2, isPrimary: true)],
         composerPatchImage: patch)
-      let overlay = try engine.renderOverlayImage(
+      let rendered = try engine.renderOverlayImageDetailed(
         plan: plan, ghostText: ghost, composerPatchImage: patch)
+      let overlay = rendered.image
+      let hasHint = rendered.tabHintFrame.map { plan.textRectLocal.contains($0) } == true
       let after = try engine.compositeOverlay(overlay, onto: before, at: .zero)
       let reference = try engine.compositeOverlay(overlay, onto: clean, at: .zero)
       let comparison = try draw(
@@ -172,8 +174,9 @@ private struct Fixture: WindowContextCapturing, TextInserting {
       let rms = sqrt(squared / Double(max(1, samples)))
       rows.append([
         "app": app.rawValue, "erasureRMS": rms, "protectedMaxDelta": protectedDelta,
-        "ghostChangedChannels": ghostPixels,
-        "passed": samples > 0 && rms < 3 && protectedDelta <= 1 && ghostPixels > 50,
+        "ghostChangedChannels": ghostPixels, "tabHintDrawn": hasHint,
+        "passed": samples > 0 && rms < 3 && protectedDelta <= 1 && ghostPixels > 50 &&
+          rendered.didDrawText && !rendered.wasTruncated && hasHint,
       ])
     }
     print(

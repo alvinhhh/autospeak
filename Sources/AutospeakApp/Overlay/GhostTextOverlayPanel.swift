@@ -22,6 +22,10 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
     contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
     defer: false)
   private let view = NSImageView()
+  // The coordinator can reuse an empty field's patch as the user types. A
+  // weak reference binds the metrics to exactly that patch without retaining it.
+  private weak var placeholderPatch: CGImage?
+  private var placeholderPlan: GhostOverlayRenderPlan?
 
   init() {
     panel.isOpaque = false
@@ -38,19 +42,25 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
   }
 
   @discardableResult
-  func show(_ c: AutospeakCoordinator, displays: [DisplayDescriptor]) -> GhostRenderResult {
+  func show(_ c: AutospeakCoordinator, displays: [DisplayDescriptor], tabHintEnabled: Bool = true) -> GhostRenderResult {
     let engine = PlaceholderMaskEngine()
+    let patch = c.latestComposerPatch
+    let reference = patch != nil && patch === placeholderPatch ? placeholderPlan : nil
     guard let s = c.activeSnapshot, let app = c.activeApp, let text = c.activeGhostText,
       let plan = try? engine.buildRenderPlan(
         snapshot: s, app: app, profile: overlayProfile(for: app), displays: displays,
-        composerPatchImage: c.latestComposerPatch),
+        composerPatchImage: patch, tabHintEnabled: tabHintEnabled, reusingPlaceholder: reference),
       let rendered = try? engine.renderOverlayImageDetailed(
-        plan: plan, ghostText: text, composerPatchImage: c.latestComposerPatch),
+        plan: plan, ghostText: text, composerPatchImage: patch),
       rendered.didDrawText
     else {
       RuntimeDiagnostics.record("Overlay", "Inline text could not be drawn. Check composer size and display geometry.", issue: true)
       hide()
       return .hidden
+    }
+    if s.isEmpty {
+      placeholderPatch = patch
+      placeholderPlan = patch == nil ? nil : plan
     }
     view.image = NSImage(cgImage: rendered.image, size: plan.overlayFrameAppKit.size)
     if panel.frame != plan.overlayFrameAppKit { panel.setFrame(plan.overlayFrameAppKit, display: true) }

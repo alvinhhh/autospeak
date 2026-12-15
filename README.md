@@ -4,6 +4,8 @@
 
 Autospeak is a macOS menu bar app for inline reply suggestions in Discord, Messages and Instagram Direct in a browser. Open a conversation and focus the textbox. Suggestions appear in place of the placeholder. Start typing to change direction, or press Tab to accept. Autospeak never presses Send.
 
+An outlined **⇥ Tab** appears after a complete suggestion when the textbox has keyboard focus and shortcuts are available. In a narrow textbox the label shrinks to **⇥** or disappears to leave room for the reply. Clicks go through to the editor.
+
 | Shortcut | Action |
 | --- | --- |
 | Tab | Insert the visible suggestion. If it is cut off, preview it in More Details. |
