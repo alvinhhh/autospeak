@@ -40,19 +40,34 @@ import Carbon
 
   func start() {
     stop()
-    NSWorkspace.shared.notificationCenter.addObserver(
-      self, selector: #selector(refresh), name: NSWorkspace.didActivateApplicationNotification,
-      object: nil)
-    NSWorkspace.shared.notificationCenter.addObserver(
-      self, selector: #selector(deactivated(_:)), name: NSWorkspace.didDeactivateApplicationNotification,
-      object: nil)
+    for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification] {
+      NSWorkspace.shared.notificationCenter.addObserver(
+        self, selector: #selector(workspaceChanged(_:)), name: name, object: nil)
+    }
     refresh()
   }
 
-  @objc private func deactivated(_ notification: Notification) {
-    // A delayed notification about the old app can follow the new activation.
-    if let old = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-       old.processIdentifier > 0, let pid = observedPID ?? previous?.processID, old.processIdentifier != pid { return }
+  // A switch can report the incoming app first and the outgoing Electron app
+  // afterwards with PID -1. Keep a verified field only if it is still in front.
+  nonisolated static func isLateDeactivation(
+    departingPID: pid_t, departingBundle: String?, foregroundPID: pid_t, foregroundBundle: String?,
+    trackedPID: pid_t, trackedBundle: String
+  ) -> Bool {
+    guard matchesFocusedProcess(workspacePID: foregroundPID, focusedPID: trackedPID,
+                                bundleID: trackedBundle, focusedBundleID: foregroundBundle) else { return false }
+    if departingPID > 0 { return departingPID != trackedPID }
+    return departingBundle != nil && departingBundle != trackedBundle
+  }
+
+  @objc private func workspaceChanged(_ notification: Notification) {
+    let foreground = NSWorkspace.shared.frontmostApplication
+    let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+    let activating = notification.name == NSWorkspace.didActivateApplicationNotification
+    if !activating, let app, let foreground, let previous,
+       Self.isLateDeactivation(departingPID: app.processIdentifier, departingBundle: app.bundleIdentifier,
+                               foregroundPID: foreground.processIdentifier, foregroundBundle: foreground.bundleIdentifier,
+                               trackedPID: previous.processID, trackedBundle: previous.bundleIdentifier) { return }
+
     timer?.invalidate()
     timer = nil
     scheduledRefresh?.cancel()
@@ -61,6 +76,12 @@ import Carbon
     let hadFocus = previous != nil
     clearCachedFocus()
     if hadFocus { onSnapshotChange?(nil) }
+    // Drop the old keyboard target synchronously. Let AX settle before reading
+    // the new one. A late departure must never cancel the only pending read.
+    let bundle = activating ? app?.bundleIdentifier ?? foreground?.bundleIdentifier : foreground?.bundleIdentifier
+    if let bundle, privacy.isSupportedBundle(bundle, config: configProvider()) {
+      scheduleRefresh()
+    }
   }
 
   private func detach() {
@@ -700,7 +721,7 @@ import Carbon
     CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(newObserver), .commonModes)
   }
 
-  @objc private func refresh() {
+  private func refresh() {
     timer?.invalidate()
     timer = nil
     let foreground = NSWorkspace.shared.frontmostApplication

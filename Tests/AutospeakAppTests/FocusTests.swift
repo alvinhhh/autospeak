@@ -2,6 +2,25 @@ import XCTest
 @testable import AutospeakApp
 
 final class FocusTests: XCTestCase {
+    func testLateWorkspaceDepartureCannotClearTheNewChat() {
+        let discord = "com.hnc.Discord", messages = "com.apple.MobileSMS"
+        func late(_ old: Int32, _ oldID: String?, _ front: Int32, _ frontID: String?,
+                  _ tracked: Int32, _ trackedID: String) -> Bool {
+            AccessibilityTracker.isLateDeactivation(
+                departingPID: old, departingBundle: oldID, foregroundPID: front, foregroundBundle: frontID,
+                trackedPID: tracked, trackedBundle: trackedID)
+        }
+        XCTAssertTrue(late(-1, discord, 77, messages, 77, messages))
+        XCTAssertTrue(late(77, messages, -1, discord, 93, discord))
+        XCTAssertTrue(late(54, discord, 93, discord, 93, discord))
+        XCTAssertFalse(late(-1, discord, -1, discord, 93, discord))
+        XCTAssertFalse(late(77, messages, 77, messages, 77, messages))
+        XCTAssertFalse(late(-1, nil, 77, messages, 77, messages))
+        XCTAssertFalse(late(-1, discord, 92, messages, 77, messages))
+        XCTAssertFalse(late(82, discord, -1, nil, 77, messages))
+        XCTAssertFalse(late(82, discord, -1, "other", 77, messages))
+    }
+
     func testMessagesBubbleCanPreviewOnlyTheUniqueSiblingEditor() {
         var nodes: [[String: Any]] = [
             ["AXRole": "AXTextArea", "AXIdentifier": "CKBalloonTextView"],

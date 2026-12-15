@@ -1,9 +1,98 @@
 import CoreGraphics
+import Carbon
 import XCTest
 import AutospeakCore
 @testable import AutospeakApp
 
+@MainActor private final class TestComposer: WindowContextCapturing, TextInserting {
+  var accepted: AcceptedKeyText?
+  var inserts: [String] = []
+  var message = "What did you think of the show?"
+
+  func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
+    .init(transcript: "", page: .init(messages: [.init(message, author: .other)]))
+  }
+
+  func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
+    if let accepted {
+      guard accepted.authorize(text, processID: snapshot.processID) else { return false }
+      // The web editor confirms the mutation only after the original key returns.
+      try? await Task.sleep(for: .milliseconds(30))
+    }
+    inserts.append(text)
+    return true
+  }
+}
+
 final class KeyboardInterceptorTests: XCTestCase {
+  // Drive the same callback used by the session tap without installing a tap or
+  // posting an event. A key sent directly to a process can bypass the session tap.
+  private nonisolated static func tab(_ state: TapState, target: Int64) async -> (code: Int64, text: String)? {
+    await Task.detached {
+      guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true),
+            let proxy = OpaquePointer(bitPattern: 1) else { return nil }
+      event.flags = []
+      event.setIntegerValueField(.eventTargetUnixProcessID, value: target)
+      let result = withExtendedLifetime(state) {
+        handleKeyboardEvent(proxy, .keyDown, event, Unmanaged.passUnretained(state).toOpaque())
+      }
+      guard let result else { return nil }
+      let delivered = result.takeUnretainedValue()
+      var chars = [UniChar](repeating: 0, count: 512)
+      var length = 0
+      delivered.keyboardGetUnicodeString(maxStringLength: chars.count, actualStringLength: &length, unicodeString: &chars)
+      return (delivered.getIntegerValueField(.keyboardEventKeycode), String(decoding: chars.prefix(length), as: UTF16.self))
+    }.value
+  }
+
+  @MainActor func testTabDeliversOnlyTheDisplayedReplyThroughTheEditorPath() async throws {
+    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
+    for (id, url, role) in [("com.hnc.Discord", "https://discord.com/channels/1/2", "AXTextArea"),
+                            ("com.google.Chrome", "https://www.instagram.com/direct/t/1/", "AXTextArea"),
+                            ("com.apple.MobileSMS", nil, "AXTextField")] {
+      for draft in [nil, "maybe"] {
+        let rect = CGRect(x: 100, y: 400, width: 620, height: 40)
+        let s = FocusedComposerSnapshot(
+          bundleIdentifier: id, appName: "Chat", windowTitle: "Chat", browserURL: url,
+          windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650), inputFrameAX: rect,
+          caretFrameAX: CGRect(x: 150, y: 410, width: 0, height: 17), axRole: role,
+          isSecureField: false, isEmpty: draft == nil, draft: draft, placeholderValue: "Message", processID: 47)
+        var config = AutospeakConfig(debounceSeconds: 0)
+        config.conversation.continueWhileTyping = true
+        let editor = TestComposer()
+        let c = AutospeakCoordinator(config: config, backend: MockSuggestionBackend(), capturer: editor, inserter: editor)
+        c.focusRevalidator = { s }
+        await c.handleFocusUpdate(s)
+        await c.pollCaptureIfNeeded()
+        let text = try XCTUnwrap(c.activeGhostText)
+        XCTAssertEqual(text, draft == nil ? "yeah i get that" : " if that works")
+        let state = TapState { delivery in
+          editor.accepted = delivery.acceptedKey
+          defer { delivery.acceptedKey?.cancel() }
+          await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken,
+                                 isGhostTruncated: delivery.isGhostTruncated, via: editor)
+        }
+        state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
+                     activeWorkspacePID: id == "com.hnc.Discord" ? -1 : 47, frontmostBundle: id)
+        let wrongHost = await Self.tab(state, target: 48)
+        XCTAssertEqual(wrongHost?.code, 48)
+        XCTAssertTrue(editor.inserts.isEmpty)
+        let first = await Self.tab(state, target: id == "com.hnc.Discord" ? 0 : 47)
+        if role == "AXTextArea" {
+          XCTAssertEqual(first?.code, 0)
+          XCTAssertEqual(first?.text, text)
+        } else {
+          XCTAssertNil(first)
+        }
+        let duplicate = await Self.tab(state, target: 47)
+        XCTAssertEqual(duplicate?.code, 48)
+        for _ in 0..<100 where editor.inserts.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertEqual(editor.inserts, [text])
+        XCTAssertFalse(c.isGhostVisible)
+      }
+    }
+  }
+
   func testEditorTextRequiresSingleUseApprovalForTheRightProcess() {
     let gate = AcceptedKeyText(processID: 50)
     XCTAssertFalse(gate.authorize("hello", processID: 8))

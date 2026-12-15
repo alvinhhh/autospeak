@@ -58,13 +58,40 @@ private final class TapThread: @unchecked Sendable {
   }
 }
 
-private final class TapState: @unchecked Sendable {
-  let locked = OSAllocatedUnfairLock(initialState: LockedTapSnapshot())
+final class TapState: Sendable {
+  fileprivate let locked = OSAllocatedUnfairLock(initialState: LockedTapSnapshot())
   let deliver: @MainActor @Sendable (InterceptedKeyDelivery) async -> Void
-  let driver = OSAllocatedUnfairLock<TapThread?>(initialState: nil)
+  fileprivate let driver = OSAllocatedUnfairLock<TapThread?>(initialState: nil)
 
   init(_ deliver: @escaping @MainActor @Sendable (InterceptedKeyDelivery) async -> Void) {
     self.deliver = deliver
+  }
+
+  @MainActor func update(_ c: AutospeakCoordinator, enabled: Bool, ghostRendered: Bool, isGhostTruncated: Bool,
+                         activeWorkspacePID: Int32, frontmostBundle: String?) {
+    let tokens = enabled ? c.currentDisplayedTokens : []
+    var m = KeyboardStateMachine()
+    m.isAllowedContext = enabled && c.activeApp != nil && c.activeSnapshot?.hasKeyboardFocus == true && !IsSecureEventInputEnabled()
+    m.canInsertInline = c.activeSnapshot?.canSuggestInline == true
+    m.isGhostVisible = enabled && ghostRendered && c.isGhostVisible && !c.isBusy && !tokens.isEmpty
+    m.isGhostTruncated = isGhostTruncated
+    m.isDetailsOpen = c.isDetailsOpen
+    m.suggestions = tokens.map(\.text)
+    m.selectedSuggestionIndex = c.selectedSuggestionIndex
+    let machine = m
+    let pid = enabled ? (c.activeSnapshot?.processID ?? 0) : 0
+    let expectedBundle = c.activeSnapshot?.bundleIdentifier
+    let isBusy = c.isBusy
+    let usesEditorInput = c.usesEditorInput
+    locked.withLock { snap in
+      snap.machine = machine
+      snap.expectedPID = pid
+      snap.expectedBundle = expectedBundle
+      snap.isBusy = isBusy
+      snap.usesEditorInput = usesEditorInput
+      snap.frontmostPID = activeWorkspacePID == -1 && frontmostBundle == expectedBundle ? pid : activeWorkspacePID
+      snap.tokens = tokens
+    }
   }
 
   func stop() {
@@ -103,32 +130,19 @@ private final class TapState: @unchecked Sendable {
   }
 
   func update(_ c: AutospeakCoordinator, enabled: Bool, ghostRendered: Bool, isGhostTruncated: Bool) {
-    let tokens = enabled ? c.currentDisplayedTokens : []
-    var m = KeyboardStateMachine()
-    m.isAllowedContext = enabled && c.activeApp != nil && c.activeSnapshot?.hasKeyboardFocus == true && !IsSecureEventInputEnabled()
-    m.canInsertInline = c.activeSnapshot?.canSuggestInline == true
-    m.isGhostVisible = enabled && ghostRendered && c.isGhostVisible && !c.isBusy && !tokens.isEmpty
-    m.isGhostTruncated = isGhostTruncated
-    m.isDetailsOpen = c.isDetailsOpen
-    m.suggestions = tokens.map(\.text)
-    m.selectedSuggestionIndex = c.selectedSuggestionIndex
-    let machine = m
-    let pid = enabled ? (c.activeSnapshot?.processID ?? 0) : 0
     let frontmost = NSWorkspace.shared.frontmostApplication
-    let activeWorkspacePID = frontmost?.processIdentifier ?? 0
-    let frontmostBundle = frontmost?.bundleIdentifier
-    let expectedBundle = c.activeSnapshot?.bundleIdentifier
-    let isBusy = c.isBusy
-    let usesEditorInput = c.usesEditorInput
-    state.locked.withLock { snap in
-      snap.machine = machine
-      snap.expectedPID = pid
-      snap.expectedBundle = expectedBundle
-      snap.isBusy = isBusy
-      snap.usesEditorInput = usesEditorInput
-      snap.frontmostPID = activeWorkspacePID == -1 && frontmostBundle == expectedBundle ? pid : activeWorkspacePID
-      snap.tokens = tokens
-    }
+    state.update(c, enabled: enabled, ghostRendered: ghostRendered, isGhostTruncated: isGhostTruncated,
+                 activeWorkspacePID: frontmost?.processIdentifier ?? 0, frontmostBundle: frontmost?.bundleIdentifier)
+  }
+
+  func canHandleShortcuts(for snapshot: FocusedComposerSnapshot) -> Bool {
+    guard snapshot.hasKeyboardFocus, !IsSecureEventInputEnabled(),
+          let thread = state.driver.withLock({ $0 }),
+          let front = NSWorkspace.shared.frontmostApplication,
+          AccessibilityTracker.matchesFocusedProcess(
+            workspacePID: front.processIdentifier, focusedPID: snapshot.processID,
+            bundleID: snapshot.bundleIdentifier, focusedBundleID: front.bundleIdentifier) else { return false }
+    return CFMachPortIsValid(thread.port) && CGEvent.tapIsEnabled(tap: thread.port)
   }
 
   func start() {
