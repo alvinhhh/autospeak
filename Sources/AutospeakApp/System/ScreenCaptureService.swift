@@ -6,6 +6,9 @@ import Vision
 
 final class ScreenCaptureService: WindowContextCapturing, Sendable {
   private let privacy = PrivacyGuard()
+  private let tracker: AccessibilityTracker
+
+  init(tracker: AccessibilityTracker) { self.tracker = tracker }
 
   func hasScreenRecordingPermission() -> Bool { CGPreflightScreenCaptureAccess() }
   func requestScreenRecordingPermission() {
@@ -19,6 +22,14 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
   func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws
     -> CapturedWindowContext
   {
+    try await readContext(for: snapshot, includePNGData: includePNGData, needsPatch: true)
+  }
+
+  func recheckText(for snapshot: FocusedComposerSnapshot) async throws -> CapturedWindowContext {
+    try await readContext(for: snapshot, includePNGData: false, needsPatch: false)
+  }
+
+  private func readContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool, needsPatch: Bool) async throws -> CapturedWindowContext {
     guard hasScreenRecordingPermission() else {
       throw AutospeakError.captureUnavailable("Screen Recording permission required")
     }
@@ -27,6 +38,13 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     }
     guard let contentFrameAX = snapshot.contentFrameAX else {
       throw AutospeakError.captureUnavailable("Verified conversation container bounds required")
+    }
+    guard let anchor = await tracker.conversationAnchor(for: snapshot) else {
+      throw AutospeakError.captureUnavailable("The active conversation changed.")
+    }
+    let reading = try ConversationReader(anchor: anchor, snapshot: snapshot).read()
+    if let page = reading.page, !needsPatch, !includePNGData {
+      return CapturedWindowContext(transcript: "", page: page)
     }
 
     let content = try await SCShareableContent.excludingDesktopWindows(
@@ -49,6 +67,7 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     config.height = Int(window.frame.height * CGFloat(filter.pointPixelScale))
     let image = try await SCScreenshotManager.captureImage(
       contentFilter: filter, configuration: config)
+    try Task.checkCancellation()
 
     guard let composerCrop = CoordinateConverter.windowRelativePixelRect(
       forAXRect: snapshot.inputFrameAX,
@@ -56,30 +75,30 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
       imageWidthPixels: image.width,
       imageHeightPixels: image.height
     ),
-    let contentCrop = CoordinateConverter.windowRelativePixelRect(
-      forAXRect: contentFrameAX,
-      insideWindowAX: window.frame,
-      imageWidthPixels: image.width,
-      imageHeightPixels: image.height
-    ),
-    composerCrop.width >= 40
+    composerCrop.width >= 40, snapshot.windowFrameAX.insetBy(dx: -1, dy: -1).contains(snapshot.inputFrameAX)
     else {
       throw AutospeakError.captureUnavailable("Unable to isolate conversation pane from composer bounds")
     }
 
-    // Expand horizontally by composer pill icon margins (left '+'/'☺' ~48pt, right mic/emoji/heart ~130pt)
-    // clamped strictly inside contentCrop so left/right message bubbles in Messages & Instagram are never chopped off.
-    let pixelScale = max(1, CGFloat(image.width) / max(1, window.frame.width))
-    let leftMarginPx = 48 * pixelScale
-    let rightMarginPx = 130 * pixelScale
-    let expandedMinX = max(contentCrop.minX, composerCrop.minX - leftMarginPx)
-    let expandedMaxX = min(contentCrop.maxX, composerCrop.maxX + rightMarginPx)
-    let intersection = CGRect(
-      x: expandedMinX,
-      y: 0,
-      width: max(0, expandedMaxX - expandedMinX),
-      height: max(0, composerCrop.minY)
-    ).intersection(contentCrop)
+    let patch = Self.detachedPatch(from: image, crop: composerCrop, empty: snapshot.isEmpty)
+    // A screenshot cannot obey a time window when the visible page also contains
+    // older messages. Restrict opt-in Details images to visible-only mode.
+    let attach = includePNGData && anchor.settings.window == 0 && reading.pane != nil
+    if let page = reading.page, !attach {
+      switch anchor.app {
+      case .messages: RuntimeDiagnostics.record("Capture", "Read Messages transcript")
+      case .discord: RuntimeDiagnostics.record("Capture", "Read Discord channel messages")
+      case .instagram: RuntimeDiagnostics.record("Capture", "Read Instagram Direct messages")
+      default: break
+      }
+      return CapturedWindowContext(transcript: "", page: page, composerBackgroundPatch: patch,
+                                   composerCropOriginInWindowPixels: composerCrop.origin)
+    }
+    guard let pane = Self.conversationBounds(content: contentFrameAX, composer: snapshot.inputFrameAX, pane: reading.pane),
+          let intersection = CoordinateConverter.windowRelativePixelRect(
+            forAXRect: pane, insideWindowAX: window.frame,
+            imageWidthPixels: image.width, imageHeightPixels: image.height)
+    else { throw AutospeakError.captureUnavailable("Conversation pane unavailable.") }
 
     let minX = ceil(intersection.minX)
     let minY = ceil(intersection.minY)
@@ -114,7 +133,7 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
 
     var png: Data?
     // Fail closed: never attach a screenshot when Vision recognized zero usable observations (cannot verify no secrets exist).
-    if includePNGData, !indexedBoxes.isEmpty {
+    if attach, !indexedBoxes.isEmpty {
       let sensitiveRanges = privacy.sensitiveRanges(in: joined)
       let fullRect = CGRect(x: 0, y: 0, width: conversationImage.width, height: conversationImage.height)
       var redactionRects: [CGRect] = []
@@ -150,10 +169,34 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     RuntimeDiagnostics.record("Capture", joined.isEmpty ? "No text recognized above the composer." : "Window capture and OCR succeeded", issue: joined.isEmpty)
     return CapturedWindowContext(
       transcript: joined,
+      page: reading.page,
       screenshotPNGData: png,
-      composerBackgroundPatch: image.cropping(to: composerCrop),
+      composerBackgroundPatch: patch,
       composerCropOriginInWindowPixels: composerCrop.origin
     )
+  }
+
+  /// A cropped CGImage can keep the whole captured window alive. Copy the needed
+  /// pixels into separate storage. During typing only a background swatch is needed.
+  static func detachedPatch(from image: CGImage, crop: CGRect, empty: Bool) -> CGImage? {
+    let region = empty ? crop : CGRect(x: crop.maxX - 10, y: crop.midY - 3, width: 6, height: 6)
+    guard let source = image.cropping(to: region), source.width > 0, source.height > 0,
+          let ctx = CGContext(data: nil, width: source.width, height: source.height, bitsPerComponent: 8,
+                              bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    ctx.draw(source, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
+    return ctx.makeImage()
+  }
+
+  static func conversationBounds(content: CGRect, composer: CGRect, pane: CGRect?) -> CGRect? {
+    // With no semantic pane, stay inside the composer's own column. A web area can
+    // include the inbox, member list and account controls on either side.
+    let column = pane ?? CGRect(x: composer.minX, y: content.minY, width: composer.width, height: content.height)
+    let overlap = column.intersection(content)
+    guard !overlap.isNull, overlap.width >= 40, overlap.minX <= composer.midX, overlap.maxX >= composer.midX else { return nil }
+    let bottom = min(overlap.maxY, composer.minY - 2)
+    guard bottom - overlap.minY >= 40 else { return nil }
+    return CGRect(x: overlap.minX, y: overlap.minY, width: overlap.width, height: bottom - overlap.minY)
   }
 
   private func renderRedactedPNGImage(from image: CGImage, redactionRects: [CGRect]) throws -> CGImage {

@@ -687,7 +687,7 @@ public final class CodexBackend: SuggestionBackend, Sendable {
         try Task.checkCancellation()
         let cfg = currentConfig()
         let executable = try resolveAndValidateExecutablePath()
-        if let model = cfg.codexModel, model.isEmpty || model.hasPrefix("-") || model.range(of: #"[^A-Za-z0-9._:/-]"#, options: .regularExpression) != nil {
+        if let model = cfg.codexModel, !CodexModel.isValidID(model) {
             throw AutospeakError.codexFailed(exitCode: -1, stderr: "Invalid model name.")
         }
         let (dir, lockFD) = try createLockedPrivateDirectory()
@@ -738,6 +738,12 @@ public final class CodexBackend: SuggestionBackend, Sendable {
         try Task.checkCancellation()
         guard result.status == 0 else {
             let message = result.stderr.lowercased()
+            if ["usage limit", "rate limit", "quota exceeded"].contains(where: message.contains) {
+                throw AutospeakError.codexFailed(exitCode: result.status, stderr: "Usage limit reached. Try again later.")
+            }
+            if ["model is not supported", "unsupported model", "model not found", "model does not exist", "invalid model", "not supported when using codex"].contains(where: message.contains) {
+                throw AutospeakError.codexFailed(exitCode: result.status, stderr: "Model unavailable. Choose a different model in Settings.")
+            }
             if ["login", "log in", "logged in", "auth", "sign in", "401"].contains(where: message.contains) {
                 throw AutospeakError.codexNotAuthenticated("Check Codex login status.")
             }
@@ -755,7 +761,10 @@ public final class CodexBackend: SuggestionBackend, Sendable {
               let replies = obj["suggestions"] as? [[String: Any]], replies.allSatisfy({ Set($0.keys) == ["text", "tone"] }),
               let terms = obj["terms"] as? [[String: Any]], terms.allSatisfy({ Set($0.keys) == ["term", "explanation"] }),
               let bundle = try? JSONDecoder().decode(SuggestionBundle.self, from: data) else { throw invalid }
+        let prefixLength = request.draftPrefix?.count ?? 0
+        let clean = PromptSanitizer.sanitizeBundle(bundle, maxGhostCharacters: cfg.maxGhostTextCharacters + prefixLength)
+        guard !clean.suggestions.isEmpty || (request.mode == .steerOrAsk && clean.answerToUserQuestion != nil) else { throw invalid }
         RuntimeDiagnostics.record("Codex", "Validated suggestion response")
-        return PromptSanitizer.sanitizeBundle(bundle, maxGhostCharacters: cfg.maxGhostTextCharacters)
+        return clean
     }
 }

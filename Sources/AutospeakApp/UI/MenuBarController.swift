@@ -23,7 +23,7 @@ private enum ConfigStore {
 }
 
 @MainActor final class MenuBarController: NSObject, NSMenuDelegate {
-  let capture = ScreenCaptureService()
+  let capture: ScreenCaptureService
   let ghost = GhostTextOverlayPanel()
   let c: AutospeakCoordinator
   let tracker: AccessibilityTracker
@@ -56,8 +56,10 @@ private enum ConfigStore {
   private var lastRenderResult: GhostRenderResult = .hidden
   private var renderScheduled = false
   private var quickPollTask: Task<Void, Never>?
+  private var nextPoll = Date.distantPast
+  private var lastRender: (text: String, snapshot: FocusedComposerSnapshot, image: CGImage?)?
 
-  init(mock: Bool, requestPermissionsOnLaunch: Bool = false) {
+  init(mock: MockSuggestionBackend? = nil, requestPermissionsOnLaunch: Bool = false) {
     CodexBackend.reapStaleTempDirectories()
     let loaded = ConfigStore.load()
     corruptedConfigOnLaunch = loaded.corruptedSavedData
@@ -65,11 +67,12 @@ private enum ConfigStore {
     var activeConfigBox = loaded.config
     let trackerInstance = AccessibilityTracker(configProvider: { activeConfigBox })
     self.tracker = trackerInstance
+    self.capture = ScreenCaptureService(tracker: trackerInstance)
 
     let backendInstance: any SuggestionBackend
-    if mock {
+    if let mock {
       self.codexBackend = nil
-      backendInstance = MockSuggestionBackend()
+      backendInstance = mock
     } else {
       let real = CodexBackend(config: loaded.config)
       self.codexBackend = real
@@ -98,6 +101,7 @@ private enum ConfigStore {
     c.$config.dropFirst().sink { [weak self] value in
       activeConfigBox = value
       self?.codexBackend?.updateConfig(value)
+      self?.nextPoll = .distantPast
       ConfigStore.save(value)
     }.store(in: &subscriptions)
 
@@ -118,24 +122,21 @@ private enum ConfigStore {
       self.lastRenderResult = .hidden
       self.quickPollTask?.cancel()
       self.quickPollTask = nil
+      self.lastRender = nil
+      self.nextPoll = Date().addingTimeInterval(snapshot?.draft == nil ? 0.2 : 0.4)
       self.keyboard.update(self.c, enabled: false, ghostRendered: false, isGhostTruncated: false)
       self.ghost.hide()
       self.quickPollTask = Task { [weak self] in
-        guard let self else { return }
+        guard let self, !Task.isCancelled, self.latest == snapshot else { return }
         await self.c.handleFocusUpdate(snapshot)
-        guard !Task.isCancelled, snapshot?.isEmpty == true,
+        guard !Task.isCancelled, snapshot?.canSuggestInline == true,
               AXIsProcessTrusted(), self.capture.hasScreenRecordingPermission(), self.c.config.isEnabled
         else { return }
-        // Fast initial capture (200ms settle) + targeted debounce follow-up instead of waiting for 1.5s ticks.
-        try? await Task.sleep(for: .milliseconds(200))
+        // Let focus and the editor settle before reading. Edits cancel this task.
+        let delay = self.c.canReuseTypingCandidates ? 70 : (snapshot?.draft == nil ? 175 : 300)
+        try? await Task.sleep(for: .milliseconds(delay))
         guard !Task.isCancelled, self.latest == snapshot else { return }
-        await self.c.pollCaptureIfNeeded()
-        if !Task.isCancelled, self.c.awaitingDebounce, self.latest == snapshot {
-          let waitMs = max(150, Int((self.c.config.debounceSeconds + 0.08) * 1000))
-          try? await Task.sleep(for: .milliseconds(waitMs))
-          guard !Task.isCancelled, self.latest == snapshot else { return }
-          await self.c.pollCaptureIfNeeded()
-        }
+        await self.poll()
       }
     }
     tracker.onWindowMovedOrScrolled = { [weak self] in
@@ -166,7 +167,7 @@ private enum ConfigStore {
     if !AXIsProcessTrusted() || !capture.hasScreenRecordingPermission() {
       openSettings()
     }
-    timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+    timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated { self?.tick() }
     }
   }
@@ -192,8 +193,24 @@ private enum ConfigStore {
 
   private var tracking = false
   private var permissionState: [Bool] = []
+  private var nextPermissionCheck = Date.distantPast
+
+  private func poll() async {
+    guard let snapshot = latest, snapshot.canSuggestInline, !c.isBusy,
+          c.config.conversation.automaticSuggestions || c.isGhostVisible, !c.isDetailsOpen else { return }
+    nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
+    await c.pollCaptureIfNeeded()
+    if c.awaitingDebounce && latest == snapshot {
+      nextPoll = min(nextPoll, Date().addingTimeInterval(max(0.15, c.config.debounceSeconds)))
+    }
+  }
 
   private func tick() {
+    if Date() < nextPermissionCheck && tracking == c.config.isEnabled {
+      if tracking && latest != nil && Date() >= nextPoll { Task { await poll() } }
+      return
+    }
+    nextPermissionCheck = Date().addingTimeInterval(1.5)
     let ax = AXIsProcessTrusted()
     let sc = capture.hasScreenRecordingPermission()
     let shouldTrack = ax && sc && c.config.isEnabled
@@ -202,8 +219,10 @@ private enum ConfigStore {
       if shouldTrack {
         tracker.start()
       } else {
+        quickPollTask?.cancel()
         tracker.stop()
         latest = nil
+        lastRender = nil
         ghost.hide()
       }
     }
@@ -220,15 +239,20 @@ private enum ConfigStore {
     keyboard.start()
     Task {
       if latest != c.activeSnapshot { await c.handleFocusUpdate(latest) }
-      await c.pollCaptureIfNeeded()
+      if Date() >= nextPoll { await poll() }
     }
   }
 
   private func render() {
     if !verifyingVisibleGhost {
-      if c.isGhostVisible && !c.isBusy {
-        lastRenderResult = ghost.show(c, displays: tracker.currentDisplayDescriptors())
+      if let snapshot = c.activeSnapshot, latest == snapshot, let text = c.activeGhostText {
+        if lastRender?.text != text || lastRender?.snapshot != snapshot || lastRender?.image !== c.latestComposerPatch {
+          lastRenderResult = ghost.show(c, displays: tracker.currentDisplayDescriptors())
+          if case .rendered = lastRenderResult { lastRender = (text, snapshot, c.latestComposerPatch) }
+          else { lastRender = nil }
+        }
       } else {
+        lastRender = nil
         lastRenderResult = .hidden
         ghost.hide()
       }
@@ -258,10 +282,17 @@ private enum ConfigStore {
       case .error(let message): status = message
       }
     }
-    menu.addItem(withTitle: status, action: nil, keyEquivalent: "")
-    if let issue = RuntimeDiagnostics.shared.lastIssue {
+    menu.addItem(withTitle: codexBackend == nil ? "Simulation · " + status : status, action: nil, keyEquivalent: "")
+    if let summary = c.contextSummary {
+      menu.addItem(withTitle: summary.label, action: nil, keyEquivalent: "")
+    }
+    if let issue = RuntimeDiagnostics.shared.lastIssue, c.activeSnapshot == nil {
       menu.addItem(withTitle: "Last diagnostic · " + issue, action: nil, keyEquivalent: "")
     }
+    let continuation = menu.addItem(withTitle: "Continue While Typing", action: #selector(toggleContinuation), keyEquivalent: "")
+    continuation.target = self
+    continuation.state = c.config.conversation.continueWhileTyping ? .on : .off
+    menu.addItem(.separator())
     for (title, action) in [
       (c.config.isEnabled ? "Pause" : "Enable", #selector(toggle)),
       ("More Details (⌥D)", #selector(showDetails)),
@@ -284,6 +315,14 @@ private enum ConfigStore {
       keyboard.update(c, enabled: false, ghostRendered: false, isGhostTruncated: false)
     }
     tick()
+  }
+
+  @objc func toggleContinuation() {
+    c.config.conversation.continueWhileTyping.toggle()
+    tracker.clearCachedFocus()
+    latest = nil
+    keyboard.update(c, enabled: false, ghostRendered: false, isGhostTruncated: false)
+    ghost.hide()
   }
 
   @objc func showDetails() { Task { await c.handleKeyEvent(.keyD(modifiers: .option)) } }
@@ -327,7 +366,7 @@ private enum ConfigStore {
 
   @objc func quit() {
     clear()
-    keyboard.stop()
+    keyboard.shutdown()
     tracker.stop()
     NSApp.terminate(nil)
   }

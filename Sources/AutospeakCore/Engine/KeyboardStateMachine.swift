@@ -27,7 +27,7 @@ public struct KeyboardStateMachine: Sendable {
     }
 
     public var isAllowedContext = false
-    public var isComposerEmpty = false
+    public var canInsertInline = false
     public var isGhostVisible = false
     /// True when the displayed inline ghost text was truncated with an ellipsis and cannot be fully read inline.
     public var isGhostTruncated = false
@@ -47,7 +47,7 @@ public struct KeyboardStateMachine: Sendable {
         case .keyD(.option): return .consumeAndToggleDetails
         case .keyR(.option): return .consumeAndRefresh
         case .tab(let mods):
-            guard isGhostVisible, isComposerEmpty, suggestions.indices.contains(selectedSuggestionIndex) else { return .passThrough }
+            guard isGhostVisible, canInsertInline, suggestions.indices.contains(selectedSuggestionIndex) else { return .passThrough }
             if mods.isEmpty {
                 // Never blindly insert unseen truncated text; open Details showing this exact full reply instead.
                 if isGhostTruncated {
@@ -63,7 +63,7 @@ public struct KeyboardStateMachine: Sendable {
             // Clear inline acceptance eligibility until the newly selected row has actually been rendered and measured.
             isGhostVisible = false
             return .consumeAndCycleSuggestion(newIndex: selectedSuggestionIndex, text: suggestions[selectedSuggestionIndex])
-        case .numberKey(let number, []) where isDetailsOpen && isComposerEmpty && (1...5).contains(number):
+        case .numberKey(let number, []) where isDetailsOpen && canInsertInline && (1...5).contains(number):
             return accept(number - 1)
         default:
             guard isGhostVisible else { return .passThrough }

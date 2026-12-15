@@ -12,7 +12,9 @@ import Carbon
   private var previous: FocusedComposerSnapshot?
   private var activeElement: AXUIElement?
   private var activeFocusToken: UUID?
+  private var anchor: ConversationAnchor?
   private var timer: Timer?
+  private var scheduledRefresh: Task<Void, Never>?
   private var observer: AXObserver?
   private var observedElement: AXUIElement?
   private var observedWindow: AXUIElement?
@@ -54,6 +56,8 @@ import Carbon
     NSWorkspace.shared.notificationCenter.removeObserver(self)
     timer?.invalidate()
     timer = nil
+    scheduledRefresh?.cancel()
+    scheduledRefresh = nil
     detach()
     enhancedPID = nil
     nextEnhanceRetryAt = .distantPast
@@ -64,20 +68,29 @@ import Carbon
     previous = nil
     activeElement = nil
     activeFocusToken = nil
+    anchor = nil
   }
 
-  /// Verifies that `snapshot` still maps to the exact focused `AXUIElement`, conversation metadata, geometry, and (optionally) empty state.
-  func resolveVerifiedElement(for snapshot: FocusedComposerSnapshot, requireEmpty: Bool = true) -> AXUIElement? {
+  func conversationAnchor(for snapshot: FocusedComposerSnapshot) -> ConversationAnchor? {
+    guard let previous, previous.matchesComposer(snapshot), activeFocusToken == snapshot.focusToken,
+          case .allow(let app) = privacy.evaluate(snapshot: snapshot, config: configProvider()),
+          let anchor, anchor.app == app else { return nil }
+    return ConversationAnchor(path: anchor.path, app: app, settings: configProvider().conversation)
+  }
+
+  /// Verifies that `snapshot` still maps to the exact focused `AXUIElement`, conversation metadata, geometry, and (optionally) exact draft state.
+  func resolveVerifiedElement(for snapshot: FocusedComposerSnapshot, requireInlineTarget: Bool = true) -> AXUIElement? {
     guard let expectedElement = activeElement,
           activeFocusToken == snapshot.focusToken,
-          let (live, currentField, _) = read(),
+          snapshot.hasKeyboardFocus,
+          let (live, currentField, _, _) = read(),
           CFEqual(currentField, expectedElement),
-          live.matchesFocusTarget(snapshot, allowInputReflow: !requireEmpty),
+          live.matchesFocusTarget(snapshot, allowInputReflow: !requireInlineTarget),
           !live.isSecureField,
           !live.isPrivateWindow,
           !IsSecureEventInputEnabled()
     else { return nil }
-    if requireEmpty && !live.isEmpty { return nil }
+    if requireInlineTarget && !live.canSuggestInline { return nil }
     return currentField
   }
 
@@ -85,7 +98,7 @@ import Carbon
     read()?.0
   }
 
-  static func attr(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+  nonisolated static func attr(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else {
       return nil
@@ -188,31 +201,36 @@ import Carbon
     from field: AXUIElement,
     window: AXUIElement,
     windowBounds: CGRect
-  ) -> (reachedWindow: Bool, url: String?, contentFrame: CGRect?) {
+  ) -> (reachedWindow: Bool, url: String?, contentFrame: CGRect?, path: [AXUIElement]) {
     var webAreas: [(element: AXUIElement, url: String?)] = []
+    var path: [AXUIElement] = []
     var ancestor: AXUIElement? = field
     var reachedWindow = false
     for _ in 0..<64 {
       guard let e = ancestor else { break }
-      if Self.attr(e, "AXRole") as? String == "AXWebArea" {
+      path.append(e)
+      var result: CFArray?
+      guard AXUIElementCopyMultipleAttributeValues(e, ["AXRole", "AXParent"] as CFArray, [], &result) == .success,
+            let values = result as? [Any], values.count == 2 else { break }
+      if values[0] as? String == "AXWebArea" {
         webAreas.append((e, Self.documentURL(e)))
       }
       if CFEqual(e, window) {
         reachedWindow = true
         break
       }
-      ancestor = Self.element(Self.attr(e, "AXParent"))
+      ancestor = Self.element(values[1] as CFTypeRef)
     }
-    guard reachedWindow else { return (false, nil, nil) }
+    guard reachedWindow else { return (false, nil, nil, []) }
 
     // Bind URL and viewport strictly to the SAME outermost AXWebArea (never mix inner URL with outer viewport).
     guard let outermost = webAreas.last else {
-      return (true, Self.documentURL(window), nil)
+      return (true, Self.documentURL(window), nil, path)
     }
     guard let outerURL = outermost.url,
           let outerOrigin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: outerURL)
     else {
-      return (false, nil, nil)
+      return (false, nil, nil, [])
     }
     // Reject if the focused element lives inside a nested iframe with a different or unverifiable origin.
     if webAreas.count > 1 {
@@ -221,13 +239,13 @@ import Carbon
               let innerOrigin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: innerURL),
               innerOrigin.host == outerOrigin.host
         else {
-          return (false, nil, nil)
+          return (false, nil, nil, [])
         }
       }
     }
     let webFrame = frame(outermost.element)?.intersection(windowBounds)
     let validWebFrame = webFrame.flatMap { (!$0.isNull && $0.width >= 40 && $0.height >= 40) ? $0 : nil }
-    return (true, outerURL, validWebFrame)
+    return (true, outerURL, validWebFrame, path)
   }
 
   // Discord and Instagram expose structural characters in their empty editors.
@@ -254,8 +272,8 @@ import Carbon
         !(attribute(field, "AXPlaceholderValue") as? String ?? "").isEmpty
     }
     guard count == 2,
-          ["com.hnc.discord", "com.hnc.discordcanary", "com.hnc.discordptb"].contains(bundleID.lowercased()),
-          origin.host == "discord.com", origin.segments.first == "channels",
+          bundleID.lowercased() != "com.apple.mobilesms",
+          origin.host == "discord.com" || origin.host.hasSuffix(".discord.com"), origin.segments.first == "channels",
           attribute(field, "AXValue") as? String == "\u{feff}\n",
           leaves.count == 1, attribute(leaves[0], "AXRole") as? String == "AXStaticText",
           attribute(leaves[0], "AXValue") as? String == "\u{feff}"
@@ -267,7 +285,102 @@ import Carbon
     focusedPID > 0 && (workspacePID == -1 || workspacePID == focusedPID) && focusedBundleID == bundleID
   }
 
-  func read() -> (FocusedComposerSnapshot, AXUIElement, AXUIElement)? {
+  // A click can leave focus on the selected thread or on a message action.
+  // An empty composer can preview a reply there, but cannot intercept keys.
+  private func previewComposer(root: AXUIElement, focused: AXUIElement, path: [AXUIElement],
+                               url: String?, bounds: CGRect, bundleID: String, config: AutospeakConfig) -> AXUIElement? {
+    guard let role = Self.attr(focused, "AXRole") as? String,
+          ["AXCheckBox", "AXLink", "AXRow", "AXButton", "AXGroup", "AXCell"].contains(role) else { return nil }
+    if bundleID.lowercased() == "com.apple.mobilesms" {
+      guard config.enabledApps.contains(.messages),
+            path.contains(where: {
+              ["CKConversationListCollectionView", "TranscriptCollectionView"].contains(Self.attr($0, "AXIdentifier") as? String ?? "")
+            }) else { return nil }
+    } else {
+      guard let url, let origin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: url),
+            origin.segments.count >= 3,
+            (config.enabledApps.contains(.instagram) && ["instagram.com", "www.instagram.com"].contains(origin.host)
+             && origin.segments.prefix(2) == ["direct", "t"]) ||
+            (config.enabledApps.contains(.discord) && origin.host == "discord.com" && origin.segments[0] == "channels") else { return nil }
+      let eligible = path.contains { node in
+        let subrole = Self.attr(node, "AXSubrole") as? String
+        if subrole == "AXLandmarkNavigation" { return true }
+        if origin.host == "discord.com" {
+          guard let key = Self.attr(node, "AXDOMIdentifier") as? String else { return false }
+          return MessageTimestamps.discordID(key, inChannel: origin.segments[2]) != nil
+        }
+        return subrole == "AXDocumentArticle"
+      }
+      guard eligible else { return nil }
+    }
+    for offset: CGFloat in [30, 37, 25] {
+      var hit: AXUIElement?
+      guard AXUIElementCopyElementAtPosition(root, Float(bounds.minX + bounds.width * 0.61),
+                                             Float(bounds.maxY - offset), &hit) == .success else { continue }
+      for _ in 0..<5 {
+        guard let candidate = hit, let candidateRole = Self.attr(candidate, "AXRole") as? String else { break }
+        if ["AXTextArea", "AXTextField"].contains(candidateRole) { return candidate }
+        guard ["AXGroup", "AXStaticText"].contains(candidateRole) else { break }
+        hit = Self.element(Self.attr(candidate, "AXParent"))
+      }
+    }
+    return nil
+  }
+
+  nonisolated static func selection(_ field: AXUIElement, key: String = "AXSelectedTextRange") -> CFRange? {
+    var result = CFRange()
+    guard let value = attr(field, key), CFGetTypeID(value) == AXValueGetTypeID(),
+          AXValueGetValue(value as! AXValue, .cfRange, &result) else { return nil }
+    return result
+  }
+
+  private func caretBounds(_ field: AXUIElement, at position: Int, inside box: CGRect) -> CGRect? {
+    func bounds(_ location: Int, length: Int) -> CGRect? {
+      var range = CFRange(location: location, length: length)
+      var result: CFTypeRef?
+      var rect = CGRect.zero
+      guard let input = AXValueCreate(.cfRange, &range),
+            AXUIElementCopyParameterizedAttributeValue(field, "AXBoundsForRange" as CFString, input, &result) == .success,
+            let result, CFGetTypeID(result) == AXValueGetTypeID(), AXValueGetValue(result as! AXValue, .cgRect, &rect),
+            rect.height >= 6, rect.width >= 0, rect.width < box.width / 2,
+            box.insetBy(dx: -1, dy: -2).contains(CGPoint(x: rect.maxX, y: rect.midY))
+      else { return nil }
+      return CGRect(x: rect.maxX, y: max(rect.minY, box.minY), width: 0, height: min(rect.height, box.height))
+    }
+    if let caret = bounds(position, length: 0) { return caret }
+    return position > 0 ? bounds(position - 1, length: 1) : nil
+  }
+
+  nonisolated static func draftText(_ value: String, selection: CFRange, web: Bool) -> String? {
+    guard selection.length == 0, selection.location > 0 else { return nil }
+    var text = value
+    if web && text.last == "\n" { text.removeLast() }
+    guard selection.location == text.utf16.count, !text.contains("\u{feff}"),
+          DraftCompletion.canComplete(text) else { return nil }
+    return text
+  }
+
+  private func verifiedDraft(_ field: AXUIElement, app: SupportedChatApp, role: String, box: CGRect) -> (text: String, caret: CGRect)? {
+    guard ["AXTextField", "AXTextArea"].contains(role),
+          (Self.selection(field, key: "AXMarkedTextRange")?.length ?? 0) == 0,
+          let selection = Self.selection(field),
+          let count = Self.attr(field, "AXNumberOfCharacters") as? Int,
+          count > 0, count <= DraftCompletion.maximumLength + 1,
+          let value = Self.attr(field, "AXValue") as? String,
+          let text = Self.draftText(value, selection: selection, web: app != .messages) else { return nil }
+    if let caret = caretBounds(field, at: selection.location, inside: box) { return (text, caret) }
+    // Chromium sometimes has no range geometry but exposes the full single line as
+    // one text leaf. Its right edge is usable only when it represents the entire draft.
+    guard app != .messages, let lines = Self.attr(field, "AXChildren") as? [AXUIElement], lines.count == 1,
+          let leaves = Self.attr(lines[0], "AXChildren") as? [AXUIElement], leaves.count == 1,
+          Self.attr(leaves[0], "AXRole") as? String == "AXStaticText",
+          Self.attr(leaves[0], "AXValue") as? String == text,
+          let line = frame(leaves[0]), line.height < 38, line.maxX < box.maxX - 10,
+          line.minX >= box.minX - 1, line.minX < box.minX + 10, abs(line.midY - box.midY) < 5 else { return nil }
+    return (text, CGRect(x: line.maxX, y: line.minY, width: 0, height: line.height))
+  }
+
+  func read() -> (FocusedComposerSnapshot, AXUIElement, AXUIElement, ConversationAnchor)? {
     let config = configProvider()
     guard AXIsProcessTrusted() else { return nil }
     guard !IsSecureEventInputEnabled() else {
@@ -287,7 +400,7 @@ import Carbon
     // Resolve the actual focused process through AX and require both identities to agree.
     guard let root = Self.element(Self.attr(AXUIElementCreateSystemWide(), "AXFocusedApplication"))
     else {
-      RuntimeDiagnostics.record("Focus", "Unable to identify the focused application. Refocus the chat.", issue: true)
+      RuntimeDiagnostics.record("Focus", "Waiting for a focused application")
       return nil
     }
     var pid: pid_t = 0
@@ -295,16 +408,17 @@ import Carbon
             workspacePID: app.processIdentifier, focusedPID: pid, bundleID: id,
             focusedBundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier)
     else {
-      RuntimeDiagnostics.record("Focus", "Unable to confirm the foreground process. Refocus the chat.", issue: true)
+      RuntimeDiagnostics.record("Focus", "Waiting for foreground process confirmation")
       return nil
     }
-    // Electron apps (Discord) MUST ONLY use AXManualAccessibility — setting AXEnhancedUserInterface
-    // puts Electron/Slate.js into macOS VoiceOver mode which breaks Backspace in Discord's composer!
+    // Do not change the editor's accessibility mode if it already exposes its focused element.
     let lowerID = id.lowercased()
     let isElectronApp = lowerID.contains("discord")
     let isChromiumBrowser = ["chrome", "brave", "edgemac", "thebrowser.browser", "chromium"].contains(where: lowerID.contains)
     if (isElectronApp || isChromiumBrowser), enhancedPID != pid, Date() >= nextEnhanceRetryAt {
-      if isElectronApp {
+      if Self.element(Self.attr(root, "AXFocusedUIElement")) != nil {
+        enhancedPID = pid
+      } else if isElectronApp {
         if AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success {
           enhancedPID = pid
         } else {
@@ -312,9 +426,7 @@ import Carbon
         }
       } else {
         // Only enable AXEnhancedUserInterface on Chromium browsers if the focused element isn't already exposed.
-        if Self.element(Self.attr(root, "AXFocusedUIElement")) != nil {
-          enhancedPID = pid
-        } else if AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) == .success {
+        if AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) == .success {
           enhancedPID = pid
         } else {
           nextEnhanceRetryAt = Date().addingTimeInterval(2.0)
@@ -322,25 +434,38 @@ import Carbon
       }
     }
 
-    guard let field = Self.element(Self.attr(root, "AXFocusedUIElement")),
+    guard let focused = Self.element(Self.attr(root, "AXFocusedUIElement")),
           let window = Self.element(Self.attr(root, "AXFocusedWindow")),
-          let box = frame(field),
           let bounds = frame(window)
     else {
-      RuntimeDiagnostics.record("Focus", "Focus a visible composer in the chat window.", issue: true)
+      RuntimeDiagnostics.record("Focus", "Waiting for a visible composer")
       return nil
     }
 
     let windowTitle = Self.attr(window, "AXTitle") as? String ?? ""
     let isBrowser = config.enabledBrowserBundleIDs.contains(where: { $0.lowercased() == id.lowercased() })
-    let docResult = resolveTopLevelDocument(from: field, window: window, windowBounds: bounds)
+    var field = focused
+    var docResult = resolveTopLevelDocument(from: focused, window: window, windowBounds: bounds)
     // Require a completed ancestry walk binding the focused field to the focused window.
     guard docResult.reachedWindow else {
-      RuntimeDiagnostics.record("Focus", "Unable to verify the focused window. Refocus the composer.", issue: true)
+      RuntimeDiagnostics.record("Focus", "Waiting for a verified chat window")
       return nil
     }
     let url = docResult.url
     let isPrivate = detectPrivateWindow(window: window, windowTitle: windowTitle, url: url)
+    guard privacy.isWindowMetadataAllowed(windowTitle: windowTitle, browserURL: url,
+                                          isPrivateWindow: isPrivate, config: config) else { return nil }
+    if let preview = previewComposer(root: root, focused: focused, path: docResult.path,
+                                     url: url, bounds: docResult.contentFrame ?? bounds,
+                                     bundleID: id, config: config) {
+      let document = resolveTopLevelDocument(from: preview, window: window, windowBounds: bounds)
+      guard document.reachedWindow, document.url == url,
+            document.contentFrame == docResult.contentFrame else { return nil }
+      field = preview
+      docResult = document
+    }
+    guard let box = frame(field) else { return nil }
+    let hasKeyboardFocus = CFEqual(field, focused)
 
     // Evaluate FULL eligibility BEFORE reading AXNumberOfCharacters or AXValue.
     let role = Self.attr(field, "AXRole") as? String ?? ""
@@ -351,7 +476,7 @@ import Carbon
     let placeholder = Self.attr(field, "AXPlaceholderValue") as? String
     let secure =
       IsSecureEventInputEnabled() || role == "AXSecureTextField" || subrole == "AXSecureTextField"
-    guard case .allow = privacy.evaluateEligibility(
+    guard case .allow(let chatApp) = privacy.evaluateEligibility(
       bundleIdentifier: id,
       windowTitle: windowTitle,
       browserURL: url,
@@ -363,7 +488,7 @@ import Carbon
       isSecureField: secure,
       config: config
     ) else {
-      RuntimeDiagnostics.record("Focus", "Focus an eligible chat composer in a regular window.", issue: true)
+      RuntimeDiagnostics.record("Focus", "Outside an eligible chat composer")
       return nil
     }
 
@@ -407,15 +532,9 @@ import Carbon
       token = UUID()
     }
 
-    var range = CFRange(location: 0, length: 0)
-    var out: CFTypeRef?
-    var caret = CGRect.zero
-    let hasCaret =
-      AXUIElementCopyParameterizedAttributeValue(
-        field, "AXBoundsForRange" as CFString, AXValueCreate(.cfRange, &range)!, &out) == .success
-      && out.map {
-        CFGetTypeID($0) == AXValueGetTypeID() && AXValueGetValue($0 as! AXValue, .cgRect, &caret)
-      } == true
+    let draft = !empty && hasKeyboardFocus && config.conversation.continueWhileTyping
+      ? verifiedDraft(field, app: chatApp, role: role, box: box) : nil
+    let caret = empty ? caretBounds(field, at: 0, inside: box) : draft?.caret
 
     let snapshot = FocusedComposerSnapshot(
       focusToken: token,
@@ -427,23 +546,38 @@ import Carbon
       windowFrameAX: bounds,
       inputFrameAX: box,
       contentFrameAX: contentFrame,
-      caretFrameAX: hasCaret && caret.height > 0 && box.contains(caret) ? caret : nil,
+      caretFrameAX: caret,
       axRole: role,
       axSubrole: subrole,
       axDescription: axDescription.isEmpty ? nil : axDescription,
       isSecureField: false,
       isPrivateWindow: isPrivate,
       isEmpty: empty,
+      hasKeyboardFocus: hasKeyboardFocus,
+      draft: draft?.text,
       placeholderValue: placeholder,
       processID: pid
     )
-    RuntimeDiagnostics.record("Focus", empty ? "Verified empty composer" : "Composer contains a draft or has unknown length")
-    return (snapshot, field, window)
+    RuntimeDiagnostics.record("Focus", empty ? "Verified empty composer" : (draft == nil ? "Composer contains a draft or has unknown length" : "Verified draft and end caret"))
+    return (snapshot, field, window, ConversationAnchor(path: docResult.path, app: chatApp, settings: config.conversation))
+  }
+
+  // An edit often produces simultaneous selection, value and layout notifications.
+  // Collapse the burst before asking the host for the full focus ancestry.
+  private func scheduleRefresh() {
+    guard scheduledRefresh == nil else { return }
+    scheduledRefresh = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(16))
+      guard !Task.isCancelled, let self else { return }
+      self.scheduledRefresh = nil
+      self.refresh()
+    }
   }
 
   @objc private func refresh() {
     let result = read()
-    if let (s, field, window) = result {
+    if let (s, field, window, context) = result {
+      anchor = context
       activeElement = field
       activeFocusToken = s.focusToken
       if observedElement != field || observedWindow != window {
@@ -454,7 +588,7 @@ import Carbon
           { _, _, _, context in
             guard let context else { return }
             let tracker = Unmanaged<AccessibilityTracker>.fromOpaque(context).takeUnretainedValue()
-            MainActor.assumeIsolated { tracker.refresh() }
+            MainActor.assumeIsolated { tracker.scheduleRefresh() }
           }, &newObserver) == .success, let newObserver
         {
           observer = newObserver
@@ -476,6 +610,7 @@ import Carbon
       }
     } else {
       detach()
+      anchor = nil
       activeElement = nil
       activeFocusToken = nil
     }

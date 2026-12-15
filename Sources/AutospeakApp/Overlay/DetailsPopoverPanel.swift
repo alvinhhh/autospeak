@@ -60,10 +60,8 @@ private struct DetailsView: View {
         VStack(alignment: .leading, spacing: 10) {
           if let manualCopy = c.pendingManualCopyReply {
             VStack(alignment: .leading, spacing: 6) {
-              Text("Copy Reply Manually").bold()
-              Text("This app does not allow direct element-bound text insertion. Click Copy to paste safely.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+              Text("Couldn’t confirm insertion").bold()
+              Text("Check the textbox before pasting.").font(.caption).foregroundStyle(.secondary)
               Text(manualCopy)
                 .textSelection(.enabled)
               HStack {
@@ -80,12 +78,12 @@ private struct DetailsView: View {
           }
           if let preview = c.previewedTruncatedSuggestion {
             VStack(alignment: .leading, spacing: 6) {
-              Text("Full Inline Reply Preview").bold()
+              Text("Full suggestion").bold()
               Text(preview.text)
                 .textSelection(.enabled)
               HStack {
                 let previewToken: DisplayedSuggestionToken? = c.activeSnapshot.flatMap { snap in
-                  guard !c.isBusy, snap.isEmpty, c.bundleGenerationID == c.currentGenerationID else { return nil }
+                  guard !c.isBusy, snap.canSuggestInline, snap.hasKeyboardFocus, c.bundleGenerationID == c.currentGenerationID else { return nil }
                   return DisplayedSuggestionToken(
                     generationID: c.bundleGenerationID,
                     suggestionID: preview.id,
@@ -110,10 +108,10 @@ private struct DetailsView: View {
           }
           if let b = c.currentBundle {
             if !b.topicSummary.isEmpty {
-              Text("Topic / Context Breakdown").bold()
+              Text("Conversation").bold()
               Text(b.topicSummary)
             }
-            if !b.terms.isEmpty { Text("Terms & Slang Explained").bold() }
+            if !b.terms.isEmpty { Text("Terms and slang").bold() }
             ForEach(Array(b.terms.prefix(PromptSanitizer.maxTerms))) {
               Text($0.term).bold() + Text("  " + $0.explanation)
             }
@@ -121,7 +119,9 @@ private struct DetailsView: View {
               Text("Answer").bold()
               Text(answer)
             }
-            Text("Suggested Replies (1–5)").bold()
+            if !b.suggestions.isEmpty {
+              Text(c.activeSnapshot?.draft == nil ? "Suggested replies" : "Suggested endings").bold()
+            }
             ForEach(Array(b.suggestions.prefix(5).enumerated()), id: \.element.id) { i, s in
               let token = c.displayedToken(forSuggestionAt: i)
               HStack(spacing: 6) {
@@ -137,7 +137,7 @@ private struct DetailsView: View {
                     Text(s.tone).font(.caption).padding(3).background(.thinMaterial, in: Capsule())
                   }
                 }
-                .disabled(c.activeSnapshot?.isEmpty != true || c.isBusy || token == nil)
+                .disabled(c.isBusy || token == nil)
                 Button {
                   NSPasteboard.general.clearContents()
                   NSPasteboard.general.setString(s.text, forType: .string)
@@ -148,18 +148,18 @@ private struct DetailsView: View {
               }
             }
           }
-          if let error = c.lastErrorMessage { Text(error).foregroundStyle(.red) }
+          if let error = c.lastErrorMessage, c.pendingManualCopyReply == nil { Text(error).foregroundStyle(.red) }
         }.frame(maxWidth: .infinity, alignment: .leading)
       }
       HStack {
         TextField("Ask what a term means or steer the reply", text: $prompt)
-        Button("Send") {
+        Button("Ask") {
           let input = prompt
           prompt = ""
           Task { await c.submitSteeringPrompt(input) }
-        }
+        }.disabled(c.isBusy || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       }
-      Text("Replies are inserted only — never auto-sent. Press ⌥D to close.").font(.caption)
+      Text("Choose a suggestion to insert it as a draft.").font(.caption).foregroundStyle(.secondary)
     }
     .padding()
     .background(.regularMaterial)

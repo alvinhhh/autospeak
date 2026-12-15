@@ -176,6 +176,13 @@ public struct FocusedComposerSnapshot: Equatable, Sendable {
     public let isPrivateWindow: Bool
     /// True if the field currently has positive evidence of zero user-entered text.
     public let isEmpty: Bool
+    /// A selected thread may expose a visible composer before it owns keyboard focus.
+    public let hasKeyboardFocus: Bool
+    /// Only populated with consent, a collapsed selection and a verified end-of-draft caret.
+    public let draft: String?
+    public var canSuggestInline: Bool {
+        isEmpty || (hasKeyboardFocus && draft?.isEmpty == false && caretFrameAX != nil)
+    }
     /// Detected placeholder text exposed by AX, if any.
     public let placeholderValue: String?
     /// Window process identifier.
@@ -184,17 +191,17 @@ public struct FocusedComposerSnapshot: Equatable, Sendable {
     /// Messages resizes an edited composer when its Send button appears. Only post-write
     /// readback may allow that reflow. The focused element, conversation and viewport stay bound.
     public func matchesFocusTarget(_ other: Self, allowInputReflow: Bool = false) -> Bool {
-        focusToken == other.focusToken && bundleIdentifier == other.bundleIdentifier &&
+        focusToken == other.focusToken && hasKeyboardFocus == other.hasKeyboardFocus && bundleIdentifier == other.bundleIdentifier &&
         processID == other.processID && windowID == other.windowID &&
         windowTitle == other.windowTitle && browserURL == other.browserURL &&
         windowFrameAX == other.windowFrameAX && contentFrameAX == other.contentFrameAX &&
-        (inputFrameAX == other.inputFrameAX || allowInputReflow)
+        (allowInputReflow || (inputFrameAX == other.inputFrameAX && draft == other.draft))
     }
 
     /// Caret geometry is a drawing hint. A blinking caret must not invalidate a verified action.
     public func matchesComposer(_ other: Self?) -> Bool {
         guard var other else { return false }
-        other.caretFrameAX = caretFrameAX
+        if draft == nil { other.caretFrameAX = caretFrameAX }
         return self == other
     }
 
@@ -215,6 +222,8 @@ public struct FocusedComposerSnapshot: Equatable, Sendable {
         isSecureField: Bool,
         isPrivateWindow: Bool = false,
         isEmpty: Bool,
+        hasKeyboardFocus: Bool = true,
+        draft: String? = nil,
         placeholderValue: String? = nil,
         processID: Int32 = 0
     ) {
@@ -234,6 +243,8 @@ public struct FocusedComposerSnapshot: Equatable, Sendable {
         self.isSecureField = isSecureField
         self.isPrivateWindow = isPrivateWindow
         self.isEmpty = isEmpty
+        self.hasKeyboardFocus = hasKeyboardFocus
+        self.draft = isEmpty ? nil : draft
         self.placeholderValue = placeholderValue
         self.processID = processID
     }
@@ -349,6 +360,8 @@ public struct SuggestionRequest: Equatable, Sendable {
     public let app: SupportedChatApp
     public let windowTitle: String
     public let ocrTranscript: String
+    public let contextCharacterLimit: Int
+    public let draftPrefix: String?
     public let mode: SuggestionRequestMode
     public let userSteeringPrompt: String?
     public let personaStyle: ReplyPersonaStyle
@@ -360,6 +373,8 @@ public struct SuggestionRequest: Equatable, Sendable {
         app: SupportedChatApp,
         windowTitle: String,
         ocrTranscript: String,
+        contextCharacterLimit: Int = 4_000,
+        draftPrefix: String? = nil,
         mode: SuggestionRequestMode,
         userSteeringPrompt: String? = nil,
         personaStyle: ReplyPersonaStyle = .casualLowercase,
@@ -369,6 +384,8 @@ public struct SuggestionRequest: Equatable, Sendable {
         self.app = app
         self.windowTitle = windowTitle
         self.ocrTranscript = ocrTranscript
+        self.contextCharacterLimit = min(ConversationPreferences.maximumCharacters, max(1, contextCharacterLimit))
+        self.draftPrefix = draftPrefix
         self.mode = mode
         self.userSteeringPrompt = userSteeringPrompt
         self.personaStyle = personaStyle
@@ -425,6 +442,12 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
     public var codexModel: String?
     public var codexTimeoutSeconds: TimeInterval
     public var maxGhostTextCharacters: Int
+    // An absent key in pre-history preferences preserves all existing app and privacy settings.
+    private var conversationPreferences: ConversationPreferences?
+    public var conversation: ConversationPreferences {
+        get { conversationPreferences ?? .init() }
+        set { conversationPreferences = newValue }
+    }
 
     public init(
         isEnabled: Bool = true,
@@ -474,7 +497,8 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
         codexExecutablePath: String? = nil,
         codexModel: String? = nil,
         codexTimeoutSeconds: TimeInterval = 25.0,
-        maxGhostTextCharacters: Int = 140
+        maxGhostTextCharacters: Int = 140,
+        conversation: ConversationPreferences? = nil
     ) {
         self.isEnabled = isEnabled
         self.enabledApps = enabledApps
@@ -491,6 +515,7 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
         self.codexModel = codexModel
         self.codexTimeoutSeconds = codexTimeoutSeconds
         self.maxGhostTextCharacters = maxGhostTextCharacters
+        self.conversationPreferences = conversation
     }
 }
 
@@ -556,6 +581,8 @@ public struct GhostOverlayRenderPlan: Equatable, Sendable {
     public let fontSize: CGFloat
     /// Feather width in points for gradient clone edges.
     public let featherWidth: CGFloat
+    /// Inferred baseline of a native placeholder, in local bottom-left points.
+    public let baseline: CGFloat?
 
     public init(
         overlayFrameAppKit: CGRect,
@@ -566,7 +593,8 @@ public struct GhostOverlayRenderPlan: Equatable, Sendable {
         sampledBackgroundColor: RGBA8Color,
         ghostTextColor: RGBA8Color,
         fontSize: CGFloat,
-        featherWidth: CGFloat
+        featherWidth: CGFloat,
+        baseline: CGFloat? = nil
     ) {
         self.overlayFrameAppKit = overlayFrameAppKit
         self.textRectLocal = textRectLocal
@@ -577,6 +605,7 @@ public struct GhostOverlayRenderPlan: Equatable, Sendable {
         self.ghostTextColor = ghostTextColor
         self.fontSize = fontSize
         self.featherWidth = featherWidth
+        self.baseline = baseline
     }
 }
 
@@ -588,17 +617,20 @@ public protocol SuggestionBackend: Sendable {
 
 public struct CapturedWindowContext: Sendable {
     public let transcript: String
+    public let page: ConversationPage?
     public let screenshotPNGData: Data?
     public let composerBackgroundPatch: CGImage?
     public let composerCropOriginInWindowPixels: CGPoint
 
     public init(
         transcript: String,
+        page: ConversationPage? = nil,
         screenshotPNGData: Data? = nil,
         composerBackgroundPatch: CGImage? = nil,
         composerCropOriginInWindowPixels: CGPoint = .zero
     ) {
         self.transcript = transcript
+        self.page = page
         self.screenshotPNGData = screenshotPNGData
         self.composerBackgroundPatch = composerBackgroundPatch
         self.composerCropOriginInWindowPixels = composerCropOriginInWindowPixels
@@ -610,6 +642,13 @@ public protocol WindowContextCapturing: Sendable {
         for snapshot: FocusedComposerSnapshot,
         includePNGData: Bool
     ) async throws -> CapturedWindowContext
+    func recheckText(for snapshot: FocusedComposerSnapshot) async throws -> CapturedWindowContext
+}
+
+public extension WindowContextCapturing {
+    func recheckText(for snapshot: FocusedComposerSnapshot) async throws -> CapturedWindowContext {
+        try await captureContext(for: snapshot, includePNGData: false)
+    }
 }
 
 public protocol TextInserting: Sendable {

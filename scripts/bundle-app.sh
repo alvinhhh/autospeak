@@ -82,9 +82,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -92,7 +92,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Autospeak reads only the active conversation window locally to suggest inline replies.</string>
+    <string>Autospeak samples the active chat window to position suggestions and read visible text when needed. Chat text goes to the selected model. More Details can also include an image if enabled.</string>
 </dict>
 </plist>
 PLIST

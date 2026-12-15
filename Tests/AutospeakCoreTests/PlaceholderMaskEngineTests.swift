@@ -49,6 +49,53 @@ final class PlaceholderMaskEngineTests: XCTestCase {
         XCTAssertEqual(plan.textRectLocal.height, 15)
     }
 
+    func testCompactFieldsMatchTheNativeTextAndPreserveDraftPixels() throws {
+        for (app, height, font, x) in [(SupportedChatApp.messages, 31, 13, 5),
+                                      (.discord, 56, 16, 1), (.instagram, 15, 12, 1)] {
+            for scale in [1, 2] {
+                let box = CGRect(x: 120, y: 730, width: 560, height: height)
+                let screen = DisplayDescriptor(id: 1, appKitFrame: CGRect(x: 0, y: 0, width: 1360, height: 900),
+                                               scaleFactor: CGFloat(scale), isPrimary: true)
+                let ctx = try XCTUnwrap(CGContext(data: nil, width: 560 * scale, height: height * scale, bitsPerComponent: 8,
+                    bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                ctx.setFillColor(CGColor(gray: 0.13, alpha: 1))
+                ctx.fill(CGRect(x: 0, y: 0, width: ctx.width, height: ctx.height))
+                ctx.textPosition = CGPoint(x: x * scale, y: Int((Double(height) * 0.5 - Double(font) * 0.35) * Double(scale)))
+                let label = app == .messages ? "iMessage" : "Message…"
+                CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: label, attributes: [
+                    .init(kCTFontAttributeName as String): CTFontCreateUIFontForLanguage(.system, CGFloat(font * scale), nil)!,
+                    .init(kCTForegroundColorAttributeName as String): CGColor(gray: 0.55, alpha: 1)
+                ])), ctx)
+                let patch = try XCTUnwrap(ctx.makeImage())
+                func renderPlan(draft: String?) throws -> GhostOverlayRenderPlan {
+                    let caret = draft == nil ? nil : CGRect(x: 196.5, y: box.midY - 7, width: 0, height: 14)
+                    let snapshot = FocusedComposerSnapshot(bundleIdentifier: "", appName: "", windowTitle: "",
+                        windowFrameAX: screen.appKitFrame, inputFrameAX: box, caretFrameAX: caret,
+                        axRole: app == .messages ? "AXTextField" : "AXTextArea", isSecureField: false,
+                        isEmpty: draft == nil, draft: draft)
+                    return try engine.buildRenderPlan(snapshot: snapshot, app: app, displays: [screen], composerPatchImage: patch)
+                }
+                let empty = try renderPlan(draft: nil)
+                XCTAssertLessThanOrEqual(empty.maskRectLocal.minX, CGFloat(x))
+                XCTAssertLessThan(abs(CGFloat(font) - empty.fontSize), 2.1)
+                XCTAssertNotNil(empty.baseline)
+                XCTAssertLessThan(empty.maskRectLocal.maxX, 125)
+                let typing = try renderPlan(draft: "maybe")
+                XCTAssertTrue(typing.maskRectLocal.isEmpty)
+                XCTAssertGreaterThan(typing.textRectLocal.minX, 76.5)
+                let result = try engine.renderOverlayImageDetailed(plan: typing, ghostText: " tomorrow?", composerPatchImage: patch)
+                XCTAssertTrue(result.didDrawText)
+                XCTAssertFalse(result.wasTruncated)
+                let data = try XCTUnwrap(result.image.dataProvider?.data) as Data
+                for y in 0..<result.image.height {
+                    let start = y * result.image.bytesPerRow
+                    XCTAssertTrue(data[start..<(start + 77 * scale * 4)].allSatisfy { $0 == 0 })
+                }
+            }
+        }
+    }
+
     func testErasureAndGhost() throws {
         for app in [SupportedChatApp.discord, .instagram, .messages] {
             let dirty = try scene(app, placeholder: true), clean = try scene(app, placeholder: false)

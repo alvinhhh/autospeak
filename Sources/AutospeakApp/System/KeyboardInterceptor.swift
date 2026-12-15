@@ -13,26 +13,65 @@ private struct LockedTapSnapshot: Sendable {
   var machine = KeyboardStateMachine()
   var expectedPID: Int32 = 0
   var frontmostPID: Int32 = 0
+  var expectedBundle: String?
   var isBusy = false
   /// All valid suggestion tokens for the current generation, indexed identically to `machine.suggestions`.
   var tokens: [DisplayedSuggestionToken] = []
 }
 
+/// AX queries and rendering may block the main run loop. Ordinary keystrokes must
+/// return to the target without waiting for either one.
+private final class TapThread: @unchecked Sendable {
+  let port: CFMachPort
+  let source: CFRunLoopSource
+  private let runLoop = OSAllocatedUnfairLock<CFRunLoop?>(uncheckedState: nil)
+
+  init(_ port: CFMachPort) {
+    self.port = port
+    source = CFMachPortCreateRunLoopSource(nil, port, 0)
+  }
+
+  func run(keepingAlive state: TapState) {
+    Thread.detachNewThread { [self, state] in
+      Thread.current.name = "Autospeak keyboard"
+      Thread.current.qualityOfService = .userInteractive
+      let loop = CFRunLoopGetCurrent()!
+      runLoop.withLockUnchecked { $0 = loop }
+      defer { runLoop.withLockUnchecked { $0 = nil } }
+      guard CFMachPortIsValid(port) else { return }
+      CFRunLoopAddSource(loop, source, .commonModes)
+      CGEvent.tapEnable(tap: port, enable: true)
+      withExtendedLifetime(state) {
+        while CFMachPortIsValid(port) {
+          CFRunLoopRunInMode(.defaultMode, 10, false)
+        }
+      }
+    }
+  }
+
+  func stop() {
+    CFMachPortInvalidate(port)
+    CFRunLoopSourceInvalidate(source)
+    runLoop.withLockUnchecked { if let loop = $0 { CFRunLoopStop(loop) } }
+  }
+}
+
 private final class TapState: @unchecked Sendable {
   let locked = OSAllocatedUnfairLock(initialState: LockedTapSnapshot())
   let deliver: @MainActor @Sendable (InterceptedKeyDelivery) -> Void
-  var port: CFMachPort?
-  var source: CFRunLoopSource?
+  let driver = OSAllocatedUnfairLock<TapThread?>(initialState: nil)
 
   init(_ deliver: @escaping @MainActor @Sendable (InterceptedKeyDelivery) -> Void) {
     self.deliver = deliver
   }
 
   func stop() {
-    if let source { CFRunLoopSourceInvalidate(source) }
-    if let port { CFMachPortInvalidate(port) }
-    source = nil
-    port = nil
+    let thread = driver.withLock { current in
+      defer { current = nil }
+      return current
+    }
+    locked.withLock { $0 = LockedTapSnapshot() }
+    thread?.stop()
   }
 
   deinit { stop() }
@@ -53,15 +92,19 @@ private final class TapState: @unchecked Sendable {
     ) { [weak state] note in
       let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
       let pid = app?.processIdentifier ?? 0
-      state?.locked.withLock { $0.frontmostPID = pid }
+      let id = app?.bundleIdentifier
+      state?.locked.withLock { snapshot in
+        snapshot.frontmostPID = pid == -1 && id == snapshot.expectedBundle ? snapshot.expectedPID : pid
+        if snapshot.frontmostPID != snapshot.expectedPID { snapshot.machine.isAllowedContext = false }
+      }
     }
   }
 
   func update(_ c: AutospeakCoordinator, enabled: Bool, ghostRendered: Bool, isGhostTruncated: Bool) {
     let tokens = enabled ? c.currentDisplayedTokens : []
     var m = KeyboardStateMachine()
-    m.isAllowedContext = enabled && c.activeApp != nil && !IsSecureEventInputEnabled()
-    m.isComposerEmpty = c.activeSnapshot?.isEmpty == true
+    m.isAllowedContext = enabled && c.activeApp != nil && c.activeSnapshot?.hasKeyboardFocus == true && !IsSecureEventInputEnabled()
+    m.canInsertInline = c.activeSnapshot?.canSuggestInline == true
     m.isGhostVisible = enabled && ghostRendered && c.isGhostVisible && !c.isBusy && !tokens.isEmpty
     m.isGhostTruncated = isGhostTruncated
     m.isDetailsOpen = c.isDetailsOpen
@@ -69,21 +112,23 @@ private final class TapState: @unchecked Sendable {
     m.selectedSuggestionIndex = c.selectedSuggestionIndex
     let machine = m
     let pid = enabled ? (c.activeSnapshot?.processID ?? 0) : 0
-    let activeWorkspacePID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    let frontmost = NSWorkspace.shared.frontmostApplication
+    let activeWorkspacePID = frontmost?.processIdentifier ?? 0
+    let frontmostBundle = frontmost?.bundleIdentifier
+    let expectedBundle = c.activeSnapshot?.bundleIdentifier
     let isBusy = c.isBusy
     state.locked.withLock { snap in
       snap.machine = machine
       snap.expectedPID = pid
+      snap.expectedBundle = expectedBundle
       snap.isBusy = isBusy
-      if activeWorkspacePID > 0 {
-        snap.frontmostPID = activeWorkspacePID
-      }
+      snap.frontmostPID = activeWorkspacePID == -1 && frontmostBundle == expectedBundle ? pid : activeWorkspacePID
       snap.tokens = tokens
     }
   }
 
   func start() {
-    guard state.port == nil else { return }
+    guard state.driver.withLock({ $0 == nil }) else { return }
     let mask = [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel].reduce(
       UInt64(0)
     ) { $0 | (1 << $1.rawValue) }
@@ -91,116 +136,14 @@ private final class TapState: @unchecked Sendable {
       let port = CGEvent.tapCreate(
         tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
         eventsOfInterest: mask,
-        callback: { _, type, event, context in
-          let original = Unmanaged.passUnretained(event)
-          guard let context else { return original }
-          let state = Unmanaged<TapState>.fromOpaque(context).takeUnretainedValue()
-          if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let port = state.port {
-              CGEvent.tapEnable(tap: port, enable: true)
-              RuntimeDiagnostics.record("Keyboard", "Keyboard tap re-enabled")
-            }
-            return original
-          }
-          if IsSecureEventInputEnabled() { return original }
-
-          let target = event.getIntegerValueField(.eventTargetUnixProcessID)
-          let key: KeyboardStateMachine.KeyEvent
-          if type == .scrollWheel {
-            key = .scrollOrWindowMoved
-          } else if type != .keyDown {
-            key = .mouseClick
-          } else {
-            var mods: KeyboardStateMachine.KeyModifiers = []
-            if event.flags.contains(.maskAlternate) { mods.insert(.option) }
-            if event.flags.contains(.maskCommand) { mods.insert(.command) }
-            if event.flags.contains(.maskControl) { mods.insert(.control) }
-            if event.flags.contains(.maskShift) { mods.insert(.shift) }
-            switch event.getIntegerValueField(.keyboardEventKeycode) {
-            case 48: key = .tab(modifiers: mods)
-            case 2: key = .keyD(modifiers: mods)
-            case 15: key = .keyR(modifiers: mods)
-            case 18...21:
-              key = .numberKey(
-                Int(event.getIntegerValueField(.keyboardEventKeycode)) - 17, modifiers: mods)
-            case 23: key = .numberKey(5, modifiers: mods)
-            case 53: key = .escape
-            case 36, 76: key = .returnOrEnter
-            default: key = .otherPrintableOrEditingKey
-            }
-          }
-
-          // Pure in-memory lock check — ZERO IPC (never call NSRunningApplication inside CGEventTap!).
-          let outcome: (action: KeyboardStateMachine.KeyAction, token: DisplayedSuggestionToken?, truncated: Bool, shouldDeliver: Bool)? =
-            state.locked.withLock { snap in
-              guard snap.machine.isAllowedContext, snap.expectedPID > 0 else { return nil }
-              let isFrontmost = snap.frontmostPID == snap.expectedPID || snap.frontmostPID == -1
-              guard KeyboardStateMachine.matchesDestination(
-                target: target,
-                expected: snap.expectedPID,
-                active: target == 0 && type == .keyDown && isFrontmost
-              ) else { return nil }
-              let truncatedBefore = snap.machine.isGhostTruncated
-              let hadActiveWork = snap.machine.isGhostVisible || snap.isBusy
-              let action = snap.machine.handle(key)
-              switch action {
-              case .consumeAndAcceptSuggestion(let index, let text):
-                guard snap.tokens.indices.contains(index), snap.tokens[index].text == text else {
-                  return (.passThrough, nil, truncatedBefore, false)
-                }
-                let matchedToken = snap.tokens[index]
-                snap.tokens = []
-                return (action, matchedToken, truncatedBefore, true)
-              case .consumeAndPreviewTruncated(let index, let text):
-                guard snap.tokens.indices.contains(index), snap.tokens[index].text == text else {
-                  return (.passThrough, nil, truncatedBefore, false)
-                }
-                let token = snap.tokens[index]
-                snap.tokens = []
-                return (action, token, truncatedBefore, true)
-              case .consumeAndCycleSuggestion(let index, _):
-                guard snap.tokens.indices.contains(index) else { return (.passThrough, nil, truncatedBefore, false) }
-                let token = snap.tokens[index]
-                snap.tokens = []
-                snap.machine.isGhostVisible = false
-                return (action, token, true, true)
-              case .consumeAndToggleDetails, .consumeAndRefresh:
-                return (action, nil, truncatedBefore, true)
-              case .dismissGhostAndPassThrough:
-                snap.tokens = []
-                return (action, nil, truncatedBefore, true)
-              case .passThrough:
-                // Only wake MainActor on passthrough keys (Backspace/typing/clicks) if an active ghost/request needs dismissal.
-                return (action, nil, truncatedBefore, hadActiveWork)
-              }
-            }
-
-          guard let outcome else { return original }
-          if outcome.shouldDeliver {
-            let delivery = InterceptedKeyDelivery(
-              event: key,
-              expectedToken: outcome.token,
-              isGhostTruncated: outcome.truncated
-            )
-            Task { @MainActor in state.deliver(delivery) }
-          }
-          switch outcome.action {
-          case .consumeAndAcceptSuggestion, .consumeAndPreviewTruncated, .consumeAndCycleSuggestion,
-            .consumeAndToggleDetails, .consumeAndRefresh:
-            RuntimeDiagnostics.record("Shortcut", "Verified shortcut intercepted")
-            return nil
-          default:
-            return original
-          }
-        }, userInfo: Unmanaged.passUnretained(state).toOpaque())
+        callback: handleKeyboardEvent, userInfo: Unmanaged.passUnretained(state).toOpaque())
     else {
       RuntimeDiagnostics.record("Keyboard", "Keyboard tap unavailable. Check Device Control and reopen Autospeak.", issue: true)
       return
     }
-    state.port = port
-    state.source = CFMachPortCreateRunLoopSource(nil, port, 0)
-    CFRunLoopAddSource(CFRunLoopGetMain(), state.source, .commonModes)
-    CGEvent.tapEnable(tap: port, enable: true)
+    let thread = TapThread(port)
+    state.driver.withLock { $0 = thread }
+    thread.run(keepingAlive: state)
     RuntimeDiagnostics.record("Keyboard", "Keyboard tap enabled")
   }
 
@@ -215,4 +158,119 @@ private final class TapState: @unchecked Sendable {
     }
     state.stop()
   }
+
+  deinit { state.stop() }
+}
+
+// A standalone callback must not inherit the main actor of start(). The system
+// calls it on the tap's event loop, even for keys unrelated to Autospeak.
+func handleKeyboardEvent(
+  _ proxy: CGEventTapProxy, _ type: CGEventType, _ event: CGEvent,
+  _ context: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+  let original = Unmanaged.passUnretained(event)
+  guard let context else { return original }
+  let state = Unmanaged<TapState>.fromOpaque(context).takeUnretainedValue()
+  if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+    if let thread = state.driver.withLock({ $0 }) {
+      CGEvent.tapEnable(tap: thread.port, enable: true)
+      RuntimeDiagnostics.record("Keyboard", "Keyboard tap re-enabled")
+    }
+    return original
+  }
+  if IsSecureEventInputEnabled() { return original }
+
+  let target = event.getIntegerValueField(.eventTargetUnixProcessID)
+  let key = keyboardAction(for: event, type: type)
+
+  // Pure in-memory lock check — ZERO IPC (never call NSRunningApplication inside CGEventTap!).
+  let outcome: (action: KeyboardStateMachine.KeyAction, token: DisplayedSuggestionToken?, truncated: Bool, shouldDeliver: Bool)? =
+    state.locked.withLock { snap in
+      guard snap.machine.isAllowedContext, snap.expectedPID > 0 else { return nil }
+      let isFrontmost = snap.frontmostPID == snap.expectedPID
+      guard KeyboardStateMachine.matchesDestination(
+        target: target,
+        expected: snap.expectedPID,
+        active: target == 0 && type == .keyDown && isFrontmost
+      ) else { return nil }
+      let truncatedBefore = snap.machine.isGhostTruncated
+      let hadActiveWork = snap.machine.isGhostVisible || snap.isBusy
+      let action = snap.machine.handle(key)
+      switch action {
+      case .consumeAndAcceptSuggestion(let index, let text):
+        guard snap.tokens.indices.contains(index), snap.tokens[index].text == text else {
+          return (.passThrough, nil, truncatedBefore, false)
+        }
+        let matchedToken = snap.tokens[index]
+        snap.tokens = []
+        return (action, matchedToken, truncatedBefore, true)
+      case .consumeAndPreviewTruncated(let index, let text):
+        guard snap.tokens.indices.contains(index), snap.tokens[index].text == text else {
+          return (.passThrough, nil, truncatedBefore, false)
+        }
+        let token = snap.tokens[index]
+        snap.tokens = []
+        return (action, token, truncatedBefore, true)
+      case .consumeAndCycleSuggestion(let index, _):
+        guard snap.tokens.indices.contains(index) else { return (.passThrough, nil, truncatedBefore, false) }
+        let token = snap.tokens[index]
+        snap.tokens = []
+        snap.machine.isGhostVisible = false
+        return (action, token, true, true)
+      case .consumeAndToggleDetails, .consumeAndRefresh:
+        return (action, nil, truncatedBefore, true)
+      case .dismissGhostAndPassThrough:
+        snap.tokens = []
+        return (action, nil, truncatedBefore, true)
+      case .passThrough:
+        // Only wake MainActor on passthrough keys (Backspace/typing/clicks) if an active ghost/request needs dismissal.
+        return (action, nil, truncatedBefore, hadActiveWork)
+      }
+    }
+
+  guard let outcome else { return original }
+  if outcome.shouldDeliver {
+    let delivery = InterceptedKeyDelivery(
+      event: key,
+      expectedToken: outcome.token,
+      isGhostTruncated: outcome.truncated
+    )
+    Task { @MainActor in state.deliver(delivery) }
+  }
+  switch outcome.action {
+  case .consumeAndAcceptSuggestion, .consumeAndPreviewTruncated, .consumeAndCycleSuggestion,
+    .consumeAndToggleDetails, .consumeAndRefresh:
+    RuntimeDiagnostics.record("Shortcut", "Verified shortcut intercepted")
+    return nil
+  default:
+    return original
+  }
+}
+
+func keyboardAction(for event: CGEvent, type: CGEventType) -> KeyboardStateMachine.KeyEvent {
+  let key: KeyboardStateMachine.KeyEvent
+  if type == .scrollWheel {
+    key = .scrollOrWindowMoved
+  } else if type != .keyDown {
+    key = .mouseClick
+  } else {
+    var mods: KeyboardStateMachine.KeyModifiers = []
+    if event.flags.contains(.maskAlternate) { mods.insert(.option) }
+    if event.flags.contains(.maskCommand) { mods.insert(.command) }
+    if event.flags.contains(.maskControl) { mods.insert(.control) }
+    if event.flags.contains(.maskShift) { mods.insert(.shift) }
+    switch event.getIntegerValueField(.keyboardEventKeycode) {
+    case 48: key = .tab(modifiers: mods)
+    case 2: key = .keyD(modifiers: mods)
+    case 15: key = .keyR(modifiers: mods)
+    case 18...21:
+      key = .numberKey(
+        Int(event.getIntegerValueField(.keyboardEventKeycode)) - 17, modifiers: mods)
+    case 23: key = .numberKey(5, modifiers: mods)
+    case 53: key = .escape
+    case 36, 76: key = .returnOrEnter
+    default: key = .otherPrintableOrEditingKey
+    }
+  }
+  return key
 }

@@ -1,4 +1,5 @@
 import AutospeakCore
+import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
@@ -8,6 +9,18 @@ struct SettingsView: View {
   @ObservedObject private var diagnostics = RuntimeDiagnostics.shared
   @State private var login = "Unchecked"
   @State private var loginCheckGeneration = 0
+  @State private var models: [CodexModel] = []
+  @State private var customModel = false
+  @State private var modelID = ""
+  @State private var customWindow = false
+  @State private var launchStatus = SMAppService.mainApp.status
+  @State private var launchError = false
+  @State private var hosts = ""
+  @State private var exclusions = ""
+
+  private let windows = [0, 5, 15, 30, 60, 180, 360, 720, 1440, 4320, 10080]
+  private let windowNames = ["Visible only", "5 minutes", "15 minutes", "30 minutes", "1 hour", "3 hours",
+                             "6 hours", "12 hours", "24 hours", "3 days", "7 days"]
 
   private func runLoginCheck() {
     loginCheckGeneration += 1
@@ -18,114 +31,243 @@ struct SettingsView: View {
       let ok = await CodexBackend(config: snapshotConfig).checkLoginStatus()
       if loginCheckGeneration == expectedGeneration {
         login = ok ? "Signed in" : "Unavailable"
+        models = CodexModel.available()
       }
     }
   }
 
-  var body: some View {
-    Form {
-      Section("Enabled Apps") {
-        ForEach([SupportedChatApp.messages, .discord, .instagram, .genericBrowserChat], id: \.self)
-        { app in
-          Toggle(
-            app.displayName,
-            isOn: Binding(
-              get: { c.config.enabledApps.contains(app) },
-              set: {
-                if $0 { c.config.enabledApps.insert(app) } else { c.config.enabledApps.remove(app) }
-              }))
-        }
-        TextField(
-          "Allowed HTTPS browser chat hosts (comma separated)",
-          text: Binding(
-            get: { c.config.allowedBrowserChatHosts.sorted().joined(separator: ", ") },
-            set: {
-              let hosts = $0.components(separatedBy: ",")
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-              c.config.allowedBrowserChatHosts = Set(hosts)
-            }))
+  private var modelChoice: Binding<String> {
+    Binding(get: {
+      if customModel { return "-custom" }
+      guard let selected = c.config.codexModel else { return "" }
+      return models.contains { $0.id == selected } ? selected : "-custom"
+    }, set: { selected in
+      customModel = selected == "-custom"
+      if !customModel {
+        c.config.codexModel = selected.isEmpty ? nil : selected
+        modelID = selected
       }
-      Section("Style & Privacy") {
-        Picker("Persona Style", selection: $c.config.personaStyle) {
+    })
+  }
+
+  private var windowChoice: Binding<Int> {
+    Binding(get: {
+      let minutes = c.config.conversation.historyMinutes
+      return customWindow || !windows.contains(minutes) ? -1 : minutes
+    }, set: { selected in
+      customWindow = selected == -1
+      if !customWindow { c.config.conversation.historyMinutes = selected }
+      else if c.config.conversation.historyMinutes == 0 { c.config.conversation.historyMinutes = 60 }
+    })
+  }
+
+  private var suggestions: some View {
+    Form {
+      Section {
+        Picker("Model", selection: modelChoice) {
+          Text("Codex default").tag("")
+          ForEach(models) { model in Text(model.name).tag(model.id) }
+          Divider()
+          Text("Custom…").tag("-custom")
+        }
+        if modelChoice.wrappedValue == "-custom" {
+          HStack {
+            TextField("Model ID", text: $modelID)
+              .onSubmit { if CodexModel.isValidID(modelID) { c.config.codexModel = modelID } }
+            Button("Apply") { c.config.codexModel = modelID }
+              .disabled(!CodexModel.isValidID(modelID) || modelID == c.config.codexModel)
+          }
+          if modelID != c.config.codexModel {
+            Text("In use until you apply a valid ID · \(c.config.codexModel ?? "Codex default")")
+              .foregroundStyle(.secondary).font(.caption)
+          }
+        }
+        Picker("Reply style", selection: $c.config.personaStyle) {
           ForEach(ReplyPersonaStyle.allCases, id: \.self) { Text($0.displayName).tag($0) }
         }
         if c.config.personaStyle == .custom {
-          TextField("Custom style (stored locally; avoid personal secrets)", text: $c.config.customStylePrompt)
+          TextField("Style instructions", text: $c.config.customStylePrompt, axis: .vertical).lineLimit(1...3)
+          Text("Saved on this Mac and included in requests.").font(.caption).foregroundStyle(.secondary)
+        }
+      }
+      Section {
+        Toggle("Suggest automatically", isOn: $c.config.conversation.automaticSuggestions)
+        Toggle("Continue while typing", isOn: $c.config.conversation.continueWhileTyping)
+        Text("When enabled, Autospeak can send a single-line draft to the model. Tab adds only the suggested ending.")
+          .font(.caption).foregroundStyle(.secondary)
+        if c.config.conversation.automaticSuggestions {
+          secondsPicker("Typing pause", $c.config.debounceSeconds, [0.4, 0.8, 1.2, 2, 3])
+          secondsPicker("Minimum time between requests", $c.config.minimumRequestIntervalSeconds, [2, 3, 5, 10, 15, 30, 60, 120])
+        } else {
+          Text("Press ⌥R in a chat to request a suggestion.").font(.caption).foregroundStyle(.secondary)
+        }
+      }
+      Section {
+        LabeledContent("Requests since launch", value: "\(c.requestCount)")
+        Text("Local checks don’t use the model. ⌥R and More Details can request a reply immediately.")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+    }
+  }
+
+  private func secondsPicker(_ name: String, _ value: Binding<TimeInterval>, _ options: [TimeInterval]) -> some View {
+    Picker(name, selection: value) {
+      ForEach(Array(Set(options + [value.wrappedValue])).sorted(), id: \.self) { n in
+        Text("\(n.formatted()) s").tag(n)
+      }
+    }
+  }
+
+  private var history: some View {
+    Form {
+      Section {
+        Picker("Message history", selection: windowChoice) {
+          ForEach(windows.indices, id: \.self) { i in Text(windowNames[i]).tag(windows[i]) }
+          Divider()
+          Text("Custom…").tag(-1)
+        }
+        if windowChoice.wrappedValue == -1 {
           HStack {
-            Text("Stored in local preferences and sent with requests (recognized secrets redacted).")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-            Spacer()
-            Button("Clear") { c.config.customStylePrompt = "" }
+            TextField("Minutes", value: Binding(
+              get: { c.config.conversation.historyMinutes },
+              set: { c.config.conversation.historyMinutes = max(1, min(10_080, $0)) }
+            ), format: .number)
+            Stepper("Minutes", value: $c.config.conversation.historyMinutes, in: 1...10_080).labelsHidden()
           }
         }
-        Toggle("Attach cropped, redacted conversation screenshot for More Details", isOn: $c.config.attachScreenshotForDetails)
-        Text("Default is text-only. Private-browsing blocking depends on metadata exposed by your browser.")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        TextField(
-          "Excluded title keywords (comma separated)",
-          text: Binding(
-            get: { c.config.excludedTitleKeywords.joined(separator: ",") },
-            set: {
-              c.config.excludedTitleKeywords = $0.components(separatedBy: ",").map {
-                $0.trimmingCharacters(in: .whitespaces)
-              }.filter { !$0.isEmpty }
-            }))
-      }
-      Section("Codex CLI Backend") {
-        TextField(
-          "Codex binary path (blank = auto-detect trusted install)",
-          text: Binding(
-            get: { c.config.codexExecutablePath ?? "" },
-            set: { c.config.codexExecutablePath = $0.isEmpty ? nil : $0 }))
-        TextField(
-          "Model override",
-          text: Binding(
-            get: { c.config.codexModel ?? "" }, set: { c.config.codexModel = $0.isEmpty ? nil : $0 }))
-        HStack {
-          Text("Codex CLI · " + login)
-          Button("Check Login") {
-            runLoginCheck()
+        Picker("Text limit per request", selection: $c.config.conversation.contextCharacters) {
+          ForEach([4_000, 8_000, 16_000, 32_000, 64_000], id: \.self) { n in
+            Text("\(n.formatted()) characters").tag(n)
           }
+        }
+        if c.config.conversation.historyMinutes > 0 {
+          Toggle("Include visible messages without timestamps", isOn: $c.config.conversation.includeUndatedVisible)
+        }
+        secondsPicker("Check for changes", $c.config.conversation.refreshSeconds, [0.75, 1.5, 3, 5, 10, 30])
+      } footer: {
+        Text("Autospeak reads up to 512 loaded rows from the active chat, newest messages first. Missing timestamps use the time first seen. Apps may load only part of a thread.")
+      }
+      Section {
+        Toggle("Attach screenshot to More Details", isOn: $c.config.attachScreenshotForDetails)
+          .disabled(c.config.conversation.historyMinutes != 0)
+      } footer: {
+        Text(c.config.conversation.historyMinutes == 0
+             ? "Includes a screenshot of the conversation pane. Text recognition may miss sensitive details."
+             : "Select Visible only to allow screenshots. An image could include older messages.")
+      }
+    }
+  }
+
+  private var privacy: some View {
+    Form {
+      Section("Apps") {
+        ForEach([SupportedChatApp.messages, .discord, .instagram, .genericBrowserChat], id: \.self) { app in
+          Toggle(app == .instagram ? "Instagram Direct in browser" : app.displayName, isOn: Binding(
+            get: { c.config.enabledApps.contains(app) },
+            set: {
+              if $0 { c.config.enabledApps.insert(app) } else { c.config.enabledApps.remove(app) }
+            }))
+        }
+        if c.config.enabledApps.contains(.genericBrowserChat) {
+          TextField("Additional HTTPS hosts", text: $hosts)
+            .onChange(of: hosts) { _, value in
+              let list = Self.commaList(value.lowercased())
+              let selected = Set(list)
+              if selected != c.config.allowedBrowserChatHosts { c.config.allowedBrowserChatHosts = selected }
+            }
+        }
+      }
+      Section("Exclusions") {
+        TextField("Title or URL contains", text: $exclusions, axis: .vertical)
+          .lineLimit(2...5)
+          .onChange(of: exclusions) { _, value in
+            let list = Self.commaList(value)
+            if list != c.config.excludedTitleKeywords { c.config.excludedTitleKeywords = list }
+          }
+        Text("Separate keywords with commas. Private window detection depends on browser labels.")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+    }
+  }
+
+  private static func commaList(_ value: String) -> [String] {
+    value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+  }
+
+  private var system: some View {
+    Form {
+      Section {
+        Toggle("Open at login", isOn: Binding(
+          get: { launchStatus == .enabled || launchStatus == .requiresApproval },
+          set: { on in
+            do {
+              if on { try SMAppService.mainApp.register() }
+              else { try SMAppService.mainApp.unregister() }
+              launchError = false
+            } catch { launchError = true }
+            launchStatus = SMAppService.mainApp.status
+          }))
+        if launchStatus == .requiresApproval || launchError {
+          Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }
+        }
+      }
+      Section("Codex") {
+        HStack {
+          Text(login)
+          Spacer()
+          Button("Check Login") { runLoginCheck() }
+        }
+        TextField("Executable", text: Binding(
+          get: { c.config.codexExecutablePath ?? "" },
+          set: { c.config.codexExecutablePath = $0.isEmpty ? nil : $0 }), prompt: Text("Auto-detect"))
+      }
+      Section("Permissions") {
+        permission("Device Control and Data Access", granted: AXIsProcessTrusted(), pane: "Privacy_Accessibility") {
+          tracker.requestAccessibilityPermissionIfNeeded()
+        }
+        permission("Screen Recording", granted: capture.hasScreenRecordingPermission(), pane: "Privacy_ScreenCapture") {
+          capture.requestScreenRecordingPermission()
         }
       }
       if let reason = diagnostics.lastIssue {
         Section("Last diagnostic") { Text(reason) }
       }
-      Section("macOS Permissions") {
-        HStack {
-          Button(AXIsProcessTrusted() ? "Device Control (Accessibility) granted" : "Request Device Control (Accessibility)") {
-            tracker.requestAccessibilityPermissionIfNeeded()
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-              NSWorkspace.shared.open(url)
-            }
-          }
-          Button(
-            capture.hasScreenRecordingPermission()
-              ? "Screen Recording granted" : "Request Screen Recording"
-          ) {
-            capture.requestScreenRecordingPermission()
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-              NSWorkspace.shared.open(url)
-            }
+    }
+  }
+
+  private func permission(_ name: String, granted: Bool, pane: String, request: @escaping () -> Void) -> some View {
+    HStack {
+      Text(name)
+      Spacer()
+      if granted { Label("Granted", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
+      else {
+        Button("Request") {
+          request()
+          if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane) {
+            NSWorkspace.shared.open(url)
           }
         }
       }
     }
+  }
+
+  var body: some View {
+    TabView {
+      suggestions.tabItem { Label("Suggestions", systemImage: "text.bubble") }
+      history.tabItem { Label("History", systemImage: "clock") }
+      privacy.tabItem { Label("Apps & Privacy", systemImage: "hand.raised") }
+      system.tabItem { Label("System", systemImage: "gearshape") }
+    }
     .formStyle(.grouped)
-    .frame(width: 540, height: 610)
+    .frame(width: 570, height: 550)
     .task {
-      if login == "Unchecked" {
-        runLoginCheck()
-      }
+      modelID = c.config.codexModel ?? ""
+      hosts = c.config.allowedBrowserChatHosts.sorted().joined(separator: ", ")
+      exclusions = c.config.excludedTitleKeywords.joined(separator: ", ")
+      models = CodexModel.available()
+      if login == "Unchecked" { runLoginCheck() }
     }
     .onChange(of: c.config.codexExecutablePath) { _, _ in
-      loginCheckGeneration += 1
-      login = "Unchecked"
-    }
-    .onChange(of: c.config.codexModel) { _, _ in
       loginCheckGeneration += 1
       login = "Unchecked"
     }

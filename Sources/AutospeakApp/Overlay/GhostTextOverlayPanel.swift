@@ -27,6 +27,7 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
     panel.isOpaque = false
     panel.backgroundColor = .clear
     panel.hasShadow = false
+    panel.animationBehavior = .none
     panel.ignoresMouseEvents = true
     panel.level = .floating
     panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .transient, .ignoresCycle]

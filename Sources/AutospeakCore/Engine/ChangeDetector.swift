@@ -110,6 +110,11 @@ public struct ChangeDetector: Sendable {
         lastDispatch = now
     }
 
+    /// Count a started request even if a focus change cancels the result.
+    mutating func markRequestStarted(now: Date) {
+        lastDispatch = now
+    }
+
     /// Removes a specific transcript hash from dispatched history when no cached suggestion exists to restore on revisit.
     public mutating func forgetDispatched(conversationKey: String, transcriptHash: String) {
         let hashedKey = Self.fingerprint(conversationKey)

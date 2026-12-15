@@ -1,0 +1,149 @@
+import XCTest
+@testable import AutospeakCore
+
+final class ConversationHistoryTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testLegacySettingsKeepTheirOriginalPrivacyAndModelChoices() throws {
+        let legacy = AutospeakConfig(isEnabled: false, enabledApps: [.messages], excludedTitleKeywords: ["sensitive"],
+                                     attachScreenshotForDetails: true, codexModel: "local-model")
+        let data = try JSONEncoder().encode(legacy)
+        XCTAssertNil((try JSONSerialization.jsonObject(with: data) as? [String: Any])?["conversationPreferences"])
+        var loaded = try JSONDecoder().decode(AutospeakConfig.self, from: data)
+        XCTAssertEqual(legacy, loaded)
+        XCTAssertFalse(loaded.conversation.continueWhileTyping)
+        XCTAssertEqual(loaded.conversation.window, 86_400)
+        loaded.conversation.historyMinutes = 27
+        loaded.conversation.continueWhileTyping = true
+        loaded.conversation.automaticSuggestions = false
+        loaded.conversation.refreshSeconds = 5
+        loaded.codexModel = "chosen-model"
+        let updated = try JSONDecoder().decode(AutospeakConfig.self, from: JSONEncoder().encode(loaded))
+        XCTAssertEqual(updated, loaded)
+        XCTAssertEqual(updated.conversation.window, 1_620)
+        XCTAssertEqual(updated.codexModel, "chosen-model")
+        XCTAssertEqual(updated.enabledApps, [.messages])
+        XCTAssertFalse(updated.isEnabled)
+        XCTAssertTrue(updated.attachScreenshotForDetails)
+    }
+
+    func testIntervalIsInclusiveAndUndatedRowsAreVisibleOnly() {
+        var settings = ConversationPreferences()
+        settings.historyMinutes = 5
+        var history = ConversationHistory()
+        let page = ConversationPage(messages: [
+            .init("ancient", sentAt: now.addingTimeInterval(-301)),
+            .init("first", author: .me, sentAt: now.addingTimeInterval(-300), visible: false),
+            .init("hidden", visible: false),
+            .init("second", author: .other, sentAt: now.addingTimeInterval(-1)),
+            .init("third")
+        ])
+        let capture = CapturedWindowContext(transcript: "sidebar", page: page)
+        let first = history.read(capture, identity: "A", now: now, settings: settings)
+        XCTAssertEqual(first.text, "[Me] first\n[Other] second\nthird")
+        XCTAssertTrue(first.summary.includesUndated)
+        XCTAssertEqual(first.summary.messageCount, 3)
+        settings.includeUndatedVisible = false
+        let strict = history.read(capture, identity: "A", now: now, settings: settings)
+        XCTAssertEqual(strict.text, "[Me] first\n[Other] second")
+        XCTAssertTrue(history.read(.init(transcript: "unknown age"), identity: "A", now: now, settings: settings).text.isEmpty)
+        settings.historyMinutes = 0
+        let visible = history.read(capture, identity: "A", now: now, settings: settings)
+        XCTAssertEqual(visible.text, "ancient\n[Other] second\nthird")
+    }
+
+    func testRollingPageOverlapUpdatesEditsAndIsolatesConversations() {
+        var history = ConversationHistory()
+        let settings = ConversationPreferences()
+        func read(_ values: [(String, String)], key: String = "chat") -> String {
+            let rows = values.map { ChatMessage($0.1, sentAt: now, id: $0.0) }
+            return history.read(.init(transcript: "", page: .init(messages: rows)),
+                                identity: key, now: now, settings: settings).text
+        }
+        XCTAssertEqual(read([("1", "one"), ("2", "two"), ("3", "three")]), "one\ntwo\nthree")
+        XCTAssertEqual(read([("2", "edited"), ("3", "three"), ("4", "four")]), "one\nedited\nthree\nfour")
+        XCTAssertEqual(read([("4", "four"), ("5", "five")], key: "second"), "four\nfive")
+        XCTAssertEqual(read([("7", "new")], key: "second"), "new")
+        XCTAssertTrue(read([], key: "second").isEmpty)
+    }
+
+    func testUndatedScreenTextExpiresWithoutChangingLastSeenOnEveryPoll() {
+        var settings = ConversationPreferences()
+        settings.historyMinutes = 1
+        var history = ConversationHistory()
+        let shot = CapturedWindowContext(transcript: "hey\n11:34")
+        XCTAssertEqual(history.read(shot, identity: "A", now: now, settings: settings).text, "hey\n11:34")
+        XCTAssertFalse(history.read(shot, identity: "A", now: now.addingTimeInterval(59), settings: settings).text.isEmpty)
+        let changedClock = CapturedWindowContext(transcript: "hey\n11:35")
+        XCTAssertTrue(history.read(changedClock, identity: "A", now: now.addingTimeInterval(61), settings: settings).text.isEmpty)
+        let page = CapturedWindowContext(transcript: "", page: .init(messages: [.init("hello")]))
+        XCTAssertFalse(history.read(page, identity: "B", now: now, settings: settings).text.isEmpty)
+        XCTAssertTrue(history.read(page, identity: "B", now: now.addingTimeInterval(62), settings: settings).text.isEmpty)
+    }
+
+    func testCrossMessageRedactionBeforeSpeakerLabels() {
+        var history = ConversationHistory()
+        let lines: [ChatMessage] = [
+            .init("login code:", author: .participant("private sender")),
+            .init("123456", author: .participant("private sender")),
+            .init("contact a@example.com", author: .me)
+        ]
+        let output = history.read(.init(transcript: "", page: .init(messages: lines)), identity: "conversation",
+                                  now: now, settings: .init())
+        XCTAssertTrue(output.text.contains("[REDACTED]"))
+        XCTAssertTrue(output.text.contains("[Speaker 1]"))
+        for secret in ["private sender", "123456", "example.com"] { XCTAssertFalse(output.text.contains(secret)) }
+    }
+
+    func testSensitiveLabelOutsideIntervalStillProtectsItsValue() {
+        let page = ConversationPage(messages: [
+            .init("login code:", sentAt: now.addingTimeInterval(-86_401)),
+            .init("197234", sentAt: now),
+        ])
+        var history = ConversationHistory()
+        let result = history.read(.init(transcript: "", page: page), identity: "A", now: now, settings: .init())
+        XCTAssertEqual(result.summary.messageCount, 1)
+        XCTAssertEqual(result.text, "[REDACTED]")
+    }
+
+    func testNewestRowsAreBoundedAndPromptPreservesLargerHistoryWhenRequested() {
+        var history = ConversationHistory()
+        var settings = ConversationPreferences()
+        settings.contextCharacters = 8_000
+        let messages: [ChatMessage] = [
+            .init("start-marker"), .init(String(repeating: "x", count: 5_000)), .init("last-marker")
+        ]
+        let result = history.read(.init(transcript: "", page: .init(messages: messages)),
+                                  identity: "test", now: now, settings: settings)
+        let request = SuggestionRequest(generationID: 1, app: .messages, windowTitle: "", ocrTranscript: result.text,
+                                        contextCharacterLimit: settings.characterLimit, mode: .ambientGhost)
+        let prompt = PromptSanitizer.buildPrompt(for: request, customStylePrompt: "")
+        XCTAssertTrue(prompt.contains("start-marker"))
+        XCTAssertTrue(prompt.contains("last-marker"))
+        settings.contextCharacters = 500
+        let clipped = history.read(.init(transcript: "", page: .init(messages: messages)),
+                                   identity: "test", now: now, settings: settings)
+        XCTAssertEqual(clipped.text, "last-marker")
+        XCTAssertTrue(clipped.summary.limited)
+        let huge = history.read(.init(transcript: "", page: .init(messages: [.init(String(repeating: "a", count: 2100), author: .me)])),
+                                identity: "test", now: now, settings: settings)
+        XCTAssertEqual(huge.text.count, 500)
+        XCTAssertTrue(huge.text.hasPrefix("[Me] …"))
+        let many = (0..<700).map { ChatMessage("line \($0)") }
+        let capped = history.read(.init(transcript: "", page: .init(messages: many)), identity: "B", now: now, settings: .init())
+        XCTAssertEqual(capped.summary.messageCount, ConversationHistory.rowLimit)
+        XCTAssertTrue(capped.text.hasSuffix("line 699"))
+        XCTAssertTrue(capped.summary.limited)
+    }
+
+    func testAvailableModelsFilterHiddenMalformedAndDuplicateIDs() {
+        let cache = Data(#"{"models":[{"visibility":"list","slug":"chat-sol","display_name":"Sol"},{"visibility":"hide","slug":"internal"},{"visibility":"list","slug":"--switch"},{"visibility":"list","slug":"chat-sol"},{"visibility":"list","slug":"chat-astra"}]}"#.utf8)
+        let models = CodexModel.parse(cache)
+        XCTAssertEqual(models.map(\.id), ["chat-sol", "chat-astra"])
+        XCTAssertEqual(models.map(\.name), ["Sol", "chat-astra"])
+        XCTAssertTrue(CodexModel.parse(Data()).isEmpty)
+        for value in ["", "with space", "-m", "a\nb", "a\"b", String(repeating: "A", count: 150)] {
+            XCTAssertFalse(CodexModel.isValidID(value))
+        }
+    }
+}

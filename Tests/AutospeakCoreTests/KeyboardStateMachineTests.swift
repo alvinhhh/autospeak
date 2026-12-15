@@ -20,7 +20,7 @@ final class KeyboardStateMachineTests: XCTestCase {
             for empty in [false, true] {
                 keys.isGhostVisible = visible
                 keys.isGhostTruncated = false
-                keys.isComposerEmpty = empty
+                keys.canInsertInline = empty
                 XCTAssertEqual(
                     keys.handle(.tab(modifiers: [])),
                     visible && empty ? .consumeAndAcceptSuggestion(index: 0, text: "one") : .passThrough
@@ -28,7 +28,7 @@ final class KeyboardStateMachineTests: XCTestCase {
             }
         }
         keys.isGhostVisible = true
-        keys.isComposerEmpty = true
+        keys.canInsertInline = true
         keys.isGhostTruncated = true
         XCTAssertEqual(keys.handle(.tab(modifiers: [])), .consumeAndPreviewTruncated(index: 0, text: "one"))
         XCTAssertFalse(keys.isGhostVisible)

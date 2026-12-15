@@ -33,6 +33,7 @@ public struct PrivacyGuard: Sendable {
         // Phone numbers (+1 555-123-4567, (555) 123-4567, 555-123-4567)
         #"(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)"#
     ]
+    private static let secretRegexes = secretPatterns.compactMap { try? NSRegularExpression(pattern: $0) }
 
     public init() {}
 
@@ -192,8 +193,7 @@ public struct PrivacyGuard: Sendable {
     public func sensitiveRanges(in text: String) -> [NSRange] {
         let fullRange = NSRange(location: 0, length: (text as NSString).length)
         var matches: [NSRange] = []
-        for pattern in Self.secretPatterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+        for regex in Self.secretRegexes {
             for result in regex.matches(in: text, range: fullRange) where result.range.length > 0 {
                 matches.append(result.range)
             }
@@ -206,6 +206,8 @@ public struct PrivacyGuard: Sendable {
     }
 
     public func redactSensitivePatterns(in text: String) -> String {
-        Self.secretPatterns.reduce(text) { $0.replacingOccurrences(of: $1, with: "[REDACTED]", options: .regularExpression) }
+        Self.secretRegexes.reduce(text) { value, pattern in
+            pattern.stringByReplacingMatches(in: value, range: NSRange(location: 0, length: value.utf16.count), withTemplate: "[REDACTED]")
+        }
     }
 }

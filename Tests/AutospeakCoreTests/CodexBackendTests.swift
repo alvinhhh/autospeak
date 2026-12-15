@@ -18,6 +18,28 @@ final class CodexBackendTests: XCTestCase {
         SuggestionRequest(generationID: 1, app: .discord, windowTitle: "", ocrTranscript: "nerfed secret", mode: mode, userSteeringPrompt: "what is nerfed?", screenshotPNGData: image)
     }
 
+    func testChosenModelIsPassedAsOneArgumentAndInvalidIDDoesNotRun() async throws {
+        var preferences = config
+        preferences.codexModel = "example/fast-v2"
+        let backend = CodexBackend(config: preferences, runner: FixtureRunner { args, _, dir in
+            XCTAssertEqual(args.suffix(3), ["-m", "example/fast-v2", "-"])
+            try #"{"suggestions":[{"text":"later","tone":"casual"}],"topicSummary":"","terms":[],"answerToUserQuestion":null}"#
+                .write(to: dir.appendingPathComponent("out.json"), atomically: false, encoding: .utf8)
+            return (0, "")
+        })
+        let response = try await backend.generateSuggestions(for: request(mode: .ambientGhost))
+        XCTAssertEqual(response.suggestions.first?.text, "later")
+        preferences.codexModel = "--other-option"
+        let invalid = CodexBackend(config: preferences, runner: FixtureRunner { _, _, _ in
+            XCTFail("Must reject an invalid model before launch")
+            return (1, "")
+        })
+        do {
+            _ = try await invalid.generateSuggestions(for: request())
+            XCTFail("Invalid model ID accepted")
+        } catch AutospeakError.codexFailed { }
+    }
+
     func testInvocationAndCleanup() async throws {
         let isolatedRoot = FileManager.default.temporaryDirectory.appendingPathComponent("autospeak-testroot-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: isolatedRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

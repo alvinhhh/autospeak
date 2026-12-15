@@ -1,0 +1,241 @@
+import ApplicationServices
+import AutospeakCore
+import Foundation
+
+/// Immutable references to the ancestry already verified by AccessibilityTracker.
+/// Reading the transcript does not require the main thread or keyboard event loop.
+struct ConversationAnchor: @unchecked Sendable {
+  let path: [AXUIElement] // composer first, focused window last
+  let app: SupportedChatApp
+  let settings: ConversationPreferences
+}
+
+struct ConversationRead {
+  let page: ConversationPage?
+  let pane: CGRect?
+}
+
+private struct Node {
+  let element: AXUIElement
+  let role: String
+  let subrole: String
+  let identifier: String
+  let frame: CGRect
+  let children: [AXUIElement]
+
+  init(_ element: AXUIElement) {
+    self.element = element
+    // Never request a field's value while locating the transcript container.
+    let keys = ["AXRole", "AXSubrole", "AXDOMIdentifier", "AXIdentifier", "AXFrame", "AXChildren"]
+    var result: CFArray?
+    AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &result)
+    let attributes = result as? [Any] ?? []
+    func at(_ index: Int) -> Any? { attributes.indices.contains(index) ? attributes[index] : nil }
+    role = at(0) as? String ?? ""
+    subrole = at(1) as? String ?? ""
+    identifier = at(2) as? String ?? at(3) as? String ?? ""
+    var rect = CGRect.zero
+    if let value = at(4) as CFTypeRef?, CFGetTypeID(value) == AXValueGetTypeID() {
+      _ = AXValueGetValue(value as! AXValue, .cgRect, &rect)
+    }
+    frame = rect
+    children = at(5) as? [AXUIElement] ?? []
+  }
+
+  func string(_ key: String) -> String {
+    AccessibilityTracker.attr(element, key) as? String ?? ""
+  }
+
+  var isContainer: Bool { ["AXGroup", "AXList", "AXScrollArea", "AXTable", "AXRow"].contains(role) }
+
+  func text(depth: Int = 5) -> String {
+    guard depth > 0, !Task.isCancelled else { return "" }
+    switch role {
+    case "AXStaticText": return string("AXValue")
+    case "AXImage": return string("AXDescription")
+    case "AXLink", "AXGroup", "AXHeading":
+      return children.prefix(32).map { Node($0).text(depth: depth - 1) }
+        .filter { !$0.isEmpty }.joined(separator: " ")
+    default: return ""
+    }
+  }
+}
+
+struct ConversationReader {
+  private let anchor: ConversationAnchor
+  private let snapshot: FocusedComposerSnapshot
+  private let dates: MessageTimestamps
+  private let limit = 512
+  private let unavailable = ConversationRead(page: nil, pane: nil)
+
+  init(anchor: ConversationAnchor, snapshot: FocusedComposerSnapshot, now: Date = Date()) {
+    self.anchor = anchor
+    self.snapshot = snapshot
+    self.dates = MessageTimestamps(now: now)
+  }
+
+  func read() throws -> ConversationRead {
+    try Task.checkCancellation()
+    guard anchor.path.count >= 3 else { return unavailable }
+    let result: ConversationRead
+    switch anchor.app {
+    case .messages: result = messages()
+    case .discord: result = discord()
+    case .instagram: result = instagram()
+    default: result = unavailable
+    }
+    try Task.checkCancellation()
+    return result
+  }
+
+  private func messages() -> ConversationRead {
+    let entry = Node(anchor.path[1])
+    guard entry.identifier == "MessageEntryView", entry.frame.width > 0,
+          entry.frame.contains(CGPoint(x: snapshot.inputFrameAX.midX, y: snapshot.inputFrameAX.midY)) else { return unavailable }
+    let pane = CGRect(x: entry.frame.minX, y: snapshot.windowFrameAX.minY + 75, width: entry.frame.width,
+                      height: max(0, entry.frame.minY - snapshot.windowFrameAX.minY - 75))
+    let parent = Node(anchor.path[2])
+    guard let list = parent.children.lazy.map(Node.init).first(where: { $0.identifier == "TranscriptCollectionView" }) else {
+      return ConversationRead(page: nil, pane: pane)
+    }
+    var rows: [(MessageTimestamps.Bubble, Date?, Bool)] = []
+    var day: Date?
+    for element in list.children.suffix(limit) {
+      if Task.isCancelled { return unavailable }
+      let row = Node(element)
+      guard row.role == "AXGroup" else { continue }
+      let description = row.string("AXDescription")
+      if let bubble = MessageTimestamps.bubble(description) {
+        rows.append((bubble, day, row.frame.intersects(pane)))
+      } else if description.isEmpty, row.children.count == 1, let first = row.children.first {
+        let caption = Node(first)
+        if caption.role == "AXStaticText", let timestamp = dates.parse(caption.string("AXDescription")) {
+          day = timestamp
+        }
+      }
+    }
+    var upper = dates.now
+    let messages = rows.reversed().map { bubble, day, visible -> ChatMessage in
+      let date = dates.parse(bubble.clock, on: day, before: upper)
+      if let date { upper = date }
+      return ChatMessage(bubble.text, author: bubble.author, sentAt: date, visible: visible)
+    }
+    return ConversationRead(page: rows.isEmpty ? nil : ConversationPage(
+      messages: messages.reversed(), reachedReadLimit: list.children.count > limit), pane: pane)
+  }
+
+  /// Look only at siblings above the composer, in the same column, below the nearest
+  /// document boundary. Never descend into browser controls, a thread list or a nested document.
+  private func transcriptPane(discord: Bool) -> Node? {
+    let box = snapshot.inputFrameAX
+    let center = box.midX
+    for index in 1..<min(18, anchor.path.count) {
+      if Task.isCancelled { break }
+      let parent = Node(anchor.path[index])
+      guard parent.role != "AXWebArea", parent.role != "AXWindow", parent.subrole != "AXLandmarkNavigation" else { break }
+      guard parent.children.count > 1, parent.frame.height > box.height + 50 else { continue }
+      for element in parent.children.prefix(12) where !CFEqual(element, anchor.path[index - 1]) {
+        let sibling = Node(element)
+        let bounds = sibling.frame
+        guard sibling.isContainer, sibling.subrole != "AXLandmarkNavigation",
+              bounds.minX <= center, bounds.maxX >= center, bounds.height >= 50, bounds.width >= box.width * 0.75,
+              bounds.minY < box.minY, bounds.maxY <= box.minY + 22,
+              abs(bounds.maxY - box.minY) < 120 else { continue }
+        if discord {
+          if let list = discordList(sibling, depth: 5) { return list }
+        } else {
+          var candidate = sibling
+          for _ in 0..<5 {
+            guard candidate.children.count == 1, let child = candidate.children.first else { break }
+            let node = Node(child)
+            guard node.isContainer, node.subrole != "AXApplicationGroup" else { break }
+            candidate = node
+          }
+          if candidate.children.suffix(16).contains(where: { Node($0).subrole == "AXApplicationGroup" }) {
+            return candidate
+          }
+        }
+      }
+      if parent.subrole == "AXLandmarkMain" { break }
+    }
+    return nil
+  }
+
+  private func discordList(_ node: Node, depth: Int) -> Node? {
+    guard depth > 0, !Task.isCancelled, node.isContainer, node.frame.height >= 40,
+          node.frame.minX <= snapshot.inputFrameAX.midX, node.frame.maxX >= snapshot.inputFrameAX.midX,
+          node.subrole != "AXLandmarkNavigation" else { return nil }
+    if node.role == "AXList" { return node }
+    for child in node.children.prefix(8) {
+      if let list = discordList(Node(child), depth: depth - 1) { return list }
+    }
+    return nil
+  }
+
+  private func discord() -> ConversationRead {
+    guard let raw = snapshot.browserURL, let origin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: raw),
+          origin.host == "discord.com" || origin.host.hasSuffix(".discord.com"),
+          origin.segments.count >= 3, origin.segments[0] == "channels",
+          let list = transcriptPane(discord: true) else { return unavailable }
+    let channel = origin.segments[2]
+    var rows: [ChatMessage] = []
+    var author = ChatMessage.Author.unknown
+    var matched = false
+    for element in list.children.suffix(limit) {
+      if Task.isCancelled { return unavailable }
+      let row = Node(element)
+      guard let info = MessageTimestamps.discordID(row.identifier, inChannel: channel) else { continue }
+      matched = true
+      let visible = row.frame.height > 1 && row.frame.intersects(list.frame)
+      if anchor.settings.window == 0 && !visible { continue }
+      if anchor.settings.window > 0 && info.sentAt < dates.now.addingTimeInterval(-anchor.settings.window) { continue }
+      guard let article = row.children.lazy.map(Node.init).first(where: { $0.subrole == "AXDocumentArticle" }) else { continue }
+      var value = ""
+      for child in article.children.prefix(15) {
+        let node = Node(child)
+        if node.identifier == "message-content-" + info.id {
+          value = node.text()
+        } else if node.role == "AXHeading" {
+          author = .unknown
+          if let user = node.children.lazy.map(Node.init).first(where: { $0.identifier == "message-username-" + info.id }),
+             let button = user.children.first {
+            let name = Node(button).string("AXTitle")
+            if !name.isEmpty { author = .participant(name) }
+          }
+        }
+      }
+      guard !value.isEmpty else { continue }
+      rows.append(ChatMessage(value, author: author, sentAt: info.sentAt, id: info.id, visible: visible))
+    }
+    // A pending route transition must never fall back to a screenshot of the previous channel.
+    if !matched && list.children.suffix(12).contains(where: { Node($0).identifier.hasPrefix("chat-messages-") }) {
+      return ConversationRead(page: .init(messages: []), pane: nil)
+    }
+    return ConversationRead(page: matched ? .init(messages: rows, reachedReadLimit: list.children.count > limit) : nil,
+                            pane: list.frame)
+  }
+
+  private func instagram() -> ConversationRead {
+    guard let list = transcriptPane(discord: false) else { return unavailable }
+    var rows: [ChatMessage] = []
+    var groupTime: Date?
+    for element in list.children.suffix(limit) {
+      if Task.isCancelled { return unavailable }
+      let row = Node(element)
+      if row.role == "AXStaticText", abs(row.frame.midX - list.frame.midX) < 50 {
+        groupTime = dates.parse(row.string("AXValue"))
+        continue
+      }
+      guard row.subrole == "AXApplicationGroup", row.frame.width > list.frame.width * 0.5 else { continue }
+      guard let article = row.children.lazy.map(Node.init).first(where: { $0.subrole == "AXDocumentArticle" }) else { continue }
+      let visible = article.frame.height > 1 && article.frame.intersects(list.frame)
+      let title = article.string("AXTitle")
+      let value = title.isEmpty ? article.text() : title
+      guard !value.isEmpty else { continue }
+      let author: ChatMessage.Author = article.frame.midX > list.frame.midX ? .me : .other
+      rows.append(ChatMessage(value, author: author, sentAt: groupTime, visible: visible))
+    }
+    return ConversationRead(page: rows.isEmpty ? nil : .init(messages: rows, reachedReadLimit: list.children.count > limit),
+                            pane: list.frame)
+  }
+}
