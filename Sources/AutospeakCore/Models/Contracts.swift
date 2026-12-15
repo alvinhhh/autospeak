@@ -451,7 +451,7 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
     public var customStylePrompt: String
     public var debounceSeconds: TimeInterval
     public var minimumRequestIntervalSeconds: TimeInterval
-    /// Default false (text-only details). When explicitly enabled, only the cropped, OCR-redacted conversation pane is attached.
+    /// Opt in to a masked, OCR-redacted image of visible incoming messages in Details.
     public var attachScreenshotForDetails: Bool
     public var codexExecutablePath: String?
     public var codexModel: String?
@@ -640,6 +640,8 @@ public struct CapturedWindowContext: Sendable {
     public let transcript: String
     public let page: ConversationPage?
     public let screenshotPNGData: Data?
+    /// The capture provider isolated identified incoming bodies before encoding.
+    public let screenshotIsIncomingOnly: Bool
     public let composerBackgroundPatch: CGImage?
     public let composerCropOriginInWindowPixels: CGPoint
 
@@ -647,12 +649,14 @@ public struct CapturedWindowContext: Sendable {
         transcript: String,
         page: ConversationPage? = nil,
         screenshotPNGData: Data? = nil,
+        screenshotIsIncomingOnly: Bool = false,
         composerBackgroundPatch: CGImage? = nil,
         composerCropOriginInWindowPixels: CGPoint = .zero
     ) {
         self.transcript = transcript
         self.page = page
         self.screenshotPNGData = screenshotPNGData
+        self.screenshotIsIncomingOnly = screenshotIsIncomingOnly
         self.composerBackgroundPatch = composerBackgroundPatch
         self.composerCropOriginInWindowPixels = composerCropOriginInWindowPixels
     }

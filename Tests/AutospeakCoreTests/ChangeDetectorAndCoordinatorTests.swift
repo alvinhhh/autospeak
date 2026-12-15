@@ -8,6 +8,7 @@ import XCTest
     var captures: [Bool] = []
     var transcriptToReturn = "OTP: 123456"
     var page: ConversationPage?
+    var isolatedImage = false
     var patch: CGImage?
     var textChecks = 0
     var shouldFailNextCapture = false
@@ -36,7 +37,8 @@ import XCTest
             shouldFailNextCapture = false
             throw AutospeakError.captureUnavailable("Simulated capture failure")
         }
-        return .init(transcript: transcriptToReturn, page: page, screenshotPNGData: Data([1]), composerBackgroundPatch: patch)
+        return .init(transcript: transcriptToReturn, page: page, screenshotPNGData: Data([1]),
+                     screenshotIsIncomingOnly: isolatedImage, composerBackgroundPatch: patch)
     }
 
     func recheckText(for snapshot: FocusedComposerSnapshot) async throws -> CapturedWindowContext {
@@ -236,6 +238,13 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
             chat.page = .init(messages: [rows[0]])
             await c.handleKeyEvent(.keyR(modifiers: .option))
             XCTAssertEqual(chat.requests.last?.screenshotPNGData, Data([1]))
+            chat.page = .init(messages: rows)
+            chat.isolatedImage = true
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            XCTAssertEqual(chat.requests.last?.screenshotPNGData, Data([1]))
+            chat.page = .init(messages: rows, reachedReadLimit: true)
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            XCTAssertNil(chat.requests.last?.screenshotPNGData)
         }
     }
 

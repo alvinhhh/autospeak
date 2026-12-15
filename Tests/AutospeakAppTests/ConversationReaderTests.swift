@@ -1,4 +1,5 @@
 import XCTest
+import ApplicationServices
 import ScreenCaptureKit
 import AutospeakCore
 @testable import AutospeakApp
@@ -12,9 +13,11 @@ final class ConversationReaderTests: XCTestCase {
       XCTAssertFalse(ConversationReader.isDiscordMuteSwitch(role: "AXButton", subrole: "AXSwitch", label: label))
     }
     XCTAssertFalse(ConversationReader.isDiscordMuteSwitch(role: "AXSwitch", subrole: "", label: "Other"))
-    XCTAssertEqual(ConversationReader.mediaLabel(role: "AXButton", description: "GIF", width: 400), "[Shared a GIF]")
-    XCTAssertNil(ConversationReader.mediaLabel(role: "AXImage", description: "reaction", width: 16))
-    XCTAssertNil(ConversationReader.mediaLabel(role: "AXButton", description: "Open thread", width: 120))
+    XCTAssertEqual(ConversationReader.mediaType(role: "AXButton", description: "GIF", width: 400), .gif)
+    XCTAssertEqual(ConversationReader.mediaType(role: "AXButton", description: "Open image", width: 160), .image)
+    XCTAssertEqual(ConversationReader.mediaType(role: "AXButton", description: "Play video", width: 160), .video)
+    XCTAssertNil(ConversationReader.mediaType(role: "AXImage", description: "reaction", width: 16))
+    XCTAssertNil(ConversationReader.mediaType(role: "AXButton", description: "Open thread", width: 120))
   }
 
   func testSenderMatchingUsesExactProfileOrNicknameAndRejectsAmbiguousAlignment() {
@@ -47,6 +50,22 @@ final class ConversationReaderTests: XCTestCase {
     }
     XCTAssertFalse(ConversationReader.coversMessages("metadata", messages: []))
     XCTAssertFalse(ConversationReader.coversMessages("metadata", messages: [ChatMessage("  ")]))
+  }
+
+  func testOnlyUnambiguousMissingPostsCanUseDirectVerification() {
+    let rows = ["first", "[Shared a GIF]", "formatted 🎶", "final"].map { ChatMessage($0) }
+    let media = IndexSet(integer: 1)
+    // Literal text that looks like an attachment must never validate a real attachment.
+    XCTAssertEqual(ConversationReader.markerGaps("first [Shared a GIF] final", messages: rows, media: media),
+                   IndexSet([1, 2]))
+    XCTAssertEqual(ConversationReader.markerGaps("first formatted 🎶 final", messages: rows, media: media), media)
+    XCTAssertTrue(ConversationReader.coversMessages("first [Shared a GIF] formatted 🎶 final", messages: rows))
+    XCTAssertNil(ConversationReader.markerGaps("final first", messages: rows, media: media))
+    XCTAssertNil(ConversationReader.markerGaps("ok", messages: [.init("ok"), .init("ok")], media: []))
+    XCTAssertNil(ConversationReader.markerGaps("first", messages: rows, media: IndexSet(integer: 4)))
+    XCTAssertNil(ConversationReader.markerGaps("metadata", messages: rows, media: media))
+    XCTAssertNil(ConversationReader.markerGaps("first", messages: [.init("first")] + Array(repeating: .init("x"), count: 9),
+                                              media: []))
   }
 
   func testChannelAndSnowflakeMustAgree() throws {
@@ -104,6 +123,55 @@ final class ConversationReaderTests: XCTestCase {
     XCTAssertGreaterThanOrEqual(fallback.minY, content.minY)
     XCTAssertNil(ScreenCaptureService.conversationBounds(content: content, composer: composer,
                                                         pane: CGRect(x: 0, y: 120, width: 250, height: 800)))
+  }
+
+  func testDetailsMaskKeepsOnlyWholeIncomingBodyPixelsBeforeOCR() throws {
+    let canvas = try XCTUnwrap(CGContext(data: nil, width: 24, height: 20, bitsPerComponent: 8, bytesPerRow: 0,
+                                        space: CGColorSpaceCreateDeviceRGB(),
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    canvas.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+    canvas.fill(CGRect(x: 0, y: 0, width: 24, height: 20))
+    canvas.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+    canvas.fill(CGRect(x: 4, y: 14, width: 8, height: 4))
+    let image = try XCTUnwrap(canvas.makeImage())
+    var regions = MessageRegions()
+    regions.record(row: CGRect(x: 0, y: 0, width: 24, height: 6),
+                   body: CGRect(x: 3.1, y: 1.1, width: 9.8, height: 7), author: .other)
+    let outgoing = CGRect(x: 0, y: 6, width: 24, height: 5)
+    regions.record(row: outgoing, body: outgoing, author: .me)
+    let uncertain = CGRect(x: 0, y: 13, width: 20, height: 6)
+    regions.record(row: uncertain, body: uncertain, author: .unknown)
+    // A stale frame crossing an unidentified row is never eligible.
+    regions.record(row: uncertain, body: uncertain, author: .other)
+    XCTAssertEqual(regions.allowed.count, 1)
+    let masked = try XCTUnwrap(ScreenCaptureService.incomingImage(image, topLeftRects: regions.allowed))
+    let data = try XCTUnwrap(masked.dataProvider?.data)
+    let bytes = try XCTUnwrap(CFDataGetBytePtr(data))
+    for y in 0..<20 {
+      for x in 0..<24 {
+        let start = y * masked.bytesPerRow + x * 4
+        let expected: UInt8 = (4..<12).contains(x) && (2..<6).contains(y) ? 255 : 0
+        XCTAssertEqual([bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3]], [0, expected, 0, 255])
+      }
+    }
+    XCTAssertNil(ScreenCaptureService.incomingImage(image, topLeftRects: [.zero, .null, .infinite]))
+  }
+
+  func testDetailsImageNeedsTheSameListSendersAndBodyLocationsAfterCapture() {
+    let item = AXUIElementCreateApplication(getpid())
+    func read(_ author: ChatMessage.Author, y: CGFloat = 2, limited: Bool = false) -> ConversationRead {
+      let frame = CGRect(x: 20, y: y, width: 15, height: 6)
+      var regions = MessageRegions()
+      regions.record(row: frame, body: frame, author: author)
+      return .init(page: .init(messages: [.init("same text", author: author)], reachedReadLimit: limited),
+                   pane: CGRect(x: 0, y: 0, width: 200, height: 200), watch: .init(element: item), regions: regions)
+    }
+    let original = read(.other)
+    XCTAssertTrue(original.matchesImageSource(read(.other)))
+    XCTAssertFalse(original.matchesImageSource(read(.me)))
+    XCTAssertFalse(original.matchesImageSource(read(.other, y: 3)))
+    XCTAssertFalse(original.matchesImageSource(read(.other, limited: true)))
+    XCTAssertFalse(original.matchesImageSource(.init(page: nil, pane: nil)))
   }
 
   func testComposerCropFollowsOnlyTheHostWindowAcrossMovesAndScaleChanges() throws {

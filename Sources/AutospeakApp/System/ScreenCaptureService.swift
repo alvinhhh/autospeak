@@ -56,17 +56,20 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     // Independent window capture and AX traversal are separate IPC paths. Overlap
     // them on the first read. Steady-state text checks never start a screen capture.
     let requiresSender = [.messages, .discord, .instagram].contains(anchor.app)
-    let tryCrop = needsPatch && !(includePNGData && anchor.settings.window == 0) && requiresSender
+    let wantsImage = includePNGData && anchor.settings.window == 0 && requiresSender
+    let tryCrop = needsPatch && !wantsImage && requiresSender
     async let appearance = tryCrop ? capture(snapshot, windowID: windowID, composerOnly: true) : nil
-    let reading = try ConversationReader(anchor: anchor, snapshot: snapshot).read()
+    let reader = ConversationReader(anchor: anchor, snapshot: snapshot, collectRegions: wantsImage)
+    let reading = try reader.read()
     if let watch = reading.watch, !Task.isCancelled {
       await tracker.watchTranscript(watch, for: snapshot)
     }
     // Bare OCR has no sender boundaries. On a supported messenger, wait
     // for a verified transcript instead of guessing that its last line is incoming.
     let page = reading.page ?? (requiresSender ? ConversationPage(messages: []) : nil)
-    let attach = includePNGData && anchor.settings.window == 0 && reading.pane != nil &&
-      page?.containsOnlyIncomingMessages == true
+    let allowed = wantsImage && reading.pane != nil && page?.reachedReadLimit == false
+      ? reading.regions.allowed : []
+    let attach = !allowed.isEmpty
     if let page, !needsPatch, !attach {
       return CapturedWindowContext(transcript: "", page: page)
     }
@@ -75,7 +78,7 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     if page != nil, let cropped = try await appearance {
       shot = cropped
     } else {
-      shot = try await capture(snapshot, windowID: windowID, composerOnly: false)
+      shot = try await capture(snapshot, windowID: windowID, composerOnly: requiresSender && !attach)
     }
     try Task.checkCancellation()
     let image = shot.image
@@ -107,11 +110,31 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     guard !intersection.isNull,
           inwardRect.width >= 40,
           inwardRect.height >= 40,
-          let conversationImage = image.cropping(to: inwardRect)
+          let paneImage = image.cropping(to: inwardRect)
     else {
       throw AutospeakError.captureUnavailable("Conversation container above composer is empty or ambiguous")
     }
 
+    let conversationImage: CGImage
+    if attach {
+      // The chat can move between the AX read and the window capture. Repeat
+      // the read with the same clock and reject a shifted or replaced layout.
+      let fresh = try reader.read()
+      let rects = allowed.compactMap { body -> CGRect? in
+        guard let pixels = CoordinateConverter.windowRelativePixelRect(
+          forAXRect: body, insideWindowAX: shot.frame,
+          imageWidthPixels: image.width, imageHeightPixels: image.height) else { return nil }
+        return pixels.offsetBy(dx: -inwardRect.minX, dy: -inwardRect.minY)
+      }
+      guard reading.matchesImageSource(fresh),
+            let isolated = Self.incomingImage(paneImage, topLeftRects: rects) else {
+        return CapturedWindowContext(transcript: "", page: fresh.page ?? ConversationPage(messages: []),
+                                     composerBackgroundPatch: patch, composerCropOriginInWindowPixels: shot.origin)
+      }
+      conversationImage = isolated
+    } else {
+      conversationImage = paneImage
+    }
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = true
@@ -169,6 +192,7 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
       transcript: joined,
       page: reading.page,
       screenshotPNGData: png,
+      screenshotIsIncomingOnly: attach && png != nil,
       composerBackgroundPatch: patch,
       composerCropOriginInWindowPixels: shot.origin
     )
@@ -269,6 +293,32 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     let bottom = min(overlap.maxY, composer.minY - 2)
     guard bottom - overlap.minY >= 40 else { return nil }
     return CGRect(x: overlap.minX, y: overlap.minY, width: overlap.width, height: bottom - overlap.minY)
+  }
+
+  /// Start with an opaque blank image and copy only whole pixels inside
+  /// approved bodies. Perform OCR and scaling on this result, never the raw pane.
+  static func incomingImage(_ image: CGImage, topLeftRects: [CGRect]) -> CGImage? {
+    let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    let clips = topLeftRects.compactMap { rect -> CGRect? in
+      guard !rect.isEmpty, !rect.isInfinite, rect.origin.x.isFinite, rect.origin.y.isFinite,
+            rect.width.isFinite, rect.height.isFinite else { return nil }
+      let part = rect.intersection(full)
+      let x = ceil(part.minX), y = ceil(part.minY)
+      let right = floor(part.maxX), bottom = floor(part.maxY)
+      guard !part.isEmpty, right > x, bottom > y else { return nil }
+      return CGRect(x: x, y: full.height - bottom, width: right - x, height: bottom - y)
+    }
+    guard !clips.isEmpty, let context = CGContext(
+      data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return nil }
+    context.setFillColor(gray: 0, alpha: 1)
+    context.fill(full)
+    context.setShouldAntialias(false)
+    context.interpolationQuality = .none
+    context.clip(to: clips)
+    context.draw(image, in: full)
+    return context.makeImage()
   }
 
   private func renderRedactedPNGImage(from image: CGImage, redactionRects: [CGRect]) throws -> CGImage {

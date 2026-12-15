@@ -166,11 +166,11 @@ struct SettingsView: View {
         Text("Autospeak reads up to 512 loaded rows from the active chat, newest messages first. Missing timestamps use the time first seen. Apps may load only part of a thread.")
       }
       Section {
-        Toggle("Attach screenshot to More Details", isOn: $c.config.attachScreenshotForDetails)
+        Toggle("Include incoming messages as an image in More Details", isOn: $c.config.attachScreenshotForDetails)
           .disabled(c.config.conversation.historyMinutes != 0)
       } footer: {
         Text(c.config.conversation.historyMinutes == 0
-             ? "Only available when all identified messages are incoming. Text recognition may miss sensitive details."
+             ? "Only identified incoming areas are included. If the chat moves, Autospeak uses text alone. Text recognition may miss sensitive details."
              : "Select Visible only to allow screenshots. An image could include older messages.")
       }
     }

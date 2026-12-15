@@ -44,6 +44,18 @@ public struct ConversationPreferences: Codable, Equatable, Sendable {
 
 /// Message IDs and sender keys are used only locally for alignment and anonymous speaker labels.
 public struct ChatMessage: Equatable, Sendable {
+    /// Only for a verified media-only post. A typed label is still plain text.
+    public enum Media: UInt8, Sendable {
+        case gif = 1, image, video
+        public var label: String {
+            switch self {
+            case .gif: "[Shared a GIF]"
+            case .image: "[Shared an image]"
+            case .video: "[Shared a video]"
+            }
+        }
+    }
+
     public enum Author: Equatable, Sendable {
         case me, other, participant(String), unknown
 
@@ -60,9 +72,12 @@ public struct ChatMessage: Equatable, Sendable {
     public let sentAt: Date?
     public let id: String?
     public let visible: Bool
+    public let media: Media?
 
-    public init(_ text: String, author: Author = .unknown, sentAt: Date? = nil, id: String? = nil, visible: Bool = true) {
-        self.text = text
+    public init(_ text: String, author: Author = .unknown, sentAt: Date? = nil, id: String? = nil,
+                visible: Bool = true, media: Media? = nil) {
+        self.text = media?.label ?? text
+        self.media = media
         self.author = author
         self.sentAt = sentAt
         self.id = id
@@ -110,6 +125,7 @@ struct ConversationHistory {
     struct Turn: Equatable {
         let text: String
         let author: ChatMessage.Author
+        var media: ChatMessage.Media?
     }
 
     private struct Row {
@@ -117,6 +133,7 @@ struct ConversationHistory {
         let text: String
         let author: ChatMessage.Author
         let sentAt: Date?
+        let media: ChatMessage.Media?
         var firstSeen: Date
     }
 
@@ -157,7 +174,7 @@ struct ConversationHistory {
             case .unknown: data.append(3)
             case .participant(let key): data.append(4); append(key)
             }
-            data.append(row.visible ? 1 : 0)
+            data.append((row.visible ? 0x80 : 0) | (row.media?.rawValue ?? 0))
             number(row.sentAt?.timeIntervalSinceReferenceDate.bitPattern ?? UInt64.max)
             if let id = row.id { data.append(1); append(id) } else { data.append(0) }
             append(row.text)
@@ -221,7 +238,7 @@ struct ConversationHistory {
             let range = NSRange(location: offset, length: text.utf16.count)
             offset += range.length + 1
             guard !text.isEmpty, withinWindow(message),
-                  message.author.isIncoming || (message.author == .me && settings.matchMyStyle) else { continue }
+                  message.author.isIncoming || (message.author == .me && message.media == nil && settings.matchMyStyle) else { continue }
             let redacted: String
             if sensitive.contains(where: { NSIntersectionRange($0, range).length > 0 }) {
                 let part = NSMutableString(string: text)
@@ -246,7 +263,8 @@ struct ConversationHistory {
             } else {
                 author = message.author
             }
-            incoming.append(.init(key: id, text: redacted, author: author, sentAt: message.sentAt, firstSeen: now))
+            incoming.append(.init(key: id, text: redacted, author: author, sentAt: message.sentAt,
+                                  media: message.media, firstSeen: now))
         }
         var prefix: [Row] = []
         if !onlyVisible, let first = incoming.first {
@@ -291,7 +309,7 @@ struct ConversationHistory {
                 if participants[key] == nil { participants[key] = participants.count + 1 }
                 speaker = "[Speaker \(participants[key]!)] "
             }
-            if targetKey == nil { targetKey = row.key }
+            if targetKey == nil { targetKey = "\(row.media?.rawValue ?? 0)\u{0}" + row.key }
             let line = speaker + row.text
             sampleBudget -= line.count + 1
             if line.count > left {
@@ -303,7 +321,7 @@ struct ConversationHistory {
                 break
             }
             parts.append(line)
-            kept.append(Turn(text: row.text, author: row.author))
+            kept.append(Turn(text: row.text, author: row.author, media: row.media))
             left -= line.count + 1
             hasUndated = hasUndated || row.sentAt == nil
         }

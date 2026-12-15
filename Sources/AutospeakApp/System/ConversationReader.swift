@@ -15,6 +15,30 @@ struct ConversationRead {
   let page: ConversationPage?
   let pane: CGRect?
   var watch: TranscriptWatch?
+  var regions = MessageRegions()
+
+  func matchesImageSource(_ other: ConversationRead) -> Bool {
+    guard let page, !page.reachedReadLimit, other.page?.reachedReadLimit == false,
+          let watch, let next = other.watch, CFEqual(watch.element, next.element) else { return false }
+    return pane == other.pane && regions == other.regions && page.messages == other.page?.messages
+  }
+}
+
+/// Captured only for opt-in visible history. A row can expose a quoted
+/// message or a sender label outside the message body.
+struct MessageRegions: Equatable {
+  private var incoming: [CGRect] = []
+  private var excluded: [CGRect] = []
+
+  mutating func record(row: CGRect, body: CGRect?, author: ChatMessage.Author) {
+    guard author.isIncoming, let body else { excluded.append(row); return }
+    let bounds = row.intersection(body)
+    if !bounds.isEmpty { incoming.append(bounds) }
+  }
+
+  var allowed: [CGRect] {
+    incoming.filter { body in !excluded.contains { !$0.intersection(body).isEmpty } }
+  }
 }
 
 /// Only a list located inside the verified conversation pane can be observed.
@@ -63,16 +87,116 @@ private struct Node {
 
   var isContainer: Bool { ["AXGroup", "AXList", "AXScrollArea", "AXTable", "AXRow"].contains(role) }
 
-  func text(depth: Int = 5) -> String {
+  func text(depth: Int = 5, valueRequested: Bool = false) -> String {
     guard depth > 0, !Task.isCancelled else { return "" }
     switch role {
-    case "AXStaticText": return string("AXValue")
+    case "AXStaticText": return valueRequested ? extra : string("AXValue")
     case "AXImage": return string("AXDescription")
     case "AXLink", "AXGroup", "AXHeading":
-      return children.prefix(32).map { Node($0).text(depth: depth - 1) }
+      return children.prefix(32).map { Node($0, reading: "AXValue").text(depth: depth - 1, valueRequested: true) }
         .filter { !$0.isEmpty }.joined(separator: " ")
     default: return ""
     }
+  }
+}
+
+/// Discord has one article per post. A missing heading is a continuation,
+/// while an unreadable heading must break the previous sender's group.
+private struct DiscordPost {
+  let row: AXUIElement
+  let identifier: String
+  let id: String
+  let heading: String?
+  let text: String
+  let media: ChatMessage.Media?
+  let bodyFrame: CGRect?
+
+  init?(_ node: Node, id: String) {
+    guard let article = node.children.lazy.map(Node.init).first(where: { $0.subrole == "AXDocumentArticle" }) else {
+      return nil
+    }
+    row = node.element
+    identifier = node.identifier
+    self.id = id
+    var sender: String?
+    var value = ""
+    var frame: CGRect?
+    var accessories: Node?
+    for child in article.children.prefix(15) {
+      let part = Node(child)
+      if part.identifier == "message-content-" + id {
+        value = part.text()
+        frame = part.frame
+      } else if part.identifier == "message-accessories-" + id {
+        accessories = part
+      } else if part.role == "AXHeading" {
+        sender = ""
+        if let user = part.children.lazy.map(Node.init).first(where: { $0.identifier == "message-username-" + id }),
+           let button = user.children.first {
+          sender = AccessibilityTracker.attr(button, "AXTitle") as? String ?? ""
+        }
+      }
+    }
+    heading = sender
+    if value.isEmpty, let accessories, let media = ConversationReader.discordMedia(in: accessories) {
+      text = media.kind.label
+      self.media = media.kind
+      bodyFrame = media.frame
+    } else {
+      text = value
+      media = nil
+      bodyFrame = frame
+    }
+  }
+}
+
+private struct DiscordSource {
+  var profile: (element: AXUIElement, name: String)?
+  var posts: [DiscordPost] = []
+  var media = IndexSet()
+}
+
+/// Text markers sometimes omit a Discord attachment or a formatted message.
+/// Bind each such row to its original element and re-read it on every check.
+/// Retain hashes, never another copy of the post or the account name.
+private struct DiscordRevision: @unchecked Sendable {
+  private struct Post {
+    let row: AXUIElement
+    let identifier: String
+    let id: String
+    let heading: SHA256.Digest?
+    let text: SHA256.Digest
+    let media: ChatMessage.Media?
+  }
+  private let account: AXUIElement
+  private let name: SHA256.Digest
+  private let posts: [Post]
+
+  private static func digest(_ string: String) -> SHA256.Digest { SHA256.hash(data: Data(string.utf8)) }
+
+  init?(_ source: DiscordSource, gaps: IndexSet) {
+    guard let profile = source.profile else { return nil }
+    account = profile.element
+    name = Self.digest(profile.name)
+    posts = gaps.map {
+      let original = source.posts[$0]
+      return Post(row: original.row, identifier: original.identifier, id: original.id,
+                  heading: original.heading.map(Self.digest), text: Self.digest(original.text), media: original.media)
+    }
+  }
+
+  func matches() -> Bool {
+    guard let current = AccessibilityTracker.attr(account, "AXValue") as? String, Self.digest(current) == name else {
+      return false
+    }
+    for saved in posts {
+      guard !Task.isCancelled else { return false }
+      let row = Node(saved.row)
+      guard row.identifier == saved.identifier, let fresh = DiscordPost(row, id: saved.id),
+            fresh.heading.map(Self.digest) == saved.heading, fresh.media == saved.media,
+            Self.digest(fresh.text) == saved.text else { return false }
+    }
+    return true
   }
 }
 
@@ -82,6 +206,7 @@ private struct TranscriptRevision: @unchecked Sendable {
   let element: AXUIElement
   let children: [AXUIElement]
   let digest: SHA256.Digest
+  let discord: DiscordRevision?
 
   private static func content(_ list: AXUIElement) -> String? {
     var range: CFTypeRef?
@@ -96,9 +221,16 @@ private struct TranscriptRevision: @unchecked Sendable {
     return string
   }
 
-  init?(_ list: Node, messages: [ChatMessage]) {
+  init?(_ list: Node, messages: [ChatMessage], source: DiscordSource?) {
     guard let text = Self.content(list.element),
-          ConversationReader.coversMessages(text, messages: messages) else { return nil }
+          let gaps = ConversationReader.markerGaps(text, messages: messages, media: source?.media ?? []) else { return nil }
+    if let source {
+      guard source.posts.count == messages.count, let revision = DiscordRevision(source, gaps: gaps) else { return nil }
+      discord = revision
+    } else {
+      guard gaps.isEmpty else { return nil }
+      discord = nil
+    }
     element = list.element
     children = list.children
     digest = SHA256.hash(data: Data(text.utf8))
@@ -108,7 +240,7 @@ private struct TranscriptRevision: @unchecked Sendable {
     guard CFEqual(element, list.element), children.count == list.children.count,
           zip(children, list.children).allSatisfy({ CFEqual($0, $1) }),
           let text = Self.content(list.element) else { return false }
-    return SHA256.hash(data: Data(text.utf8)) == digest
+    return SHA256.hash(data: Data(text.utf8)) == digest && (discord?.matches() ?? true)
   }
 }
 
@@ -120,16 +252,19 @@ struct ConversationReader: Sendable {
   private let contentFrame: CGRect?
   private let browserURL: String?
   private let dates: MessageTimestamps
+  private let collectRegions: Bool
   private let limit = 512
   private let unavailable = ConversationRead(page: nil, pane: nil)
 
-  init(anchor: ConversationAnchor, snapshot: FocusedComposerSnapshot, now: Date = Date()) {
+  init(anchor: ConversationAnchor, snapshot: FocusedComposerSnapshot, now: Date = Date(),
+       collectRegions: Bool = false) {
     self.anchor = anchor
     self.inputFrame = snapshot.inputFrameAX
     self.windowFrame = snapshot.windowFrameAX
     self.contentFrame = snapshot.contentFrameAX
     self.browserURL = snapshot.browserURL
     self.dates = MessageTimestamps(now: now)
+    self.collectRegions = collectRegions && anchor.settings.window == 0
   }
 
   func read() throws -> ConversationRead {
@@ -157,14 +292,20 @@ struct ConversationReader: Sendable {
       return ConversationRead(page: nil, pane: pane)
     }
     var rows: [(MessageTimestamps.Bubble, Date?, Bool)] = []
+    var regions = MessageRegions()
     var day: Date?
     for element in list.children.suffix(limit) {
       if Task.isCancelled { return unavailable }
       let row = Node(element, reading: "AXDescription")
       guard row.role == "AXGroup" else { continue }
       let description = row.extra
-      if let bubble = MessageTimestamps.bubble(description) {
-        rows.append((bubble, day, row.frame.intersects(pane)))
+      let bubble = MessageTimestamps.bubble(description)
+      let visible = row.frame.intersects(pane)
+      if collectRegions, visible {
+        regions.record(row: row.frame, body: row.frame, author: bubble?.author ?? .unknown)
+      }
+      if let bubble {
+        rows.append((bubble, day, visible))
       } else if description.isEmpty, row.children.count == 1, let first = row.children.first {
         let caption = Node(first, reading: "AXDescription")
         if caption.role == "AXStaticText", let timestamp = dates.parse(caption.extra) {
@@ -180,12 +321,12 @@ struct ConversationReader: Sendable {
     }
     return ConversationRead(page: rows.isEmpty ? nil : ConversationPage(
       messages: messages.reversed(), reachedReadLimit: list.children.count > limit), pane: pane,
-      watch: .init(element: list.element))
+      watch: .init(element: list.element), regions: regions)
   }
 
   // Discord exposes a local profile label in a separate status region. Never traverse
   // the server or channel navigation trees or use their names to identify a speaker.
-  private func discordProfile() -> String? {
+  private func discordProfile() -> (element: AXUIElement, name: String)? {
     guard let document = contentFrame else { return nil }
     for index in (1..<anchor.path.count).reversed() {
       let parent = Node(anchor.path[index])
@@ -214,7 +355,7 @@ struct ConversationReader: Sendable {
           let name = Node(label.children[0])
           guard name.role == "AXStaticText" else { continue }
           let value = name.string("AXValue")
-          if !value.isEmpty, value.count <= 80 { return value }
+          if !value.isEmpty, value.count <= 80 { return (name.element, value) }
         }
       }
     }
@@ -236,25 +377,25 @@ struct ConversationReader: Sendable {
 
   // A media-only post has no message-content node. Inspect only the matching
   // accessories subtree. Reactions, reply previews and file names are not posts.
-  static func mediaLabel(role: String, description: String, width: CGFloat) -> String? {
+  static func mediaType(role: String, description: String, width: CGFloat) -> ChatMessage.Media? {
     guard width >= 48 else { return nil }
     if role == "AXButton" {
       switch description.lowercased() {
-      case "gif": return "[Shared a GIF]"
-      case "image", "open image": return "[Shared an image]"
-      case "video", "play video": return "[Shared a video]"
+      case "gif": return .gif
+      case "image", "open image": return .image
+      case "video", "play video": return .video
       default: return nil
       }
     }
-    return role == "AXImage" ? "[Shared an image]" : nil
+    return role == "AXImage" ? .image : nil
   }
 
-  private func discordMedia(in accessories: Node) -> String? {
+  fileprivate static func discordMedia(in accessories: Node) -> (kind: ChatMessage.Media, frame: CGRect)? {
     var stack = [(accessories, 0)]
     for _ in 0..<24 {
       guard !Task.isCancelled, let (node, depth) = stack.popLast() else { break }
-      if let label = Self.mediaLabel(role: node.role, description: node.extra, width: node.frame.width) {
-        return label
+      if let kind = Self.mediaType(role: node.role, description: node.extra, width: node.frame.width) {
+        return (kind, node.frame)
       }
       guard node.role == "AXGroup", depth < 6 else { continue }
       for child in node.children.prefix(6).reversed() {
@@ -315,24 +456,34 @@ struct ConversationReader: Sendable {
   // Chromium joins nested text nodes without consistently inserting a space.
   // For coverage only, ignore whitespace. The comparison digest uses the original UTF-8.
   static func coversMessages(_ text: String, messages: [ChatMessage]) -> Bool {
-    guard !messages.isEmpty else { return false }
-    let content = text.filter { !$0.isWhitespace }
-    var start = content.startIndex
-    for message in messages {
-      let value = message.text.filter { !$0.isWhitespace }
-      guard !Task.isCancelled, !value.isEmpty,
-            let match = content.range(of: value, options: .literal, range: start..<content.endIndex)
-      else { return false }
-      start = match.upperBound
-    }
-    return true
+    markerGaps(text, messages: messages, media: [])?.isEmpty == true
   }
 
-  private func webPage(_ rows: [ChatMessage], list: Node) -> ConversationPage {
+  static func markerGaps(_ text: String, messages: [ChatMessage], media: IndexSet) -> IndexSet? {
+    guard !messages.isEmpty, (media.last ?? -1) < messages.count, media.count <= 8 else { return nil }
+    let content = text.filter { !$0.isWhitespace }
+    var gaps = media
+    var start = content.startIndex
+    for (index, message) in messages.enumerated() where !media.contains(index) {
+      let value = message.text.filter { !$0.isWhitespace }
+      guard !Task.isCancelled, !value.isEmpty else { return nil }
+      if let match = content.range(of: value, options: .literal, range: start..<content.endIndex) {
+        start = match.upperBound
+      } else {
+        // Out-of-order or missing repeated text cannot be attributed to one
+        // specific row. Only a completely absent value can be checked separately.
+        guard gaps.count < 8, content.range(of: value, options: .literal) == nil else { return nil }
+        gaps.insert(index)
+      }
+    }
+    return gaps.count < messages.count ? gaps : nil
+  }
+
+  private func webPage(_ rows: [ChatMessage], list: Node, source: DiscordSource? = nil) -> ConversationPage {
     let capped = list.children.count > limit
     guard !capped, rows.count >= 12, anchor.settings.window > 0,
           rows.allSatisfy({ $0.sentAt != nil }),
-          let revision = TranscriptRevision(list, messages: rows) else {
+          let revision = TranscriptRevision(list, messages: rows, source: source) else {
       return ConversationPage(messages: rows, reachedReadLimit: capped)
     }
     return ConversationPage(messages: rows) { [self, revision] in
@@ -348,7 +499,8 @@ struct ConversationReader: Sendable {
           origin.segments.count >= 3, origin.segments[0] == "channels",
           let list = transcriptPane(discord: true) else { return unavailable }
     let channel = origin.segments[2]
-    let profile = discordProfile()
+    var source = DiscordSource(profile: discordProfile())
+    var regions = MessageRegions()
     var rows: [ChatMessage] = []
     var author = ChatMessage.Author.unknown
     var matched = false
@@ -373,45 +525,35 @@ struct ConversationReader: Sendable {
     }
     for info in candidates {
       if Task.isCancelled { return unavailable }
-      let row = info.node
-      guard let article = row.children.lazy.map(Node.init).first(where: { $0.subrole == "AXDocumentArticle" }) else {
+      guard let post = DiscordPost(info.node, id: info.id) else {
+        if collectRegions { regions.record(row: info.node.frame, body: nil, author: .unknown) }
         author = .unknown
         continue
       }
-      var value = ""
-      var accessories: Node?
-      for child in article.children.prefix(15) {
-        let node = Node(child)
-        if node.identifier == "message-content-" + info.id {
-          value = node.text()
-        } else if node.identifier == "message-accessories-" + info.id {
-          accessories = node
-        } else if node.role == "AXHeading" {
-          author = .unknown
-          if let user = node.children.lazy.map(Node.init).first(where: { $0.identifier == "message-username-" + info.id }),
-             let button = user.children.first {
-            let name = AccessibilityTracker.attr(button, "AXTitle") as? String ?? ""
-            author = Self.discordAuthor(name, profile: profile, settings: anchor.settings)
-          }
-        }
+      if let name = post.heading {
+        author = Self.discordAuthor(name, profile: source.profile?.name, settings: anchor.settings)
       }
-      if value.isEmpty, author.isIncoming, let accessories {
-        value = discordMedia(in: accessories) ?? ""
+      if collectRegions, info.visible {
+        regions.record(row: info.node.frame, body: post.text.isEmpty ? nil : post.bodyFrame, author: author)
       }
-      guard !value.isEmpty else { continue }
-      rows.append(ChatMessage(value, author: author, sentAt: info.sentAt, id: info.id, visible: info.visible))
+      guard !post.text.isEmpty, post.media == nil || author.isIncoming else { continue }
+      if post.media != nil { source.media.insert(rows.count) }
+      source.posts.append(post)
+      rows.append(ChatMessage(post.text, author: author, sentAt: info.sentAt, id: info.id,
+                              visible: info.visible, media: post.media))
     }
     // A pending route transition must never fall back to a screenshot of the previous channel.
     if !matched && list.children.suffix(12).contains(where: { Node($0).identifier.hasPrefix("chat-messages-") }) {
       return ConversationRead(page: .init(messages: []), pane: nil)
     }
-    return ConversationRead(page: matched ? webPage(rows, list: list) : nil,
-                            pane: list.frame, watch: .init(element: list.element))
+    return ConversationRead(page: matched ? webPage(rows, list: list, source: source) : nil,
+                            pane: list.frame, watch: .init(element: list.element), regions: regions)
   }
 
   private func instagram() -> ConversationRead {
     guard let list = transcriptPane(discord: false) else { return unavailable }
     var rows: [ChatMessage] = []
+    var regions = MessageRegions()
     var groupTime: Date?
     for element in list.children.suffix(limit) {
       if Task.isCancelled { return unavailable }
@@ -425,12 +567,15 @@ struct ConversationReader: Sendable {
       let visible = article.frame.height > 1 && article.frame.intersects(list.frame)
       let title = article.string("AXTitle")
       let value = title.isEmpty ? article.text() : title
-      guard !value.isEmpty else { continue }
       let author = Self.directAuthor(article: article.frame, list: list.frame)
+      if collectRegions, visible {
+        regions.record(row: row.frame, body: value.isEmpty ? nil : article.frame, author: author)
+      }
+      guard !value.isEmpty else { continue }
       rows.append(ChatMessage(value, author: author, sentAt: groupTime, visible: visible))
     }
     return ConversationRead(page: rows.isEmpty ? nil : webPage(rows, list: list),
-                            pane: list.frame, watch: .init(element: list.element))
+                            pane: list.frame, watch: .init(element: list.element), regions: regions)
   }
 
   static func directAuthor(article: CGRect, list: CGRect) -> ChatMessage.Author {

@@ -4,7 +4,7 @@ import Foundation
 /// a personal fact or a decision, leave it to the selected model.
 enum InstantSuggestions {
     private enum Intent {
-        case greeting, thanks, night, morning, available, invitation, timedInvitation, call, news, goodNews
+        case greeting, thanks, night, morning, available, invitation, timedInvitation, call, news, goodNews, gif
     }
 
     static func suggest(in history: ConversationHistory, draft: String?, config: AutospeakConfig) -> SuggestionBundle? {
@@ -13,7 +13,15 @@ enum InstantSuggestions {
         guard draft != nil || latest?.author.isIncoming == true else { return nil }
         if latest?.text.contains("[REDACTED]") == true { return nil }
         let voice = history.voice
-        let intent = latest.flatMap { $0.author.isIncoming ? classify($0.text) : nil }
+        let intent: Intent?
+        if latest?.media == .gif, latest?.author.isIncoming == true {
+            // A GIF has no language of its own. Use only a nearby incoming
+            // message for this cue, and leave uncertain cases to the model.
+            let previous = history.turns.dropLast().suffix(4).last { $0.media == nil && $0.author.isIncoming }
+            intent = previous.map { hasEnglishCue($0.text) } == true ? .gif : nil
+        } else {
+            intent = latest.flatMap { $0.author.isIncoming ? classify($0.text) : nil }
+        }
         let short = voice.brief || config.personaStyle == .conciseDirect
         let options = intent.map { replies(to: $0, short: short) } ?? []
         func originals() -> [String] {
@@ -75,6 +83,13 @@ enum InstantSuggestions {
             }
         }
         return line
+    }
+
+    private static func hasEnglishCue(_ text: String) -> Bool {
+        let words = PersonalVoice.tokens(String(text.prefix(200)))
+        let cues: Set<String> = ["the", "you", "that", "have", "this", "with", "they", "what", "where", "how",
+                                 "when", "your", "would", "could", "should", "lets", "together", "about", "going"]
+        return words.count >= 2 && !cues.isDisjoint(with: words)
     }
 
     private static func classify(_ message: String) -> Intent? {
@@ -152,6 +167,10 @@ enum InstantSuggestions {
         case .available: return ["what's up?", "what's going on?", "what did you have in mind?", "sup?"]
         case .news: return ["what happened?", "wait what?", "tell me"]
         case .goodNews: return ["congrats!", "that's great news!", "how are you feeling?", "congratulations!"]
+        case .gif:
+            let brief = "what's this from?"
+            let source = "where do you find these gifs?"
+            return [short ? brief : source, short ? source : brief, "what did you search to find that?"]
         case .invitation:
             let long = ["what time were you thinking?", "where did you have in mind?", "what time works for you?"]
             let brief = ["what time?", "where at?", "when works for you?"]

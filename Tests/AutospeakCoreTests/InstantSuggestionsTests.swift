@@ -15,6 +15,43 @@ final class InstantSuggestionsTests: XCTestCase {
         return InstantSuggestions.suggest(in: history, draft: draft, config: config)?.suggestions.map(\.text) ?? []
     }
 
+    func testOnlyVerifiedIncomingGIFsWithEnglishContextUseLocalMediaReplies() {
+        let earlier = ChatMessage("i finished the last level", author: .other)
+        let mine = ChatMessage("i have two tickets for tomorrow", author: .me)
+        let gif = ChatMessage("", author: .other, id: "post", media: .gif)
+        let rows = [earlier, mine, gif, mine]
+        let suggestions = answer(rows)
+        XCTAssertEqual(suggestions.count, 3)
+        XCTAssertTrue(suggestions[0].contains("gif"))
+        XCTAssertEqual(suggestions, answer([earlier, gif]))
+        XCTAssertTrue(answer([earlier, .init(gif.text, author: .other)]).isEmpty)
+        XCTAssertTrue(answer([earlier, .init("", author: .other, media: .image)]).isEmpty)
+        XCTAssertTrue(answer([earlier, .init("", author: .me, media: .gif)]).isEmpty)
+        XCTAssertTrue(answer([mine, gif]).isEmpty)
+        XCTAssertTrue(answer([.init("Qué buena noticia", author: .other), mine, gif]).isEmpty)
+        var config = AutospeakConfig()
+        config.conversation.instantSuggestions = false
+        XCTAssertTrue(answer(rows, config: config).isEmpty)
+        config.conversation.instantSuggestions = true
+        config.personaStyle = .custom
+        XCTAssertTrue(answer(rows, config: config).isEmpty)
+    }
+
+    func testMediaAndTypedLabelsCannotShareCachedSuggestions() {
+        var history = ConversationHistory()
+        let gif = ChatMessage("", author: .other, id: "same", media: .gif)
+        let typed = ChatMessage(gif.text, author: .other, id: "same")
+        func ingest(_ post: ChatMessage) -> String {
+            _ = history.read(.init(transcript: "", page: .init(messages: [post])),
+                             identity: "active", now: now, settings: .init())
+            return history.textFingerprint
+        }
+        let original = ingest(gif)
+        XCTAssertEqual(history.turns.last?.media, .gif)
+        XCTAssertNotEqual(ingest(typed), original)
+        XCTAssertNil(history.turns.last?.media)
+    }
+
     func testPersonalRankingOnlyUsesMyInBudgetTurns() {
         let messages: [ChatMessage] = [
             .init("np", author: .me), .init("what about u", author: .me), .init("when are u free", author: .me),

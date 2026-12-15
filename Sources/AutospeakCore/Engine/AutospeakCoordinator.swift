@@ -522,7 +522,9 @@ import Foundation
                 normalizedFingerprint = ingest(capture, for: snapshot)
                 // An unfiltered image must not reintroduce outgoing messages
                 // that have already been removed from the text transcript.
-                if png, capture.page?.containsOnlyIncomingMessages == true {
+                if png, config.conversation.window == 0, let page = capture.page, !page.reachedReadLimit,
+                   page.messages.contains(where: { $0.visible && $0.author.isIncoming }),
+                   capture.screenshotIsIncomingOnly || page.containsOnlyIncomingMessages {
                     screenshot = capture.screenshotPNGData
                 }
             }
