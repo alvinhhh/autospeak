@@ -49,6 +49,11 @@ import Foundation
     private var verifyingKnownPage = false
     public var isCheckingPage: Bool { isCapturing || verifyingKnownPage }
     public var isBusy: Bool { isCheckingPage || isGenerating || isInserting }
+    public private(set) var showingTemporaryReply = false
+    private var previewTask: Task<Void, Never>?
+    private var canUseDisplayedReplies: Bool {
+        !isCheckingPage && !isInserting && (!isGenerating || showingTemporaryReply)
+    }
 
     private func endCapture() {
         verifyingKnownPage = false
@@ -71,7 +76,7 @@ import Foundation
     }
 
     public var activeGhostText: String? {
-        guard isGhostVisible, !isBusy,
+        guard isGhostVisible, canUseDisplayedReplies,
               bundleGenerationID == currentGenerationID,
               activeSnapshot?.canSuggestInline == true,
               let suggestions = currentBundle?.suggestions,
@@ -87,7 +92,7 @@ import Foundation
     }
 
     public func displayedToken(forSuggestionAt index: Int) -> DisplayedSuggestionToken? {
-        guard !isBusy,
+        guard canUseDisplayedReplies,
               bundleGenerationID == currentGenerationID,
               let snapshot = activeSnapshot,
               snapshot.hasKeyboardFocus,
@@ -107,7 +112,7 @@ import Foundation
 
     /// Returns all currently valid suggestion tokens (indexed 0..<count) for atomic snapshotting in `KeyboardInterceptor`.
     public var currentDisplayedTokens: [DisplayedSuggestionToken] {
-        guard !isBusy,
+        guard canUseDisplayedReplies,
               bundleGenerationID == currentGenerationID,
               let snapshot = activeSnapshot,
               snapshot.hasKeyboardFocus,
@@ -176,6 +181,7 @@ import Foundation
     private var nextDraftRead: Date = .distantPast
     private var activeOperationTask: Task<Void, Never>?
     private let prepared: PreparedReplies
+    private var interruptedReply: (ticket: PreparedReplies.Ticket, choices: SuggestionBundle)?
     private var preparationEnabled: Bool
     private static func canPrepare(_ config: AutospeakConfig) -> Bool {
         config.isEnabled && config.conversation.automaticSuggestions && config.conversation.prepareRecentReplies
@@ -217,6 +223,7 @@ import Foundation
     // A key event can dismiss the ghost before the editor reports its new
     // value. A second reset must not publish every already-cleared field again.
     private func revokeCurrentBundle() {
+        showingTemporaryReply = false
         if currentBundle != nil { currentBundle = nil }
         if bundleGenerationID != 0 { bundleGenerationID = 0 }
         bundleTranscriptFingerprint = nil
@@ -226,6 +233,7 @@ import Foundation
     }
 
     private func invalidate(conversationKey: String? = nil) {
+        stopLocalPreview()
         prepared.interruptForeground()
         nextDraftRead = .distantPast
         if let conversationKey {
@@ -253,19 +261,39 @@ import Foundation
     }
 
     public func clearMemory() {
+        interruptedReply = nil
         prepared.clear()
         clearActiveConversation()
     }
 
+    /// A brief accessibility gap still revokes the panel, keyboard tokens,
+    /// requests and history immediately. The tracker keeps the old element
+    /// for at most one second and discards this reply on any other target.
+    public func interruptVisibleEditor() {
+        guard config.conversation.automaticSuggestions, !isDetailsOpen, isGhostVisible,
+              !isGenerating, let snapshot = activeSnapshot, let bundle = currentBundle,
+              bundleGenerationID == currentGenerationID, bundleTranscriptFingerprint == history.textFingerprint,
+              let ticket = ticket(for: snapshot, restoringEditor: true),
+              bundle.suggestions.indices.contains(selectedSuggestionIndex) else { clearMemory(); return }
+        var choices = bundle.suggestions
+        if selectedSuggestionIndex != 0 { choices.insert(choices.remove(at: selectedSuggestionIndex), at: 0) }
+        clearMemory()
+        interruptedReply = (ticket, SuggestionBundle(suggestions: choices))
+    }
+
+    public func discardInterruptedReply() { interruptedReply = nil }
+
     /// A private or excluded window may appear between the old app's
     /// deactivation and the first focus notification from the next app.
     public func discardPreparedReplies() {
+        interruptedReply = nil
         prepared.clear()
     }
 
     /// Release optional caches under memory pressure. Do not invalidate a
     /// visible reply, an active draft, the current history or a foreground job.
     public func releaseUnusedMemory() {
+        interruptedReply = nil
         prepared.trim()
         cachedBundles.removeAll()
         cachedBundleOrder.removeAll()
@@ -276,6 +304,7 @@ import Foundation
     /// Only for an ordinary app switch. A denied field, permission change,
     /// pause, explicit clear or loss of the verified target still clears all.
     public func leaveForAnotherApp() {
+        interruptedReply = nil
         guard preparationEnabled else { clearMemory(); return }
         prepareOnDeparture()
         clearActiveConversation()
@@ -356,7 +385,7 @@ import Foundation
     /// Overlap startup with the first read when the selected style needs
     /// the model. Give instant replies and prepared results first refusal.
     public var shouldPrewarmLocalModel: Bool {
-        guard config.isEnabled, config.usesLocalModel, config.conversation.automaticSuggestions,
+        guard interruptedReply == nil, config.canUseLocalWorker, config.conversation.automaticSuggestions,
               let snapshot = activeSnapshot, snapshot.canSuggestInline, currentBundle == nil,
               !config.conversation.instantSuggestions || config.personaStyle == .custom || awaitingDebounce,
               !waitingForIncoming(snapshot), clock() >= retryLocalAt,
@@ -370,6 +399,11 @@ import Foundation
             return
         }
         let old = activeSnapshot
+        if let interruptedReply, !snapshot.isEmpty || snapshot.draft != nil ||
+            interruptedReply.ticket.expires <= clock() ||
+            interruptedReply.ticket.chat != ChangeDetector.fingerprint(key(snapshot)) {
+            self.interruptedReply = nil
+        }
         if old == snapshot && activeApp == app { return }
         if snapshot.focusesPreview(old), !isDetailsOpen, !isCapturing, isGenerating || awaitingDebounce {
             // Focusing the selected, empty chat doesn't change the model input.
@@ -455,8 +489,9 @@ import Foundation
 
     /// Require a fresh sender-aware read, a stable route or Messages title,
     /// and an unanswered incoming turn. Never transfer draft completions or OCR.
-    private func ticket(for snapshot: FocusedComposerSnapshot, readingForDraft: Bool = false) -> PreparedReplies.Ticket? {
-        guard preparationEnabled, snapshot.windowID != nil,
+    private func ticket(for snapshot: FocusedComposerSnapshot, readingForDraft: Bool = false,
+                        restoringEditor: Bool = false) -> PreparedReplies.Ticket? {
+        guard preparationEnabled || restoringEditor, snapshot.windowID != nil,
               snapshot.processID > 0, let app = activeApp, history.incomingID != nil,
               !history.latestIsOutgoing, history.turns.last?.author.isIncoming == true,
               let checked = history.checkedPage, let end = history.validThrough, end > clock(), !transcript.isEmpty,
@@ -483,7 +518,8 @@ import Foundation
         default: return nil
         }
         return .init(chat: conversationID(for: snapshot), revision: history.textFingerprint,
-                     expires: min(end, clock().addingTimeInterval(PreparedReplies.lifetime)), checkedPage: checked)
+                     expires: min(end, clock().addingTimeInterval(restoringEditor ? 1 : PreparedReplies.lifetime)),
+                     checkedPage: checked)
     }
 
     private func matchesLiveFocus(_ snapshot: FocusedComposerSnapshot, requireInlineTarget: Bool) -> Bool {
@@ -512,7 +548,7 @@ import Foundation
             return
         }
         nextDraftRead = .distantPast
-        if now < automaticRetryDate && !config.conversation.instantSuggestions,
+        if now < automaticRetryDate && !config.conversation.instantSuggestions, interruptedReply == nil,
            activeSnapshot.map({ prepared.mayRestore(chat: conversationID(for: $0)) }) != true { return }
         // Once the first read has prepared the overlay, subsequent checks
         // only need to publish a changed result, including during typing.
@@ -524,7 +560,7 @@ import Foundation
     /// transcript can cancel an in-flight model request.
     public func checkIncomingWhileGenerating() async {
         guard isGenerating, !isCapturing, !isDetailsOpen, !checkingIncoming,
-              let snapshot = activeSnapshot, config.conversation.automaticSuggestions,
+              let snapshot = activeSnapshot, config.conversation.automaticSuggestions || showingTemporaryReply,
               matchesLiveFocus(snapshot, requireInlineTarget: true) else { return }
         checkingIncoming = true
         defer { checkingIncoming = false }
@@ -639,6 +675,7 @@ import Foundation
             ? LocalReply.Refresh(fingerprint: bundleTranscriptFingerprint, bundle: currentBundle,
                                  index: selectedSuggestionIndex, draft: snapshot.draft) : nil
         if force {
+            interruptedReply = nil
             prepared.cancelPending()
             if requireInlineTarget { prepared.observe(chat: conversationID(for: snapshot), revision: nil) }
             dismissedFingerprint = nil
@@ -686,7 +723,7 @@ import Foundation
                 return
             }
             try Task.checkCancellation()
-            let png = mode != .ambientGhost && config.attachScreenshotForDetails
+            let png = mode != .ambientGhost && config.includesDetailsImage
             let candidatePatch: CGImage?
             if latestComposerPatch != nil || force {
                 candidatePatch = nil
@@ -701,7 +738,8 @@ import Foundation
                 candidatePatch = nil
             }
             let needsImage = png || (latestComposerPatch == nil && candidatePatch == nil && currentBundle == nil && !force &&
-                                     (config.conversation.instantSuggestions || !cachedBundles.isEmpty ||
+                                     (config.conversation.instantSuggestions || config.temporaryLocalReplies ||
+                                      interruptedReply != nil || !cachedBundles.isEmpty ||
                                       (preparationEnabled && prepared.mayRestore(chat: conversationID(for: snapshot)))))
             let normalizedFingerprint: String
             var screenshot: Data?
@@ -732,6 +770,18 @@ import Foundation
             }
             endCapture()
             if latestComposerPatch == nil, let candidatePatch { latestComposerPatch = candidatePatch }
+            if let prior = interruptedReply {
+                interruptedReply = nil
+                if !force, requireInlineTarget, prior.ticket.expires > clock(),
+                   let fresh = ticket(for: snapshot, restoringEditor: true), fresh.matches(prior.ticket),
+                   prior.ticket.checkedPage == fresh.checkedPage {
+                    if config.conversation.continueWhileTyping {
+                        typingCandidates = (snapshot.focusToken, history.textFingerprint, prior.choices, clock().addingTimeInterval(30))
+                    }
+                    display(prior.choices, for: snapshot, hash: normalizedFingerprint, local: true)
+                    return
+                }
+            }
             if !force && (!config.conversation.automaticSuggestions ||
                           (currentBundle != nil && bundleTranscriptFingerprint == normalizedFingerprint) ||
                           waitingForIncoming(snapshot)) {
@@ -883,6 +933,9 @@ import Foundation
             }
             isGenerating = true
             status = .generating(app)
+            if !onDevice, requireInlineTarget, !config.usesLocalModel, config.temporaryLocalReplies {
+                startLocalPreview(request, snapshot: snapshot, fingerprint: normalizedFingerprint)
+            }
             let generated: SuggestionBundle
             if let resumed {
                 generated = try await resumed.value
@@ -892,6 +945,9 @@ import Foundation
                 prepared.cancelPending()
                 generated = try await provider.generateSuggestions(for: request)
             }
+            try Task.checkCancellation()
+            guard generation == detector.generationID else { return }
+            stopLocalPreview()
             let response = refresh?.order(generated, fingerprint: normalizedFingerprint) ?? generated
             let bundle = snapshot.draft.map { DraftCompletion.continuations(response, after: $0) } ?? response
             guard generation == detector.generationID, !Task.isCancelled else { return }
@@ -947,6 +1003,14 @@ import Foundation
                 // The model's runtime already counts toward the minimum interval.
                 detector.markRequestDispatched(transcriptHash: dispatchedHash, now: startedAt, applyCooldown: !onDevice)
             }
+            if showingTemporaryReply && bundle.suggestions.isEmpty {
+                // A model can return full sentences that don't extend the draft.
+                // Keep the valid completion in that case.
+                showingTemporaryReply = false
+                updateStatus()
+                return
+            }
+            showingTemporaryReply = false
             if mode == .ambientGhost {
                 if let ticket { prepared.store(bundle, for: ticket) }
                 if resumed != nil { preparedReplyCount += 1 }
@@ -959,6 +1023,8 @@ import Foundation
             display(bundle, for: snapshot, hash: normalizedFingerprint, local: false)
         } catch {
             guard generation == detector.generationID, !Task.isCancelled else { return }
+            stopLocalPreview()
+            showingTemporaryReply = false
             let wasCapturing = isCheckingPage
             endCapture()
             activeOperationTask = nil
@@ -982,10 +1048,86 @@ import Foundation
             } else if onDevice {
                 RuntimeDiagnostics.record("Coordinator", "On-device reply failed. Check the model in Settings.", issue: true)
             } else {
-                RuntimeDiagnostics.record("Coordinator", "Suggestion request failed. Check Codex in Settings.", issue: true)
+                RuntimeDiagnostics.record("Coordinator", "Suggestion request failed. Check the provider in Models.", issue: true)
             }
             lastErrorMessage = error.localizedDescription
             status = .error(error.localizedDescription)
+        }
+    }
+
+    private func stopLocalPreview() {
+        previewTask?.cancel()
+        previewTask = nil
+    }
+
+    /// Once a person accepts, cycles or expands a local reply, an arriving
+    /// CLI response must not switch the text under their fingers.
+    private func keepTemporaryReply() {
+        guard showingTemporaryReply else { return }
+        stopLocalPreview()
+        prepared.interruptForeground()
+        activeOperationTask?.cancel()
+        activeOperationTask = nil
+        endCapture()
+        isGenerating = false
+        showingTemporaryReply = false
+        updateStatus()
+    }
+
+    /// The CLI owns the operation and the cache. A foreground-only preview
+    /// can display sooner, but never changes the request or its generation.
+    private func startLocalPreview(_ request: SuggestionRequest, snapshot: FocusedComposerSnapshot, fingerprint hash: String) {
+        guard let localBackend, !isDetailsOpen, snapshot.canSuggestInline, !waitingForIncoming(snapshot),
+              clock() >= retryLocalAt, allowsLocalPreparation() else { return }
+        stopLocalPreview()
+        let generation = currentGenerationID
+        previewTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.currentGenerationID == generation,
+                  self.isGenerating, !self.isCapturing else { return }
+            self.localModelRequestCount += 1
+            let result: SuggestionBundle
+            do {
+                result = try await localBackend.generateSuggestions(for: request)
+            } catch {
+                if !Task.isCancelled && self.currentGenerationID == generation {
+                    self.retryLocalAt = self.clock().addingTimeInterval(5)
+                }
+                return
+            }
+            let bundle = snapshot.draft.map { DraftCompletion.continuations(result, after: $0) } ?? result
+            guard !Task.isCancelled, !bundle.suggestions.isEmpty, self.currentGenerationID == generation,
+                  self.isGenerating, !self.isCapturing, let field = self.activeSnapshot,
+                  field.matchesComposer(snapshot) || field.focusesPreview(snapshot),
+                  self.matchesLiveFocus(field, requireInlineTarget: true) else { return }
+            let fresh: CapturedWindowContext?
+            do {
+                if self.latestComposerPatch == nil {
+                    fresh = try await self.capturer.captureContext(for: field, includePNGData: false)
+                } else if await self.samePage(as: generation) {
+                    fresh = nil
+                } else {
+                    try Task.checkCancellation()
+                    fresh = try await self.capturer.recheckText(for: field)
+                }
+            } catch { return }
+            guard !Task.isCancelled, self.currentGenerationID == generation, self.isGenerating,
+                  !self.isCapturing, self.activeSnapshot == field,
+                  self.matchesLiveFocus(field, requireInlineTarget: true) else { return }
+            let revision = fresh.map { self.ingest($0, for: field) } ?? self.fingerprint(field)
+            guard revision == hash, !self.waitingForIncoming(field) else {
+                self.invalidate()
+                self.revokeCurrentBundle()
+                self.detector.restartDebounce()
+                return
+            }
+            self.previewTask = nil
+            self.currentBundle = SuggestionBundle(suggestions: bundle.suggestions)
+            self.bundleTranscriptFingerprint = hash
+            self.bundleGenerationID = generation
+            if self.selectedSuggestionIndex != 0 { self.selectedSuggestionIndex = 0 }
+            self.showingTemporaryReply = true
+            self.isGhostVisible = true
+            self.updateStatus()
         }
     }
 
@@ -1017,7 +1159,7 @@ import Foundation
 
     @discardableResult
     public func acceptDisplayedSuggestion(_ token: DisplayedSuggestionToken, via edit: (any TextInserting)? = nil) async -> Bool {
-        guard !isBusy,
+        guard canUseDisplayedReplies,
               token.generationID == currentGenerationID,
               token.generationID == bundleGenerationID,
               let snapshot = activeSnapshot,
@@ -1030,6 +1172,7 @@ import Foundation
         let matchesBundle = currentBundle?.suggestions.contains(where: { $0.id == token.suggestionID && $0.text == token.text }) == true
         let matchesPreview = previewedTruncatedSuggestion.map { $0.id == token.suggestionID && $0.text == token.text } == true
         guard matchesBundle || matchesPreview else { return false }
+        keepTemporaryReply()
         isInserting = true
         defer { isInserting = false }
         if await samePage(as: token.generationID) {
@@ -1121,11 +1264,11 @@ import Foundation
         var machine = KeyboardStateMachine()
         machine.isAllowedContext = activeApp != nil
         machine.canInsertInline = activeSnapshot?.canSuggestInline == true && activeSnapshot?.hasKeyboardFocus == true
-        machine.isGhostVisible = isGhostVisible && !isBusy && bundleGenerationID == currentGenerationID
+        machine.isGhostVisible = isGhostVisible && canUseDisplayedReplies && bundleGenerationID == currentGenerationID
         machine.isGhostTruncated = isGhostTruncated
         machine.isDetailsOpen = isDetailsOpen
         machine.selectedSuggestionIndex = selectedSuggestionIndex
-        machine.suggestions = (bundleGenerationID == currentGenerationID && !isBusy) ? (currentBundle?.suggestions.map(\.text) ?? []) : []
+        machine.suggestions = (bundleGenerationID == currentGenerationID && canUseDisplayedReplies) ? (currentBundle?.suggestions.map(\.text) ?? []) : []
         return machine.handle(event)
     }
 
@@ -1156,6 +1299,13 @@ import Foundation
             typingCandidates = nil
         }
         if case .tab = event, let expectedToken {
+            if showingTemporaryReply, isGhostVisible, expectedToken.generationID == bundleGenerationID,
+               expectedToken.focusToken == activeSnapshot?.focusToken,
+               currentBundle?.suggestions.contains(where: { $0.id == expectedToken.suggestionID && $0.text == expectedToken.text }) == true {
+                // Stop the replacement before it can supersede the approved edit.
+                // Acceptance will independently verify the field and page.
+                keepTemporaryReply()
+            }
             if isCheckingPage && isGhostVisible { await activeOperationTask?.value }
             guard isGhostVisible, currentDisplayedTokens.contains(expectedToken) else { return .passThrough }
         }
@@ -1175,6 +1325,7 @@ import Foundation
                 guard displayedToken(forSuggestionAt: index) == expectedToken, expectedToken.text == text
                 else { return .passThrough }
             }
+            keepTemporaryReply()
             if let suggestions = currentBundle?.suggestions, suggestions.indices.contains(index), suggestions[index].text == text {
                 previewedTruncatedSuggestion = suggestions[index]
             } else {
@@ -1187,6 +1338,7 @@ import Foundation
             guard let snapshot = activeSnapshot, matchesLiveFocus(snapshot, requireInlineTarget: true)
             else { return .passThrough }
             if let expectedToken, displayedToken(forSuggestionAt: index) != expectedToken { return .passThrough }
+            keepTemporaryReply()
             selectedSuggestionIndex = index
             updateStatus()
         case .consumeAndToggleDetails:
@@ -1202,7 +1354,7 @@ import Foundation
                 updateStatus()
             }
         case .consumeAndRefresh:
-            // A truncated reply can open Details without ever contacting Codex.
+            // A truncated reply can open Details without contacting the selected provider.
             // Keep the user's choice for Option-R even while that panel is open.
             if isDetailsOpen && !config.refreshesOnDevice {
                 await refreshDetails()

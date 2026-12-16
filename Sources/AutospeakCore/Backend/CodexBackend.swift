@@ -188,9 +188,11 @@ private final class ManagedProcessGroup: @unchecked Sendable {
 public struct FoundationCodexProcessRunner: CodexProcessRunning {
     private static let maxStderrBytes = 65_536
     private let turnCompleted: (@Sendable (Data) -> Void)?
+    private let textOutput: CLIOutput?
 
-    public init() { turnCompleted = nil }
-    init(turnCompleted: @escaping @Sendable (Data) -> Void) { self.turnCompleted = turnCompleted }
+    public init() { turnCompleted = nil; textOutput = nil }
+    init(turnCompleted: @escaping @Sendable (Data) -> Void) { self.turnCompleted = turnCompleted; textOutput = nil }
+    init(textOutput: CLIOutput) { turnCompleted = nil; self.textOutput = textOutput }
 
     /// Rejects any extended macOS ACL that grants write/delete/owner-change access (fail closed on ACL inspection errors).
     static func hasUnsafeExtendedACL(_ path: String) -> Bool {
@@ -319,7 +321,7 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
         resolveTrustedPathHopByHop(rawPath, expectDirectory: true)
     }
 
-    private static func buildSanitizedEnvironment() throws -> [String] {
+    private static func buildSanitizedEnvironment(textCLI: URL?) throws -> [String] {
         let env = ProcessInfo.processInfo.environment
         var result: [String: String] = [
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -330,7 +332,21 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
             }
         }
         // Fail closed when CODEX_HOME is explicitly set to an untrusted path (never silently fall back to default HOME).
-        if let codexHome = env["CODEX_HOME"], !codexHome.isEmpty {
+        if let textCLI {
+            // Package managers often launch JavaScript CLIs via /usr/bin/env node.
+            // Only add directories containing an independently checked runtime.
+            var path = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            for dir in [textCLI.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin",
+                        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path] {
+                if let runtime = resolveTrustedPathHopByHop(dir + "/node", expectDirectory: false) {
+                    let parent = runtime.deletingLastPathComponent().path
+                    if runtime.lastPathComponent == "node", !path.contains(parent) { path.append(parent) }
+                    break
+                }
+            }
+            result["PATH"] = path.joined(separator: ":")
+            result["NO_COLOR"] = "1"
+        } else if let codexHome = env["CODEX_HOME"], !codexHome.isEmpty {
             guard let canonical = resolveTrustedOwnedDirectory(codexHome) else {
                 throw AutospeakError.privacyBlocked("CODEX_HOME points to an untrusted or non-owner-protected directory.")
             }
@@ -341,7 +357,8 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
 
     /// Bound both the inner read loop and the post-exit drain for each pipe.
     private static func drainPipeBounded(fd: Int32, deadlineBox: DrainDeadlineBox,
-                                         turnCompleted: (@Sendable (Data) -> Void)? = nil) -> String {
+                                         turnCompleted: (@Sendable (Data) -> Void)? = nil,
+                                         textOutput: CLIOutput? = nil) -> String {
         defer { close(fd) }
         let curFlags = fcntl(fd, F_GETFL, 0)
         guard curFlags >= 0, fcntl(fd, F_SETFL, curFlags | O_NONBLOCK) == 0 else {
@@ -363,6 +380,10 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
             while ContinuousClock.now < deadlineBox.current {
                 let n = read(fd, &chunk, chunk.count)
                 if n > 0 {
+                    if let textOutput {
+                        textOutput.append(chunk[..<n])
+                        continue
+                    }
                     if let turnCompleted {
                         if let response = events.append(chunk[..<n]) { turnCompleted(response) }
                         continue
@@ -396,7 +417,7 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
         let overallDeadline = ContinuousClock.now.advanced(by: .seconds(clampedTimeout))
         try Task.checkCancellation()
 
-        let envStrings = try Self.buildSanitizedEnvironment()
+        let envStrings = try Self.buildSanitizedEnvironment(textCLI: textOutput == nil ? nil : executable)
 
         let inputFile = try requestInput(stdin, in: directory)
 
@@ -415,13 +436,14 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
                   fcntl(fds[1], F_SETFD, FD_CLOEXEC) == 0 else { throw CocoaError(.fileWriteUnknown) }
         }
         try makePipe(&stderrPipe)
-        if turnCompleted != nil { try makePipe(&stdoutPipe) }
+        let captureOutput = turnCompleted != nil || textOutput != nil
+        if captureOutput { try makePipe(&stdoutPipe) }
 
         var fileActions: posix_spawn_file_actions_t?
         guard posix_spawn_file_actions_init(&fileActions) == 0 else { throw CocoaError(.fileWriteUnknown) }
         defer { posix_spawn_file_actions_destroy(&fileActions) }
         guard posix_spawn_file_actions_adddup2(&fileActions, inputFile.fileDescriptor, STDIN_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&fileActions, turnCompleted == nil ? devNull : stdoutPipe[1], STDOUT_FILENO) == 0,
+              posix_spawn_file_actions_adddup2(&fileActions, captureOutput ? stdoutPipe[1] : devNull, STDOUT_FILENO) == 0,
               posix_spawn_file_actions_adddup2(&fileActions, stderrPipe[1], STDERR_FILENO) == 0,
               posix_spawn_file_actions_addchdir_np(&fileActions, directory.path) == 0
         else { throw CocoaError(.fileWriteUnknown) }
@@ -471,13 +493,14 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
         let stderrTask = Task.detached(priority: .utility) { () -> String in
             Self.drainPipeBounded(fd: ownedReadFD, deadlineBox: drainDeadlineBox)
         }
-        let stdoutTask = turnCompleted.map { publish in
+        let stdoutTask: Task<Void, Never>?
+        if captureOutput {
             let fd = stdoutPipe[0]
             stdoutPipe[0] = -1
-            return Task.detached(priority: .userInitiated) {
-                _ = Self.drainPipeBounded(fd: fd, deadlineBox: drainDeadlineBox, turnCompleted: publish)
+            stdoutTask = Task.detached(priority: .userInitiated) {
+                _ = Self.drainPipeBounded(fd: fd, deadlineBox: drainDeadlineBox, turnCompleted: turnCompleted, textOutput: textOutput)
             }
-        }
+        } else { stdoutTask = nil }
 
         let managed = ManagedProcessGroup(pid: pid, drainDeadline: drainDeadlineBox)
         let outcome: ProcessExitOutcome
@@ -527,7 +550,6 @@ public final class CodexBackend: SuggestionBackend, Sendable {
     private static let tempDirPrefix = "autospeak-req-"
     private static let stagingDirPrefix = ".autospeak-stage-"
     private static let lockFileName = ".lock"
-    private static let nativeChatGPTCodexPath = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 
     private let configLock: OSAllocatedUnfairLock<AutospeakConfig>
     private let runner: any CodexProcessRunning
@@ -662,24 +684,17 @@ public final class CodexBackend: SuggestionBackend, Sendable {
     }
 
     private func resolveAndValidateExecutablePath(_ cfg: AutospeakConfig) throws -> URL {
-        let fm = FileManager.default
-        let candidates: [String]
-        if let custom = cfg.codexExecutablePath {
-            candidates = [custom]
-        } else {
-            candidates = [
-                Self.nativeChatGPTCodexPath,
-                fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/codex").path,
-                "/opt/homebrew/bin/codex",
-                "/usr/local/bin/codex"
-            ]
-        }
-        for candidate in candidates {
-            if let trusted = Self.isTrustedExecutablePath(candidate) {
-                return trusted
-            }
-        }
+        if let url = ReplyProvider.codex.executable(custom: cfg.codexExecutablePath) { return url }
         throw AutospeakError.codexNotFound("Choose a trusted, owner-protected Codex CLI executable.")
+    }
+
+    func withRequestDirectory<Value: Sendable>(
+        _ work: @Sendable (URL) async throws -> Value
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        let (dir, lockFD) = try createLockedPrivateDirectory()
+        defer { Self.removeLockedRequestDirectory(dir: dir, lockFD: lockFD) }
+        return try await work(dir)
     }
 
     /// Creates & exclusively locks `.lock` inside a hidden staging directory BEFORE atomically renaming to `autospeak-req-<UUID>`.
@@ -884,7 +899,8 @@ public final class CodexBackend: SuggestionBackend, Sendable {
         let prefixLength = request.draftPrefix?.count ?? 0
         let clean = PromptSanitizer.sanitizeBundle(bundle, maxGhostCharacters: cfg.maxGhostTextCharacters + prefixLength)
         guard !clean.suggestions.isEmpty || (request.mode == .steerOrAsk && clean.answerToUserQuestion != nil) else { throw invalid }
-        RuntimeDiagnostics.record("Codex", "Validated suggestion response")
+        if cfg.provider == .codex { RuntimeDiagnostics.record("Codex", "Validated suggestion response") }
+        else { RuntimeDiagnostics.record("CLI", "Validated suggestion response") }
         return clean
     }
 

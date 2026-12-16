@@ -22,6 +22,7 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
     contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
     defer: false)
   private let view = NSImageView()
+  var isPresented: Bool { panel.isVisible && view.image != nil }
   // The coordinator can reuse an empty field's patch as the user types. A
   // weak reference binds the metrics to exactly that patch without retaining it.
   private weak var placeholderPatch: CGImage?

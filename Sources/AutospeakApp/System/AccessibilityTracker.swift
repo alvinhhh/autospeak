@@ -7,6 +7,40 @@ import Carbon
   var onSnapshotChange: ((FocusedComposerSnapshot?) -> Void)?
   var onAppDeparture: (() -> Void)?
   var onPrivacyBoundary: (() -> Void)?
+  var onDiscardInterruptedReply: (() -> Void)?
+  private var interruptedField: AXUIElement?
+  private var interruption: Task<Void, Never>?
+  private var denied = false
+  var recoveringEditor: Bool { interruptedField != nil }
+
+  private func privacyBoundary() {
+    denied = true
+    endInterruption()
+    onPrivacyBoundary?()
+  }
+
+  private func endInterruption(returningTo field: AXUIElement? = nil) {
+    guard let interruptedField else { return }
+    if field.map({ CFEqual($0, interruptedField) }) != true { onDiscardInterruptedReply?() }
+    self.interruptedField = nil
+    interruption?.cancel()
+    interruption = nil
+  }
+
+  /// Some chat apps briefly move focus to a parent element during layout.
+  /// The panel and keyboard are disarmed immediately. Only a new, complete
+  /// read of the same element can reuse the earlier response.
+  private func retryInterruptedEditor(_ field: AXUIElement) {
+    interruptedField = field
+    interruption = Task { @MainActor [weak self] in
+      for delay in [45, 110, 210, 410] {
+        do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+        guard !Task.isCancelled, self?.recoveringEditor == true else { return }
+        self?.refresh()
+      }
+      if !Task.isCancelled { self?.endInterruption() }
+    }
+  }
   var onTranscriptChange: (() -> Void)?
 
   private let configProvider: () -> AutospeakConfig
@@ -96,7 +130,7 @@ import Carbon
     let config = configProvider()
     if IsSecureEventInputEnabled() || !config.isEnabled ||
        config.excludedBundleIDs.contains(where: { $0.lowercased() == bundle?.lowercased() }) {
-      onPrivacyBoundary?()
+      privacyBoundary()
     }
     if let bundle, privacy.isSupportedBundle(bundle, config: config) {
       scheduleRefresh()
@@ -130,6 +164,7 @@ import Carbon
   }
 
   func clearCachedFocus() {
+    endInterruption()
     previous = nil
     activeElement = nil
     activeFocusToken = nil
@@ -538,9 +573,9 @@ import Carbon
 
   func read() -> (FocusedComposerSnapshot, AXUIElement, AXUIElement, ConversationAnchor)? {
     let config = configProvider()
-    guard AXIsProcessTrusted() else { onPrivacyBoundary?(); return nil }
+    guard AXIsProcessTrusted() else { privacyBoundary(); return nil }
     guard !IsSecureEventInputEnabled() else {
-      onPrivacyBoundary?()
+      privacyBoundary()
       RuntimeDiagnostics.record("Focus", "Secure input is active")
       return nil
     }
@@ -617,7 +652,7 @@ import Carbon
     let isPrivate = detectPrivateWindow(metadata: metadata, url: url)
     guard privacy.isWindowMetadataAllowed(windowTitle: windowTitle, browserURL: url,
                                           isPrivateWindow: isPrivate, config: config) else {
-      onPrivacyBoundary?()
+      privacyBoundary()
       return nil
     }
     if !isMessageEditor, let preview = previewComposer(root: root, focused: focused, path: docResult.path,
@@ -657,7 +692,7 @@ import Carbon
       isSecureField: secure,
       config: config
     ) else {
-      if secure { onPrivacyBoundary?() }
+      if secure { privacyBoundary() }
       RuntimeDiagnostics.record("Focus", "Outside an eligible chat composer")
       return nil
     }
@@ -781,13 +816,22 @@ import Carbon
     timer = nil
     let foreground = NSWorkspace.shared.frontmostApplication
     let supported = foreground?.bundleIdentifier.map { privacy.isSupportedBundle($0, config: configProvider()) } == true
+    denied = false
     let result = supported ? read() : nil
     if let (s, field, window, context) = result {
+      endInterruption(returningTo: field)
       anchor = context
       activeElement = field
       activeFocusToken = s.focusToken
       observe(pid: s.processID, field: field, window: window)
     } else {
+      if !supported || denied {
+        endInterruption()
+      } else if let previous, previous.isEmpty, previous.hasKeyboardFocus,
+                let activeElement, let foreground, previous.bundleIdentifier == foreground.bundleIdentifier,
+                previous.processID == foreground.processIdentifier || foreground.processIdentifier == -1 {
+        retryInterruptedEditor(activeElement)
+      }
       // Stay subscribed to focus changes in an enabled app even on a non-chat tab.
       // No timers, AX reads or event taps are needed in other applications.
       if supported, let pid = foreground?.processIdentifier, pid > 0 {

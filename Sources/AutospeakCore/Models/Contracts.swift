@@ -455,6 +455,42 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
     public var attachScreenshotForDetails: Bool
     public var codexExecutablePath: String?
     public var codexModel: String?
+    // Optional storage keeps existing installations on their chosen Codex model.
+    private var selectedCLI: ReplyProvider?
+    private var providerModels: [String: String]?
+    private var providerExecutables: [String: String]?
+    private var interimReplies: Bool?
+
+    public var provider: ReplyProvider {
+        get { selectedCLI ?? .codex }
+        set { selectedCLI = newValue == .codex ? nil : newValue }
+    }
+    public var providerModel: String? {
+        get { provider == .codex ? codexModel : providerModels?[provider.rawValue] }
+        set {
+            if provider == .codex { codexModel = newValue; return }
+            var models = providerModels ?? [:]
+            models[provider.rawValue] = newValue
+            providerModels = models.isEmpty ? nil : models
+        }
+    }
+    public var providerExecutable: String? {
+        get { provider == .codex ? codexExecutablePath : providerExecutables?[provider.rawValue] }
+        set {
+            if provider == .codex { codexExecutablePath = newValue; return }
+            var paths = providerExecutables ?? [:]
+            paths[provider.rawValue] = newValue
+            providerExecutables = paths.isEmpty ? nil : paths
+        }
+    }
+    public var temporaryLocalReplies: Bool {
+        get { interimReplies ?? false }
+        set { interimReplies = newValue }
+    }
+    public var canUseLocalWorker: Bool { isEnabled && (usesLocalModel || temporaryLocalReplies) }
+    public var includesDetailsImage: Bool {
+        provider == .codex && attachScreenshotForDetails && conversation.historyMinutes == 0
+    }
     // Never silently carry a paid speed choice over to another model.
     private var inlineSpeeds: [String: CodexSpeed]?
     public var inlineSpeed: CodexSpeed {

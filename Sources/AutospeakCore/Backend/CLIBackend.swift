@@ -1,0 +1,160 @@
+import Foundation
+import os
+
+/// Drain even a rejected response so the child cannot block on a full pipe.
+/// A partial JSON prefix is never a successful reply.
+final class CLIOutput: Sendable {
+    static let limit = 1_048_576
+    private let bytes = OSAllocatedUnfairLock<Data?>(initialState: Data())
+    func append(_ chunk: ArraySlice<UInt8>) {
+        bytes.withLock { data in
+            guard let size = data?.count, chunk.count <= Self.limit - size else { data = nil; return }
+            data?.append(contentsOf: chunk)
+        }
+    }
+    var data: Data? { bytes.withLock { $0 } }
+}
+
+enum CLIError: Error, LocalizedError, Equatable {
+    case unavailable(ReplyProvider), chooseModel(ReplyProvider), failed(ReplyProvider), missingModel, invalid, timedOut
+    var errorDescription: String? {
+        switch self {
+        case .unavailable(let p): "Choose a trusted \(p.title) executable in Models."
+        case .chooseModel(let p): "Enter a valid \(p.title) model ID in Models."
+        case .failed(let p): "\(p.title) couldn’t generate a reply. Check the model and sign-in."
+        case .missingModel: "Install the model in Ollama or select an installed model."
+        case .invalid: "The model didn’t return a usable reply. Try another model."
+        case .timedOut: "The model took too long to respond. Refresh to try again."
+        }
+    }
+}
+
+struct TextInvocation {
+    let arguments: [String]
+    let input: Data
+    let provider: ReplyProvider
+    let model: String?
+
+    init(config: AutospeakConfig, request: SuggestionRequest, directory: URL) throws {
+        provider = config.provider
+        model = config.providerModel.flatMap { $0.isEmpty ? nil : $0 }
+        guard provider != .codex, provider.acceptsModel(model) else { throw CLIError.chooseModel(provider) }
+        let modelFlags = model.map { ["--model", $0] } ?? []
+        let format = request.mode == .ambientGhost
+            ? #"{"suggestions":["first reply","second reply","third reply"]}"#
+            : #"{"suggestions":[{"text":"reply","tone":"tone"}],"topicSummary":"summary","terms":[{"term":"term","explanation":"meaning"}],"answerToUserQuestion":null}"#
+        let output = "Return only a JSON object of this shape. Use real replies, [] for no terms, and a string for an answer if requested.\n" + format
+        var text = PromptSanitizer.buildPrompt(for: request, customStylePrompt: config.customStylePrompt)
+        switch provider {
+        case .codex:
+            throw CLIError.unavailable(provider)
+        case .claude:
+            // --bare skips the user's sign-in. Disable individual capabilities
+            // while leaving account selection to the CLI.
+            arguments = ["--print", "--output-format", "text", "--tools", "",
+                         "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands",
+                         "--setting-sources", "", "--settings", #"{"disableAllHooks":true,"autoMemoryEnabled":false}"#,
+                         "--max-turns", "1", "--system-prompt", output] + modelFlags
+        case .gemini:
+            let policy = directory.appendingPathComponent("text-only.toml")
+            try Data("[[rule]]\ntoolName = \"*\"\ndecision = \"deny\"\npriority = 999\n".utf8)
+                .write(to: policy, options: .withoutOverwriting)
+            arguments = ["--output-format", "json", "--admin-policy", policy.path, "--extensions", "none",
+                         "--allowed-mcp-server-names", "autospeak-no-servers", "--prompt", "Return the requested JSON only."] + modelFlags
+            // Gemini expands at-file references before its model sees the text.
+            text = text.replacingOccurrences(of: "@", with: #"\u0040"#)
+        case .ollama:
+            guard let model else { throw CLIError.chooseModel(provider) }
+            arguments = ["run", model, "--format", "json", "--hidethinking", "--nowordwrap"]
+            // A vision-capable Ollama CLI can attach local paths found in stdin.
+            // Escape extension separators even in quotes and multiline input.
+            text = text.replacingOccurrences(of: #"\.(?=[a-zA-Z0-9])"#, with: #"\\u002e"#,
+                                             options: .regularExpression)
+        case .lmStudio:
+            guard let model else { throw CLIError.chooseModel(provider) }
+            arguments = ["chat", model, "--ttl", "90", "--prompt", "Return the requested JSON only."]
+        case .llm:
+            arguments = ["prompt", "--no-log", "--no-stream"] + modelFlags
+        }
+        input = Data((output + "\n" + text + "\n").utf8)
+    }
+
+    func parse(_ bytes: Data, config: AutospeakConfig, request: SuggestionRequest) throws -> SuggestionBundle {
+        guard !bytes.isEmpty, bytes.count <= CLIOutput.limit else { throw CLIError.invalid }
+        let raw: String?
+        if provider == .gemini {
+            struct GeminiResult: Decodable {
+                var response: String
+                var error: String?
+            }
+            guard let object = try? JSONDecoder().decode(GeminiResult.self, from: bytes), object.error == nil else {
+                throw CLIError.invalid
+            }
+            raw = object.response
+        } else {
+            raw = String(data: bytes, encoding: .utf8)
+        }
+        guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines) else { throw CLIError.invalid }
+        if text.hasPrefix("```json\n") || text.hasPrefix("```\n"), text.hasSuffix("\n```") {
+            text = String(text.drop(while: { $0 != "\n" }).dropLast(4))
+        }
+        guard let output = try? CodexBackend.validatedResponse(Data(text.utf8), request: request, config: config) else {
+            throw CLIError.invalid
+        }
+        return output
+    }
+}
+
+/// A configuration change cancels the active coordinator request. Each
+/// invocation still owns an immutable provider, executable and model.
+public final class CLIBackend: SuggestionBackend, Sendable {
+    private let config: OSAllocatedUnfairLock<AutospeakConfig>
+    public init(config: AutospeakConfig) { self.config = .init(initialState: config) }
+    public func updateConfig(_ value: AutospeakConfig) { config.withLock { $0 = value } }
+
+    public func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
+        let cfg = config.withLock { $0 }
+        guard cfg.isEnabled else { throw CancellationError() }
+        let codex = CodexBackend(config: cfg)
+        if cfg.provider == .codex { return try await codex.generateSuggestions(for: request) }
+        guard let executable = cfg.provider.executable(custom: cfg.providerExecutable) else {
+            throw CLIError.unavailable(cfg.provider)
+        }
+        return try await codex.withRequestDirectory { directory in
+            let command = try TextInvocation(config: cfg, request: request, directory: directory)
+            func invoke(_ arguments: [String], input: Data) async throws -> (Int32, Data?) {
+                let output = CLIOutput()
+                do {
+                    let result = try await FoundationCodexProcessRunner(textOutput: output).run(
+                        executable: executable, arguments: arguments, stdin: input, directory: directory,
+                        timeout: cfg.codexTimeoutSeconds)
+                    try Task.checkCancellation()
+                    return (result.status, output.data)
+                } catch is CancellationError { throw CancellationError() }
+                catch AutospeakError.codexTimedOut { throw CLIError.timedOut }
+                catch { throw CLIError.failed(cfg.provider) }
+            }
+            if command.provider == .ollama, let model = command.model {
+                // An unknown name makes 'ollama run' initiate a download.
+                guard try await invoke(["show", model], input: Data()).0 == 0 else { throw CLIError.missingModel }
+            }
+            let (status, bytes) = try await invoke(command.arguments, input: command.input)
+            guard status == 0 else { throw CLIError.failed(cfg.provider) }
+            guard let bytes else { throw CLIError.invalid }
+            return try command.parse(bytes, config: cfg, request: request)
+        }
+    }
+
+    public static func checkSignIn(_ config: AutospeakConfig) async -> Bool {
+        let codex = CodexBackend(config: config)
+        if config.provider == .codex { return await codex.checkLoginStatus() }
+        guard config.provider == .claude, let cli = config.provider.executable(custom: config.providerExecutable) else { return false }
+        do {
+            return try await codex.withRequestDirectory { dir in
+                let runner = FoundationCodexProcessRunner(textOutput: CLIOutput())
+                return try await runner.run(executable: cli, arguments: ["auth", "status"], stdin: Data(),
+                                            directory: dir, timeout: 6).status == 0
+            }
+        } catch { return false }
+    }
+}

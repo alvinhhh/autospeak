@@ -27,12 +27,12 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
 
     public func updateConfig(_ newValue: AutospeakConfig) {
         config.withLock { $0 = newValue }
-        if !newValue.isEnabled || !newValue.usesLocalModel { unload() }
+        if !newValue.canUseLocalWorker { unload() }
     }
 
     public func prewarm() {
         queue.async { [self] in
-            guard config.withLock({ $0.isEnabled && $0.usesLocalModel }) else { return }
+            guard config.withLock({ $0.canUseLocalWorker }) else { return }
             if worker?.isRunning != true { worker = try? launch() }
             releaseWhenIdle()
         }
@@ -56,7 +56,7 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
 
     public func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
         let cfg = config.withLock { $0 }
-        guard cfg.isEnabled, cfg.usesLocalModel, request.mode == .ambientGhost else { throw LocalModelFailure.unavailable }
+        guard cfg.canUseLocalWorker, request.mode == .ambientGhost else { throw LocalModelFailure.unavailable }
         try Task.checkCancellation()
         guard let turn = LocalReply(request, config: cfg) else { return .init(suggestions: []) }
         let input = try JSONEncoder().encode(turn.input) + Data([10])

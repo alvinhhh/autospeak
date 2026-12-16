@@ -76,7 +76,7 @@ final class TapState: Sendable {
     var m = KeyboardStateMachine()
     m.isAllowedContext = enabled && c.activeApp != nil && c.activeSnapshot?.hasKeyboardFocus == true && !IsSecureEventInputEnabled()
     m.canInsertInline = c.activeSnapshot?.canSuggestInline == true
-    m.isGhostVisible = enabled && ghostRendered && c.isGhostVisible && !c.isBusy && !tokens.isEmpty
+    m.isGhostVisible = enabled && ghostRendered && c.isGhostVisible && !tokens.isEmpty
     m.isGhostTruncated = isGhostTruncated
     m.isDetailsOpen = c.isDetailsOpen
     m.suggestions = tokens.map(\.text)

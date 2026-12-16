@@ -146,6 +146,14 @@ import AutospeakCore
                     }
                     fixture.recheckPatch = nil
                     guard replacements == 0 else { throw AutospeakError.invalidGeometry("Repeated inline redraw") }
+                    // The window server may hide a panel without publishing a model change.
+                    window.orderOut(nil)
+                    await c.pollCaptureIfNeeded()
+                    guard !panel.isPresented, c.activeDisplayedToken == token,
+                          panel.show(c, displays: [display]) == .rendered(wasTruncated: false),
+                          panel.isPresented, !window.isKeyWindow, c.activeDisplayedToken == token else {
+                        throw AutospeakError.invalidGeometry("Unable to restore an externally hidden panel")
+                    }
                 }
                 panel.hide()
                 guard !window.isVisible else { throw AutospeakError.invalidGeometry("Panel stayed visible") }

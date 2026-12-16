@@ -163,7 +163,7 @@ struct ConversationHistory {
     private var verifiedInterval: ClosedRange<Date>?
     /// Only a complete, negative scan can issue this receipt. The digest
     /// includes exact bytes and row boundaries before any text is filtered.
-    struct CheckedPage: Sendable {
+    struct CheckedPage: Sendable, Equatable {
         fileprivate let digest: SHA256.Digest
     }
     private(set) var checkedPage: CheckedPage?

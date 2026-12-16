@@ -48,7 +48,7 @@ struct DraftPresentationTiming {
   private var detailPanel: DetailsPopoverPanel?
   let c: AutospeakCoordinator
   let tracker: AccessibilityTracker
-  private let codexBackend: CodexBackend?
+  private let cliBackend: CLIBackend?
   private let localBackend: LocalSuggestionBackend?
   private let corruptedConfigOnLaunch: Bool
   private var memoryPressure: DispatchSourceMemoryPressure?
@@ -130,12 +130,12 @@ struct DraftPresentationTiming {
 
     let backendInstance: any SuggestionBackend
     if let mock {
-      self.codexBackend = nil
+      self.cliBackend = nil
       self.localBackend = nil
       backendInstance = mock
     } else {
-      let real = CodexBackend(config: loaded.config)
-      self.codexBackend = real
+      let real = CLIBackend(config: loaded.config)
+      self.cliBackend = real
       self.localBackend = LocalSuggestionBackend(config: loaded.config)
       backendInstance = real
     }
@@ -181,7 +181,7 @@ struct DraftPresentationTiming {
     // Single authoritative owner for config synchronization & persistence.
     c.$config.dropFirst().sink { [weak self] value in
       activeConfigBox = value
-      self?.codexBackend?.updateConfig(value)
+      self?.cliBackend?.updateConfig(value)
       self?.localBackend?.updateConfig(value)
       self?.nextPoll = .distantPast
       ConfigStore.save(value)
@@ -205,6 +205,7 @@ struct DraftPresentationTiming {
 
     tracker.onAppDeparture = { [weak self] in self?.dropFocus(appSwitch: true) }
     tracker.onPrivacyBoundary = { [weak self] in self?.c.discardPreparedReplies() }
+    tracker.onDiscardInterruptedReply = { [weak self] in self?.c.discardInterruptedReply() }
     tracker.onSnapshotChange = { [weak self] snapshot in
       guard let self else { return }
       guard let snapshot else { self.dropFocus(appSwitch: false); return }
@@ -268,6 +269,7 @@ struct DraftPresentationTiming {
   }
 
   private func dropFocus(appSwitch: Bool) {
+    let recover = !appSwitch && tracker.recoveringEditor && overlay?.isPresented == true
     latest = nil
     quickPollTask?.cancel()
     quickPollTask = nil
@@ -279,6 +281,7 @@ struct DraftPresentationTiming {
     lastRender = nil
     overlay?.hide()
     if appSwitch { c.leaveForAnotherApp() }
+    else if recover { c.interruptVisibleEditor() }
     else { c.clearMemory() }
     scheduleTick()
   }
@@ -302,7 +305,7 @@ struct DraftPresentationTiming {
   // Focus loss, edits, movement and permission changes still revoke the panel immediately.
   private var verifyingVisibleGhost: Bool {
     guard case .rendered = lastRenderResult else { return false }
-    return c.isCheckingPage && !c.isGenerating && c.isGhostVisible && c.config.isEnabled &&
+    return c.isCheckingPage && (!c.isGenerating || c.showingTemporaryReply) && c.isGhostVisible && c.config.isEnabled &&
       latest != nil && latest == c.activeSnapshot && detailPanel?.panel.isKeyWindow != true
   }
 
@@ -339,6 +342,9 @@ struct DraftPresentationTiming {
     nextPoll = .distantFuture
     await c.pollCaptureIfNeeded(incomingHint: incomingHint)
     guard started == pollNumber, latest == snapshot, !Task.isCancelled else { return }
+    // The window server can order a transient panel out without changing
+    // the SwiftUI model. Re-present it only after a successful page check.
+    if c.activeGhostText != nil, overlay?.isPresented == false { renderInline() }
     nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
     if c.awaitingDebounce {
       nextPoll = min(nextPoll, max(Date().addingTimeInterval(0.01), c.nextRequestDate))
@@ -395,13 +401,16 @@ struct DraftPresentationTiming {
       return
     }
     if snapshot.hasKeyboardFocus { keyboard.start() }
-    if Date() >= nextPoll && !c.isBusy && !c.isDetailsOpen {
+    if c.showingTemporaryReply, !c.isCheckingPage, Date() >= nextPoll {
+      nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
+      Task { [weak self] in await self?.c.checkIncomingWhileGenerating() }
+    } else if Date() >= nextPoll && !c.isBusy && !c.isDetailsOpen {
       Task { [weak self] in await self?.poll() }
     }
   }
 
   private func render() {
-    if nextPoll == .distantFuture && !c.isBusy && c.isGhostVisible && !c.isDetailsOpen {
+    if nextPoll == .distantFuture && (!c.isBusy || c.showingTemporaryReply) && c.isGhostVisible && !c.isDetailsOpen {
       nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
       scheduleTick()
     }
@@ -432,7 +441,7 @@ struct DraftPresentationTiming {
           return
         }
         let tabHint = detailPanel?.panel.isKeyWindow != true && keyboard.canHandleShortcuts(for: snapshot)
-        if lastRender?.text != text || lastRender?.snapshot != snapshot ||
+        if overlay?.isPresented != true || lastRender?.text != text || lastRender?.snapshot != snapshot ||
             lastRender?.image !== c.latestComposerPatch || lastRender?.tabHint != tabHint {
           let ghost = overlay ?? GhostTextOverlayPanel()
           overlay = ghost
@@ -468,7 +477,7 @@ struct DraftPresentationTiming {
       case .error(let message): status = message
       }
     }
-    menu.addItem(withTitle: codexBackend == nil ? "Simulation · " + status : status, action: nil, keyEquivalent: "")
+    menu.addItem(withTitle: cliBackend == nil ? "Simulation · " + status : status, action: nil, keyEquivalent: "")
     if let summary = c.contextSummary {
       menu.addItem(withTitle: summary.label, action: nil, keyEquivalent: "")
       if c.personalMessageCount > 0 {
