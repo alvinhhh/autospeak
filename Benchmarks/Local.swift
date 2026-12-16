@@ -19,27 +19,6 @@ import Darwin
 }
 
 @main private struct LocalBenchmark {
-    // Measure only this test's child. File-backed weights contribute to RSS
-    // while the footprint also catches extra heap copies of the model.
-    static func memory(in app: Bundle) -> rusage_info_v4? {
-        guard let expected = app.url(forAuxiliaryExecutable: "AutospeakInference")?.resolvingSymlinksInPath() else { return nil }
-        var pids = [pid_t](repeating: 0, count: 8)
-        let n = proc_listchildpids(getpid(), &pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
-        guard n > 0 else { return nil }
-        for pid in pids where pid > 0 {
-            var path = [CChar](repeating: 0, count: 4096)
-            guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { continue }
-            let executable = path.withUnsafeBufferPointer { URL(fileURLWithPath: String(cString: $0.baseAddress!)) }
-            guard executable.resolvingSymlinksInPath() == expected else { continue }
-            var info = rusage_info_v4()
-            let status = withUnsafeMutablePointer(to: &info) {
-                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
-            }
-            if status == 0 { return info }
-        }
-        return nil
-    }
-
     static func field(_ id: UUID, app: SupportedChatApp, draft: String? = nil) -> FocusedComposerSnapshot {
         let bundle = app == .messages ? "com.apple.MobileSMS" : (app == .discord ? "com.hnc.Discord" : "com.google.Chrome")
         return .init(focusToken: id, bundleIdentifier: bundle, appName: app.displayName, windowTitle: "Example",
@@ -70,8 +49,44 @@ import Darwin
         cfg.conversation.instantSuggestions = false
         cfg.conversation.continueWhileTyping = true
         cfg.conversation.localTypingDelay = 0
+        let growth = CommandLine.arguments.contains("--growth")
+        if growth { cfg.fullLocalHistory = true }
         let worker = LocalSuggestionBackend(config: cfg, application: app)
         defer { worker.unload() }
+        if growth {
+            // Exercise resizing both ways using the real model. A short
+            // question at the end of a long history remains the target.
+            var pidStart: UInt64?
+            var footprints: [UInt64] = []
+            for count in [1, 45, 110, 275, 1] {
+                let earlier = String(repeating: "[Other] can you bring the blue blanket for the picnic at the lake?\n", count: count)
+                let request = SuggestionRequest(generationID: 1, app: .discord, windowTitle: "Sample",
+                    ocrTranscript: earlier + "[Other] " + samples[5], contextCharacterLimit: 64_000,
+                    mode: .ambientGhost, hasSpeakerLabels: true)
+                let start = DispatchTime.now().uptimeNanoseconds
+                do {
+                    let bundle = try await worker.generateSuggestions(for: request)
+                    guard !bundle.suggestions.isEmpty, let usage = WorkerUsage.memory(in: app) else { exit(1) }
+                    if let pidStart, usage.ri_proc_start_abstime != pidStart { exit(1) }
+                    pidStart = usage.ri_proc_start_abstime
+                    footprints.append(usage.ri_phys_footprint)
+                    let stats: [String: Any] = [
+                        "scenario": "local/growth", "priorMessages": count, "step": footprints.count,
+                        "ms": Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6,
+                        "footprintBytes": usage.ri_phys_footprint, "replies": bundle.suggestions.count
+                    ]
+                    print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys]), as: UTF8.self))
+                } catch {
+                    FileHandle.standardError.write(Data("Local context resize failed.\n".utf8))
+                    exit(1)
+                }
+            }
+            if CommandLine.arguments.contains("--check") {
+                guard let first = footprints.first, let last = footprints.last, let peak = footprints.max(),
+                      last <= first + 32 * 1_048_576, last < peak else { exit(1) }
+            }
+            return
+        }
         let chat = Chat()
         let coordinator = AutospeakCoordinator(config: cfg, backend: chat, localBackend: worker, capturer: chat, inserter: chat)
         func millis(_ start: UInt64) -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 }
@@ -132,7 +147,7 @@ import Darwin
         model.sort()
         cache.sort()
         let median = model[model.count / 2], p95 = model[(model.count * 95 - 1) / 100]
-        guard let usage = memory(in: app) else {
+        guard let usage = WorkerUsage.memory(in: app) else {
             FileHandle.standardError.write(Data("Could not read inference process counters.\n".utf8))
             exit(2)
         }
@@ -140,6 +155,7 @@ import Darwin
             "coldMs": cold, "warmMedianMs": median, "warmP95Ms": p95,
             "cacheMedianMs": cache[cache.count / 2], "cacheHits": hits, "shown": shown, "quietAfterSend": answered,
             "drafts": completed, "draftMedianMs": drafts.sorted()[drafts.count / 2], "partialWords": words,
+            "workerCPUms": WorkerUsage.cpuMS(usage), "logicalWrites": usage.ri_logical_writes,
             "footprintBytes": usage.ri_phys_footprint, "residentBytes": usage.ri_resident_size,
             "peakFootprintBytes": usage.ri_lifetime_max_phys_footprint,
             "onDeviceRequests": coordinator.localModelRequestCount, "networkRequests": chat.unexpectedCalls

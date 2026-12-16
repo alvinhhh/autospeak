@@ -87,9 +87,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.4.3</string>
+    <string>0.5.0</string>
     <key>CFBundleVersion</key>
-    <string>10</string>
+    <string>11</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -120,6 +120,9 @@ if [[ "$(uname -m)" == "arm64" ]]; then
     xcrun lipo -thin arm64 "$local_bin/llama.framework/llama" -output "$runtime"
   fi
   test "$(xcrun lipo -archs "$runtime")" = "arm64"
+  # Strip local symbols before signing. Keep the exported framework API.
+  codesign --remove-signature "$runtime"
+  strip -S -x "$runtime"
   # The runtime needs the binary and resources only.
   rm -rf "$framework/Headers" "$framework/Modules" "$framework/Versions/A/Headers" "$framework/Versions/A/Modules"
   cp "$local_bin/AutospeakInference" "$helper"

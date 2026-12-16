@@ -6,9 +6,16 @@ Run from the project root with a release toolchain. The default replay and check
 ./scripts/benchmark.sh --check
 ./scripts/benchmark.sh --check --soak > /tmp/autospeak-replay.jsonl
 ./scripts/benchmark.sh --panel
+./scripts/benchmark.sh --panel --local --check
 ./scripts/benchmark.sh --panel-serial
 ./scripts/benchmark.sh --idle
+./scripts/benchmark.sh --wait --check
+./scripts/benchmark.sh --switching --check
+./scripts/benchmark.sh --switching --changing --check
+./scripts/benchmark.sh --switching --local --check
+./scripts/benchmark.sh --switching --changing --local --check
 ./scripts/benchmark.sh --local --check
+./scripts/benchmark.sh --local --growth --check
 ~~~
 
 The idle check needs one running copy of Autospeak. Leave an unrelated app in front for 90 seconds. It reads macOS process counters only. The other commands build a separate executable, run it and remove it. Each output line is a JSON object. Time values are milliseconds. CPU time is summed over the row's operations. Prompt bytes count UTF-8 payloads passed to the backend. They exclude TLS, session setup, responses and other network traffic.
@@ -21,6 +28,10 @@ The idle check needs one running copy of Autospeak. Leave an unrelated app in fr
 - `--render` draws flat, translucent and typing variants and reports SHA-256 pixel digests. Compare on the same Mac, display scale, fonts and OS.
 - `--check` runs the engine and rendering workloads above and enforces request routing, prompt volume, capture counts, UI notifications, bounded footprint growth, latency and insertion checks. `publications` counts changes announced to the menu and views. The panel replay separately counts actual image replacements. `--soak` repeats the polling, typing and revisit paths 50 times as often.
 - `--panel` requires a graphical Mac session. It draws the native nonactivating AppKit panel beyond the rightmost display using a simulated 50 ms read. It checks focus, placement, local completions, one capture per editor, and Tab through a mock inserter. `--panel-serial` measures the same work with panel setup deferred until the read finishes. Neither command types into a real application.
+- `--wait --check` runs the production process runner against a silent six-second local child. The check counts interrupt wakeups while the parent waits. It fails at 20 wakeups and never launches a model.
+- `--panel --local --check` uses the real on-device model and a fresh focus token on every visit. After one warmup per editor, it measures four returns including a simulated 50 ms composer read and AppKit drawing. Each layout must render a complete reply, pass a simulated Tab to the mock editor and avoid any new inference on return. Median presentation time must stay under 100 ms including the read. The test never touches the real editor.
+- `--switching` warms one unanswered conversation per app, with instant replies off and preparation on. It measures 300 returns across the three chats. Each visit clears the active conversation, changes the focus token and requires a fresh structured read and composer image. The check requires zero new model calls, zero prompt bytes, p95 under 10 ms and mean combined CPU time below 2 ms per visit. Supplying `--local` uses 12 returns with the real helper. Both versions exclude live host IPC, screen capture latency, drawing and the three warmup requests.
+- `--switching --changing` rotates between new posts with the same wording but different IDs, unchanged chats, and answered chats. The check expects model requests for exactly one third of visits. It runs 270 visits with a deterministic backend or 18 with `--local`. The two deterministic switching checks also run under `--check`.
 
 ## Model checks
 
@@ -28,7 +39,50 @@ For the on-device check, build the Apple silicon bundle with `./scripts/bundle-a
 
 The first request includes worker startup, checksum verification and loading the model. The warm distribution covers the remaining 20 replies. The check requires 21 displayed replies, 21 matching cache hits, 21 silent editors after sending, six draft completions and zero calls to the network backend. The warm median must stay below 1,000 ms and p95 below 1,500 ms. The helper's peak macOS physical footprint must stay below 512 MiB to catch a duplicate heap copy of the weights. The separately reported resident size includes file-backed pages from the mapped model.
 
+`--local --growth --check` grows full local history from one to 275 prior messages and returns to one. It requires nonempty suggestions from the same worker throughout and a final footprint below the peak and within 32 MiB of the starting footprint. For the switching tests, `cpuMS` covers the coordinator process and `workerCPUms` covers the helper over the measured visits. `totalCPUms` sums both. GPU time is separate.
+
 For a separate Codex check, `./scripts/benchmark.sh --codex` uses the signed-in Codex default on fictional text and ends with a forced refresh. `--codex --novel` tests one unfamiliar question. These commands consume account usage. They exclude the app's automatic delay, Accessibility calls and screen capture. The deployed app uses the model selected in Settings.
+
+## Comparison with 0.4.3
+
+The switching workload models a pattern seen in app diagnostics. Focus can change several times while a single reply is being generated. Visits cover unchanged conversations, new turns that repeat earlier wording and conversations already answered. All chat data in the replay is fictional.
+
+Measured on an Apple M2 Mac with 24 GiB RAM and macOS 27.0. Four pairs of release builds alternated order. Each value is the median of the four run summaries. The full-history test used two pairs. Each model run used the same optional 731 MB LiquidAI weights, with all three candidates enabled. The paid service was never contacted for this comparison.
+
+| Operation | 0.4.3 | 0.5.0 |
+| --- | ---: | ---: |
+| Unchanged return, local engine median | 374.46 ms | 0.228 ms |
+| Unchanged return, local engine p95 | 476.29 ms | 0.397 ms |
+| CPU for 12 returns, engine and helper | 294.58 ms | 3.11 ms |
+| Discord layout, return through native drawing | 395 ms | 55 ms |
+| Messages layout, return through native drawing | 477 ms | 56 ms |
+| Instagram layout, return through native drawing | 478 ms | 55 ms |
+| 300 unchanged visits, mock requests | 300 | 0 |
+| 300 unchanged visits, UTF-8 prompt bytes | 545,400 | 0 |
+| 270 mixed visits, mock requests | 180 | 90 |
+| 270 mixed visits, UTF-8 prompt bytes | 327,240 | 163,620 |
+| 18 mixed visits, helper calls | 12 | 6 |
+| 18 mixed visits, engine and helper CPU | 255.60 ms | 153.39 ms |
+| 16,000 unchanged checks, UI change notifications | 32,000 | 0 |
+| 5,000 typing updates, UI change notifications | 90,000 | 80,000 |
+| First read of 512 rows, instant reply | 3.10 ms | 1.81 ms |
+| New local replies, warm median | 530 ms | 497 ms |
+| New local replies, warm p95 | 664 ms | 635 ms |
+| Local draft completions, median | 395 ms | 373 ms |
+| New local reply, cold start through first answer | 923 ms | 977 ms |
+| Local helper CPU, 27 fresh generations including startup | 1,267 ms | 1,303 ms |
+| Helper peak physical footprint, ordinary workload | 109.1 MB | 88.8 MB |
+| Helper resident size, including mapped pages | 845.7 MB | 848.8 MB |
+| Helper physical footprint after 275 rows then one | 180.9 MB | 82.7 MB |
+| Signed app disk usage, excluding optional weights | 16,804 KiB | 15,880 KiB |
+
+The local engine times include a fresh in-memory transcript and composer check. The native layout numbers also include a simulated 50 ms read and offscreen AppKit presentation. These fixtures exclude live host IPC. Prompt bytes describe the input that the mock backend would have sent. Actual network traffic and latency for new Codex replies were not measured. Each return still required a fresh read and each layout accepted exactly one Tab in the mock editor.
+
+Cold replies and CPU for fresh generations varied with load and sampling. In eight extra pairs both helpers took about 541 ms from launch through checksum verification and the ready signal, before receiving a request. The memory reduction comes from sizing the helper for short messages and releasing a large context when returning to a short chat. The full context remains available for long histories. Rebuilding the smaller buffer has a cost. That first short reply after 275 rows took 596 ms, up from 539 ms.
+
+Two 90-second samples of the installed app outside chat measured 81.08 and 0.00 ms CPU before, then 1.22 and 0.26 ms after. Interrupt wakeups were 34 and 0 before, then 5 and 2. All four samples wrote zero bytes. Physical footprint was 15.5 MB before and 11.8 MB after. With a silent six-second child, the median interrupt count over three trials dropped from 30 to 1. Idle scheduling varies, so the regression check targets avoidable periodic wakeups during a request.
+
+To compare versions, build each release with `-Xswiftc -Osize` and link the same drivers against each version of AutospeakCore and its matching signed helper. For `f1e4a85`, omit the new `prepareRecentReplies` assignment and substitute `c.clearMemory()` for `c.leaveForAnotherApp()` in the switching and panel drivers. That reproduces the old app’s behavior on a switch. Apply the new acceptance limits to 0.5.0 only.
 
 ## Replaying 0.2.0
 

@@ -260,9 +260,10 @@ private struct Counts {
                         if !condition { throw NSError(domain: "\(kind)/\(name) regression, \(detail)", code: 6) }
                     }
                     if name == "poll" {
-                        try require(publications - previousPublications <= 2 * times, "published unchanged display state")
+                        try require(publications == previousPublications, "published unchanged display state")
                     } else if name == "type" || name == "revisit" {
-                        try require(publications - previousPublications <= 22 * times, "redundant editor updates")
+                        let limit = live ? 22 : (name == "type" ? 16 : 18)
+                        try require(publications - previousPublications <= limit * times, "redundant editor updates")
                     }
                     if name == "burst" {
                         try require(count == 0 && data.promptBytes == bytes, "model call during typing")

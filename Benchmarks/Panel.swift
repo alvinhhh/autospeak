@@ -11,7 +11,7 @@ import AutospeakCore
     var captures = 0
     var recheckPatch: CGImage?
 
-    init(_ app: SupportedChatApp, label: String) throws {
+    init(_ app: SupportedChatApp, label: String, target: String = "want to grab lunch?") throws {
         patch = try VisualSimulationHarness.scene(app, placeholder: label)
         let now = Date()
         var rows: [ChatMessage] = []
@@ -21,7 +21,7 @@ import AutospeakCore
                               author: outgoing ? .me : .other, sentAt: now.addingTimeInterval(Double(i) - 24),
                               id: String(i)))
         }
-        rows.append(.init("want to grab lunch?", author: .other, sentAt: now, id: "end"))
+        rows.append(.init(target, author: .other, sentAt: now, id: "end"))
         page = .init(messages: rows)
     }
 
@@ -66,13 +66,27 @@ import AutospeakCore
         let display = DisplayDescriptor(id: 1, appKitFrame: CGRect(x: origin, y: 0, width: 2000, height: 1100),
                                         scaleFactor: 2, isPrimary: true)
         let box = CGRect(x: origin + 270, y: 820, width: 640, height: 52)
+        let modelTest = CommandLine.arguments.contains("--local")
+        var config = AutospeakConfig()
+        config.conversation.continueWhileTyping = true
+        var local: LocalSuggestionBackend?
+        if modelTest {
+            guard let path = CommandLine.arguments.last, let bundle = Bundle(path: path), LocalModel.installed else {
+                throw AutospeakError.invalidGeometry("Build the app and install the on-device model first")
+            }
+            config.usesLocalModel = true
+            config.conversation.instantSuggestions = false
+            config.conversation.prepareRecentReplies = true
+            local = LocalSuggestionBackend(config: config, application: bundle)
+        }
+        defer { local?.unload() }
         for (app, id, label) in [(SupportedChatApp.discord, "com.hnc.Discord", "Message #general"),
                                  (.messages, "com.apple.MobileSMS", "iMessage"),
                                  (.instagram, "com.google.Chrome", "Message...")] {
-            let fixture = try Editor(app, label: label)
-            var config = AutospeakConfig()
-            config.conversation.continueWhileTyping = true
-            let c = AutospeakCoordinator(config: config, backend: MockSuggestionBackend(), capturer: fixture, inserter: fixture)
+            let fixture = try Editor(app, label: label, target: modelTest
+                ? "What should I add to a grilled cheese sandwich?" : "want to grab lunch?")
+            let c = AutospeakCoordinator(config: config, backend: MockSuggestionBackend(), localBackend: local,
+                                         capturer: fixture, inserter: fixture)
             let focus = UUID()
             var panel: GhostTextOverlayPanel?
             if overlap {
@@ -83,12 +97,14 @@ import AutospeakCore
             var elapsed: [Double] = []
             let rechecks = 24
             var replacements = 0
-            for i in 0..<34 {
-                let draft = i == 0 ? nil : (i.isMultiple(of: 2) ? "what" : "I saw it! How did")
+            for i in 0..<(modelTest ? 5 : 34) {
+                if modelTest && i > 0 { c.leaveForAnotherApp() }
+                let draft = i == 0 || modelTest ? nil : (i.isMultiple(of: 2) ? "what" : "I saw it! How did")
                 let expected = i == 0 ? "what time?" : (i.isMultiple(of: 2) ? " time?" : " it go?")
                 let snapshot = FocusedComposerSnapshot(
-                    focusToken: focus, bundleIdentifier: id, appName: app.displayName, windowTitle: "Test",
-                    browserURL: app == .instagram ? "https://www.instagram.com/direct/t/123/" : nil, windowID: 21,
+                    focusToken: modelTest ? UUID() : focus, bundleIdentifier: id, appName: app.displayName, windowTitle: "Test",
+                    browserURL: app == .instagram ? "https://www.instagram.com/direct/t/123/" :
+                        (app == .discord && modelTest ? "https://discord.com/channels/@me/123" : nil), windowID: 21,
                     windowFrameAX: CGRect(x: origin + 60, y: 160, width: 1200, height: 780), inputFrameAX: box,
                     caretFrameAX: CGRect(x: box.minX + (draft == nil ? 40 : 170), y: box.minY + 15, width: 1, height: 22),
                     axRole: app == .messages ? "AXTextField" : "AXTextArea", isSecureField: false, isEmpty: draft == nil,
@@ -96,7 +112,8 @@ import AutospeakCore
                 let start = DispatchTime.now().uptimeNanoseconds
                 await c.handleFocusUpdate(snapshot)
                 await c.pollCaptureIfNeeded()
-                guard c.activeGhostText == expected, c.requestCount == 0, fixture.captures == 1 else {
+                guard modelTest ? c.activeGhostText != nil : c.activeGhostText == expected,
+                      c.requestCount == 0, fixture.captures == (modelTest ? i + 1 : 1) else {
                     throw AutospeakError.invalidGeometry("Unexpected reply or repeated capture")
                 }
                 if i == 0 && overlap && panel == nil { throw AutospeakError.invalidGeometry("Panel preparation missed") }
@@ -111,7 +128,7 @@ import AutospeakCore
                 }
                 window.displayIfNeeded()
                 elapsed.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
-                if i == 0 {
+                if i == 0 && !modelTest {
                     guard let view = window.contentView as? NSImageView, let token = c.activeDisplayedToken else {
                         throw AutospeakError.invalidGeometry("Missing initial preview")
                     }
@@ -137,6 +154,26 @@ import AutospeakCore
             await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
             guard fixture.inserted == [token.text] else { throw AutospeakError.invalidGeometry("Unexpected draft edit") }
             let edits = elapsed.dropFirst().sorted()
+            if modelTest {
+                let median = (edits[1] + edits[2]) / 2
+                let result: [String: Any] = [
+                    "scenario": "panel-return/" + app.rawValue, "simulatedReadMS": 50, "visits": edits.count,
+                    "ms50": median, "maxMS": edits.last!,
+                    "helperCalls": c.localModelRequestCount - 1, "captures": fixture.captures - 1,
+                    "insertions": fixture.inserted.count
+                ]
+                print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+                if CommandLine.arguments.contains("--check") {
+                    guard c.localModelRequestCount == 1 else {
+                        throw AutospeakError.invalidGeometry("Repeated inference on an unchanged chat")
+                    }
+                    guard median < 100 else {
+                        throw AutospeakError.invalidGeometry("Slow panel presentation on return")
+                    }
+                }
+                c.clearMemory()
+                continue
+            }
             let result: [String: Any] = [
                 "scenario": "panel/" + app.rawValue, "overlap": overlap, "simulatedReadMS": 50,
                 "firstMS": elapsed[0], "edits": edits.count, "editMS50": edits[edits.count / 2],
