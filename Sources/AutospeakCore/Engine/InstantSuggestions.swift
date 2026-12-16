@@ -85,10 +85,21 @@ enum InstantSuggestions {
         return line
     }
 
+    private static let cues: Set<String> = ["the", "you", "that", "have", "this", "with", "they", "what", "where", "how",
+                                 "when", "your", "would", "could", "should", "lets", "together", "about", "going"]
+    private static let invitation = ["want to ", "wanna ", "do you want to ", "do u wanna ", "you wanna ",
+                          "are you up for ", "still up for ", "down for ", "are you down for ",
+                          "how about ", "let s ", "should we ", "are you free for ", "free for "]
+    private static let activities: Set<String> = ["lunch", "breakfast", "brunch", "dinner", "coffee", "tea", "movie", "movies",
+                                       "walk", "hike", "hang", "game", "play", "meet", "drinks", "food", "pizza"]
+    private static let time: Set<String> = ["today", "tomorrow", "tonight", "later", "weekend", "morning", "evening",
+                                 "this", "afternoon", "friday", "saturday", "sunday", "monday", "tuesday", "wednesday",
+                                 "thursday", "next", "week", "at", "around", "on", "am", "pm", "noon", "after", "work", "school"]
+    private static let modifiers: Set<String> = ["a", "some", "the", "go", "to", "for", "out", "up", "see", "get", "grab", "have",
+                                      "and", "catch", "with", "me", "us", "quick", "together", "an"]
+
     private static func hasEnglishCue(_ text: String) -> Bool {
         let words = PersonalVoice.tokens(String(text.prefix(200)))
-        let cues: Set<String> = ["the", "you", "that", "have", "this", "with", "they", "what", "where", "how",
-                                 "when", "your", "would", "could", "should", "lets", "together", "about", "going"]
         return words.count >= 2 && !cues.isDisjoint(with: words)
     }
 
@@ -112,19 +123,9 @@ enum InstantSuggestions {
         default: break
         }
         guard words.count <= 14, !words.isEmpty else { return nil }
-        let invitation = ["want to ", "wanna ", "do you want to ", "do u wanna ", "you wanna ",
-                          "are you up for ", "still up for ", "down for ", "are you down for ",
-                          "how about ", "let s ", "should we ", "are you free for ", "free for "]
-        let activities: Set<String> = ["lunch", "breakfast", "brunch", "dinner", "coffee", "tea", "movie", "movies",
-                                       "walk", "hike", "hang", "game", "play", "meet", "drinks", "food", "pizza"]
-        let time: Set<String> = ["today", "tomorrow", "tonight", "later", "weekend", "morning", "evening",
-                                 "this", "afternoon", "friday", "saturday", "sunday", "monday", "tuesday", "wednesday",
-                                 "thursday", "next", "week", "at", "around", "on", "am", "pm", "noon", "after", "work", "school"]
         let tokens = Set(words)
         let numbers = words.filter { word in word.count <= 2 && word.allSatisfy(\.isNumber) }
         let hasTime = !numbers.isEmpty || tokens.contains("noon")
-        let modifiers: Set<String> = ["a", "some", "the", "go", "to", "for", "out", "up", "see", "get", "grab", "have",
-                                      "and", "catch", "with", "me", "us", "quick", "together", "an"]
         if ["are you free ", "you free ", "u free ", "are u free "].contains(where: phrase.hasPrefix),
            tokens.subtracting(["you", "u", "free", "are"]).subtracting(time).subtracting(numbers).isEmpty {
             return .available

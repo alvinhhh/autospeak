@@ -100,13 +100,15 @@ private final class Engine {
     private func prepare(_ length: Int) throws -> OpaquePointer {
         if let context {
             let capacity = llama_n_ctx_seq(context)
-            if capacity >= length && !(capacity > 8192 && length <= 2048) { return context }
+            if capacity >= length && !(capacity > 2048 && length <= 512) { return context }
         }
         if let context { llama_free(context); self.context = nil }
         var options = llama_context_default_params()
         options.n_seq_max = UInt32(count)
         options.kv_unified = true
-        options.n_ctx = 2048
+        // Size the shared cache for the full tokenized input and all
+        // three continuations. Short chats need only the first bucket.
+        options.n_ctx = 512
         while options.n_ctx < length { options.n_ctx *= 2 }
         options.n_batch = 512
         options.n_ubatch = 512

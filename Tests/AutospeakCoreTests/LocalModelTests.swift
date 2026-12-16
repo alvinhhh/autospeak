@@ -203,18 +203,18 @@ import XCTest
         let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
                                           arguments: ["-c", script, "fixture", ready.path],
                                           timeout: .seconds(2), waitsForReady: true)
-        var checks = 0
-        let discarded = try worker.exchange(Data("[\"first\"]\n".utf8)) {
-            checks += 1
-            return checks > 1
-        }
+        let cancellation = PipeWakeup()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.04) { cancellation.signal() }
+        let start = ContinuousClock.now
+        let discarded = try worker.exchange(Data("[\"first\"]\n".utf8), cancellation: cancellation)
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(1))
         XCTAssertTrue(discarded.isEmpty)
         try Data().write(to: ready)
-        let fresh = try worker.exchange(Data("[\"second\"]\n".utf8)) { false }
+        let fresh = try worker.exchange(Data("[\"second\"]\n".utf8))
         XCTAssertEqual(fresh, ["second"])
         let malformed = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
                                              arguments: ["-c", "echo wrong"], waitsForReady: true)
-        XCTAssertThrowsError(try malformed.exchange(Data("[]\n".utf8), cancelled: { false }))
+        XCTAssertThrowsError(try malformed.exchange(Data("[]\n".utf8)))
     }
 
     func testCancelledRequestCannotReturnItsReplyToTheNextChat() async throws {
@@ -263,8 +263,8 @@ import XCTest
         """#
         let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
                                           arguments: ["-c", script], timeout: .milliseconds(210))
-        XCTAssertEqual(try worker.exchange(Data("[]\n".utf8), cancelled: { false }), ["ready"])
-        XCTAssertThrowsError(try worker.exchange(Data("[]\n".utf8), cancelled: { false }))
+        XCTAssertEqual(try worker.exchange(Data("[]\n".utf8)), ["ready"])
+        XCTAssertThrowsError(try worker.exchange(Data("[]\n".utf8)))
     }
 
     func testWorkerFailsClosedOnMalformedDataExitAndTimeout() throws {
@@ -272,7 +272,7 @@ import XCTest
                        "while read -r line; do :; done", #"printf '%40000s\n' '[]'"#] {
             let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
                                               arguments: ["-c", script], timeout: .milliseconds(150))
-            XCTAssertThrowsError(try worker.exchange(Data("[]\n".utf8), cancelled: { false }))
+            XCTAssertThrowsError(try worker.exchange(Data("[]\n".utf8)))
         }
     }
 }

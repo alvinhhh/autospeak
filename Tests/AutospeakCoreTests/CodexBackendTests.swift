@@ -219,6 +219,35 @@ final class CodexBackendTests: XCTestCase {
         catch AutospeakError.codexFailed {}
     }
 
+    func testCancellationEscalatesOnceWhenATurnIgnoresTermination() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let ready = directory.appendingPathComponent("ready")
+        let runner = FoundationCodexProcessRunner { _ in XCTFail("No result expected") }
+        let task = Task {
+            try await runner.run(executable: URL(fileURLWithPath: "/bin/sh"),
+                                 arguments: ["-c", "trap '' TERM; echo $$ > ready; exec /bin/sleep 8"],
+                                 stdin: Data(), directory: directory, timeout: 5)
+        }
+        defer { task.cancel() }
+        let deadline = ContinuousClock.now + .seconds(2)
+        var child: Int32?
+        while child == nil && .now < deadline {
+            if let text = try? String(contentsOf: ready, encoding: .utf8) {
+                child = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            if child == nil { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        let pid = try XCTUnwrap(child)
+        XCTAssertGreaterThan(pid, 0)
+        let start = ContinuousClock.now
+        task.cancel()
+        do { _ = try await task.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
+        XCTAssertNotEqual(kill(pid, 0), 0)
+    }
+
     func testRealRunnerTimeoutCancellationAndDeterministicDescendantReaping() async throws {
         let runner = FoundationCodexProcessRunner()
         let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("autospeak-runtest-" + UUID().uuidString)

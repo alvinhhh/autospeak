@@ -34,6 +34,7 @@ private func requestInput(_ data: Data, in directory: URL) throws -> FileHandle 
 private final class DrainDeadlineBox: @unchecked Sendable {
     private let lock = NSLock()
     private var deadline: ContinuousClock.Instant
+    let changed = PipeWakeup()
 
     init(_ initial: ContinuousClock.Instant) {
         self.deadline = initial
@@ -43,6 +44,7 @@ private final class DrainDeadlineBox: @unchecked Sendable {
         lock.lock()
         if candidate < deadline {
             deadline = candidate
+            changed.signal()
         }
         lock.unlock()
     }
@@ -66,6 +68,7 @@ private final class ManagedProcessGroup: @unchecked Sendable {
     private let lock = NSLock()
     private let pid: pid_t
     private var reaped = false
+    private var terminating = false
     private var outcome: ProcessExitOutcome?
     private var continuations: [CheckedContinuation<ProcessExitOutcome, Never>] = []
 
@@ -156,24 +159,15 @@ private final class ManagedProcessGroup: @unchecked Sendable {
         }
     }
 
-    var hasExited: Bool {
+    func terminateAndReapGroup() {
         lock.lock()
         defer { lock.unlock() }
-        return outcome != nil
-    }
-
-    func terminateGroup() { killGroupWhileUnreaped(SIGTERM) }
-    func forceKillGroup() { killGroupWhileUnreaped(SIGKILL) }
-
-    func terminateAndReapGroup() {
-        terminateGroup()
-        Task.detached { [weak self] in
-            guard let self else { return }
-            let graceDeadline = ContinuousClock.now.advanced(by: .milliseconds(200))
-            while !self.hasExited && ContinuousClock.now < graceDeadline {
-                try? await Task.sleep(for: .milliseconds(10))
-            }
-            self.forceKillGroup()
+        guard !reaped, !terminating, pid > 0 else { return }
+        terminating = true
+        _ = kill(-pid, SIGTERM)
+        // waitid already reports completion. Only schedule the escalation.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(200)) { [weak self] in
+            self?.killGroupWhileUnreaped(SIGKILL)
         }
     }
 
@@ -358,11 +352,8 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
         var chunk = [UInt8](repeating: 0, count: 4096)
         while ContinuousClock.now < deadlineBox.current {
             var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
-            let remaining = ContinuousClock.now.duration(to: deadlineBox.current)
-            let totalMs = remaining.components.seconds * 1000 + remaining.components.attoseconds / 1_000_000_000_000_000
-            guard totalMs > 0 else { break }
-            let ms = Int32(max(1, min(200, totalMs)))
-            let ready = poll(&pfd, 1, ms)
+            let observing = !deadlineBox.changed.isSignalled
+            let ready = deadlineBox.changed.wait(&pfd, until: deadlineBox.current, observing: observing)
             if ready < 0 {
                 if errno == EINTR { continue }
                 break
@@ -515,18 +506,8 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
             try Task.checkCancellation()
         } catch {
             drainDeadlineBox.tighten(to: ContinuousClock.now.advanced(by: .milliseconds(250)))
-            managed.terminateGroup()
-            await Task.detached {
-                let graceDeadline = ContinuousClock.now.advanced(by: .milliseconds(200))
-                while !managed.hasExited && ContinuousClock.now < graceDeadline {
-                    try? await Task.sleep(for: .milliseconds(10))
-                }
-                managed.forceKillGroup()
-                let killDeadline = ContinuousClock.now.advanced(by: .seconds(1))
-                while !managed.hasExited && ContinuousClock.now < killDeadline {
-                    try? await Task.sleep(for: .milliseconds(10))
-                }
-            }.value
+            // The task group joins waitForExit even on timeout or cancellation.
+            // Its continuation resumes only after reaping or a wait failure.
             _ = await stderrTask.value
             await stdoutTask?.value
             throw error

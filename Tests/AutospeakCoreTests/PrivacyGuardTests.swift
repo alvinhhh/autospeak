@@ -98,6 +98,10 @@ final class PrivacyGuardTests: XCTestCase {
             "OTP: 123456",
             "verification code is 654321",
             "security code: 4829",
+            "otp: ١٢٣٤",
+            "verification code\n４５６７",
+            "secret: alphabet",
+            "Bearer abcdefgh",
             "2fa code 12345678",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signatureToken123",
             "Bearer superSecretTokenValue1234",
@@ -112,6 +116,7 @@ final class PrivacyGuardTests: XCTestCase {
             let redacted = guarder.redactSensitivePatterns(in: secret)
             XCTAssertEqual(redacted, "[REDACTED]", "Failed to redact: \(secret)")
             XCTAssertTrue(guarder.containsSensitivePatterns(in: secret))
+            XCTAssertFalse(guarder.sensitiveRanges(in: secret).isEmpty)
         }
         let multiline = "Your verification code:\n948271"
         let ranges = guarder.sensitiveRanges(in: multiline)

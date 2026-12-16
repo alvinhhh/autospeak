@@ -11,29 +11,59 @@ public struct PrivacyGuard: Sendable {
     private static let positiveComposerPattern = try! NSRegularExpression(
         pattern: #"(?i)\b(?:message|imessage|sms|reply|chat|text\s+message|dm|write\s+a\s+message|send\s+a\s+message)\b"#)
 
-    private static let secretPatterns: [String] = [
+    // A match cannot exist without its required characters. For non-ASCII
+    // input always run the number checks since ICU recognizes Unicode digits.
+    private struct Features {
+        let hasAtSign: Bool
+        let mayHaveDigits: Bool
+
+        init(_ text: String) {
+            hasAtSign = text.utf8.contains(0x40)
+            mayHaveDigits = text.utf8.contains { $0 >= 0x80 || (48...57).contains($0) }
+        }
+    }
+
+    private struct Rule {
+        enum Requirement { case none, digit, atSign }
+        let regex: NSRegularExpression
+        let requires: Requirement
+
+        init(_ pattern: String, requires: Requirement = .none) {
+            regex = try! NSRegularExpression(pattern: pattern)
+            self.requires = requires
+        }
+
+        func applies(to features: Features) -> Bool {
+            switch requires {
+            case .none: true
+            case .digit: features.mayHaveDigits
+            case .atSign: features.hasAtSign
+            }
+        }
+    }
+
+    private static let rules: [Rule] = [
         // PEM private key headers/blocks
-        #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"#,
+        Rule(#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"#),
         // JWTs (header.payload.signature)
-        #"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"#,
+        Rule(#"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"#),
         // HTTP Authorization headers (Basic, Bearer, Digest, Token, ApiKey, or raw credentials) and standalone Bearer tokens
-        #"(?i)\b(?:authorization\s*[:=]\s*(?:(?:basic|bearer|digest|token|api[- ]?key)\s+)?[A-Za-z0-9._~+/=-]{6,}|bearer\s+[A-Za-z0-9._~+/=-]{8,})"#,
+        Rule(#"(?i)\b(?:authorization\s*[:=]\s*(?:(?:basic|bearer|digest|token|api[- ]?key)\s+)?[A-Za-z0-9._~+/=-]{6,}|bearer\s+[A-Za-z0-9._~+/=-]{8,})"#),
         // API keys & cloud credentials (OpenAI, GitHub, AWS, Slack, Google)
-        #"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]+|AKIA[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})\b"#,
+        Rule(#"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]+|AKIA[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})\b"#),
         // Labeled passwords / secrets / tokens
-        #"(?i)\b(?:password|passwd|pwd|passcode|pin|secret|api[_ -]?key|access[_ -]?token|private[_ -]?key)\s*(?:is|:|=)\s*\S+"#,
+        Rule(#"(?i)\b(?:password|passwd|pwd|passcode|pin|secret|api[_ -]?key|access[_ -]?token|private[_ -]?key)\s*(?:is|:|=)\s*\S+"#),
         // 4-to-8 digit OTP / verification / security / 2FA codes (allows newline between label and digits)
-        #"(?i)\b(?:verification|security|login|one[- ]?time|2fa|otp|passcode|auth)(?:\s+code)?(?:\s+is)?[\s:#=-]*\d{4,8}\b"#,
+        Rule(#"(?i)\b(?:verification|security|login|one[- ]?time|2fa|otp|passcode|auth)(?:\s+code)?(?:\s+is)?[\s:#=-]*\d{4,8}\b"#, requires: .digit),
         // US SSN
-        #"\b\d{3}-\d{2}-\d{4}\b"#,
+        Rule(#"\b\d{3}-\d{2}-\d{4}\b"#, requires: .digit),
         // 13-19 digit card numbers (contiguous or space/dash separated)
-        #"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"#,
+        Rule(#"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)"#, requires: .digit),
         // Email addresses
-        #"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"#,
+        Rule(#"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"#, requires: .atSign),
         // Phone numbers (+1 555-123-4567, (555) 123-4567, 555-123-4567)
-        #"(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)"#
+        Rule(#"(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)"#, requires: .digit),
     ]
-    private static let secretRegexes = secretPatterns.compactMap { try? NSRegularExpression(pattern: $0) }
 
     public init() {}
 
@@ -193,8 +223,9 @@ public struct PrivacyGuard: Sendable {
     public func sensitiveRanges(in text: String) -> [NSRange] {
         let fullRange = NSRange(location: 0, length: (text as NSString).length)
         var matches: [NSRange] = []
-        for regex in Self.secretRegexes {
-            for result in regex.matches(in: text, range: fullRange) where result.range.length > 0 {
+        let features = Features(text)
+        for rule in Self.rules where rule.applies(to: features) {
+            for result in rule.regex.matches(in: text, range: fullRange) where result.range.length > 0 {
                 matches.append(result.range)
             }
         }
@@ -203,12 +234,15 @@ public struct PrivacyGuard: Sendable {
 
     public func containsSensitivePatterns(in text: String) -> Bool {
         let range = NSRange(location: 0, length: text.utf16.count)
-        return Self.secretRegexes.contains { $0.firstMatch(in: text, range: range) != nil }
+        let features = Features(text)
+        return Self.rules.contains { $0.applies(to: features) && $0.regex.firstMatch(in: text, range: range) != nil }
     }
 
     public func redactSensitivePatterns(in text: String) -> String {
-        Self.secretRegexes.reduce(text) { value, pattern in
-            pattern.stringByReplacingMatches(in: value, range: NSRange(location: 0, length: value.utf16.count), withTemplate: "[REDACTED]")
+        let features = Features(text)
+        return Self.rules.reduce(text) { value, rule in
+            guard rule.applies(to: features) else { return value }
+            return rule.regex.stringByReplacingMatches(in: value, range: NSRange(location: 0, length: value.utf16.count), withTemplate: "[REDACTED]")
         }
     }
 }

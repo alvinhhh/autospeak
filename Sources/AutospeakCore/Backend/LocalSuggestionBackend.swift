@@ -60,16 +60,16 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
         try Task.checkCancellation()
         guard let turn = LocalReply(request, config: cfg) else { return .init(suggestions: []) }
         let input = try JSONEncoder().encode(turn.input) + Data([10])
-        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let cancellation = PipeWakeup()
         let choices: [String] = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 queue.async { [self] in
-                    guard !cancelled.withLock({ $0 }) else { continuation.resume(throwing: CancellationError()); return }
+                    guard !cancellation.isSignalled else { continuation.resume(throwing: CancellationError()); return }
                     defer { releaseWhenIdle() }
                     do {
                         if worker?.isRunning != true { worker = try launch() }
                         guard let worker else { throw LocalModelFailure.unavailable }
-                        let response = try worker.exchange(input, cancelled: { cancelled.withLock { $0 } })
+                        let response = try worker.exchange(input, cancellation: cancellation)
                         continuation.resume(returning: response)
                     } catch {
                         worker = nil
@@ -78,7 +78,7 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
                 }
             }
         } onCancel: {
-            cancelled.withLock { $0 = true }
+            cancellation.signal()
         }
         try Task.checkCancellation()
         return turn.bundle(from: choices)
@@ -122,7 +122,7 @@ final class LocalModelWorker {
         if process.isRunning { process.terminate() }
     }
 
-    func exchange(_ request: Data, cancelled: () -> Bool) throws -> [String] {
+    func exchange(_ request: Data, cancellation: PipeWakeup = PipeWakeup()) throws -> [String] {
         guard request.count <= 1_048_576, request.last == 10 else { throw LocalModelFailure.inference }
         let stop = ContinuousClock.now + .seconds(240)
         var deadline = min(stop, ContinuousClock.now + timeout)
@@ -136,7 +136,8 @@ final class LocalModelWorker {
             // A cancelled draft can be dropped immediately while the model
             // loads. Don't write stale chat input or restart a cold helper.
             let writing = !awaitingReady && sent < request.count
-            if !interrupted, cancelled() {
+            let cancelled = cancellation.isSignalled
+            if !interrupted, cancelled {
                 if sent == 0 { return [] }
                 // Let the helper drop pending batches. A stuck helper is
                 // discarded, so its next line can't belong to a newer request.
@@ -147,7 +148,7 @@ final class LocalModelWorker {
                 }
             }
             var descriptor = pollfd(fd: writing ? writer : reader, events: Int16(writing ? POLLOUT : POLLIN), revents: 0)
-            let ready = poll(&descriptor, 1, 35)
+            let ready = cancellation.wait(&descriptor, until: deadline, observing: !cancelled)
             if ready == 0 || (ready < 0 && errno == EINTR) { continue }
             guard ready > 0 else { throw LocalModelFailure.inference }
             let n = writing ? request.withUnsafeBytes {
