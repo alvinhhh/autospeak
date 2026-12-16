@@ -51,6 +51,13 @@ struct DraftPresentationTiming {
   private let codexBackend: CodexBackend?
   private let localBackend: LocalSuggestionBackend?
   private let corruptedConfigOnLaunch: Bool
+  private var memoryPressure: DispatchSourceMemoryPressure?
+  private var suspendedUntil: Set<Notification.Name> = []
+  private static let suspensionEvents: [Notification.Name: Notification.Name] = [
+    NSWorkspace.willSleepNotification: NSWorkspace.didWakeNotification,
+    NSWorkspace.screensDidSleepNotification: NSWorkspace.screensDidWakeNotification,
+    NSWorkspace.sessionDidResignActiveNotification: NSWorkspace.sessionDidBecomeActiveNotification
+  ]
 
   private func details() -> DetailsPopoverPanel {
     if let detailPanel { return detailPanel }
@@ -142,7 +149,19 @@ struct DraftPresentationTiming {
       inserter: inserter
     )
     super.init()
-    if c.config.usesLocalModel && c.config.isEnabled { localBackend?.prewarm() }
+    for event in Array(Self.suspensionEvents.keys) + Array(Self.suspensionEvents.values) {
+      NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionChanged(_:)), name: event, object: nil)
+    }
+    let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+    pressure.setEventHandler { [weak self] in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        self.c.releaseUnusedMemory()
+        if !self.c.isGenerating { self.localBackend?.unload() }
+      }
+    }
+    self.memoryPressure = pressure
+    pressure.activate()
 
     c.focusRevalidator = { [weak trackerInstance] in
       trackerInstance?.readLiveSnapshot()
@@ -164,7 +183,6 @@ struct DraftPresentationTiming {
       activeConfigBox = value
       self?.codexBackend?.updateConfig(value)
       self?.localBackend?.updateConfig(value)
-      if value.isEnabled && value.usesLocalModel { self?.localBackend?.prewarm() }
       self?.nextPoll = .distantPast
       ConfigStore.save(value)
       // Published properties call their subscribers before the new value is installed.
@@ -185,13 +203,13 @@ struct DraftPresentationTiming {
       }
     }.store(in: &subscriptions)
 
+    tracker.onAppDeparture = { [weak self] in self?.dropFocus(appSwitch: true) }
+    tracker.onPrivacyBoundary = { [weak self] in self?.c.discardPreparedReplies() }
     tracker.onSnapshotChange = { [weak self] snapshot in
       guard let self else { return }
-      if self.latest?.focusToken != snapshot?.focusToken, snapshot != nil,
-         self.c.config.usesLocalModel, self.c.config.conversation.automaticSuggestions {
-        self.localBackend?.prewarm()
-      }
-      let keepPreview = snapshot.map(self.c.canKeepPreview(whenFocusing:)) == true &&
+      guard let snapshot else { self.dropFocus(appSwitch: false); return }
+      let firstVisit = self.latest?.focusToken != snapshot.focusToken
+      let keepPreview = self.c.canKeepPreview(whenFocusing: snapshot) &&
         self.lastRender?.snapshot == self.c.activeSnapshot && self.lastRender?.text == self.c.activeGhostText
       self.latest = snapshot
       self.quickPollTask?.cancel()
@@ -205,12 +223,6 @@ struct DraftPresentationTiming {
         self.lastRender = nil
         self.overlay?.hide()
       }
-      guard let snapshot else {
-        self.keyboard.stop()
-        self.c.clearMemory()
-        self.scheduleTick()
-        return
-      }
       self.quickPollTask = Task { [weak self] in
         guard let self, !Task.isCancelled, self.latest == snapshot else { return }
         self.quickPollTask = nil
@@ -222,8 +234,12 @@ struct DraftPresentationTiming {
         if snapshot.hasKeyboardFocus { self.keyboard.start() } else { self.keyboard.stop() }
         await self.c.handleFocusUpdate(snapshot)
         guard !keepPreview, !Task.isCancelled, snapshot.canSuggestInline, self.latest == snapshot else { return }
+        let prewarm = firstVisit && self.c.shouldPrewarmLocalModel
+        if prewarm { self.localBackend?.prewarm() }
         // AX notifications are coalesced. The coordinator applies the selected typing pause.
         await self.poll()
+        if firstVisit, !prewarm, self.latest == snapshot, self.c.awaitingDebounce,
+           self.c.shouldPrewarmLocalModel { self.localBackend?.prewarm() }
       }
     }
     tracker.onTranscriptChange = { [weak self] in
@@ -251,11 +267,42 @@ struct DraftPresentationTiming {
     }
   }
 
+  private func dropFocus(appSwitch: Bool) {
+    latest = nil
+    quickPollTask?.cancel()
+    quickPollTask = nil
+    pollNumber &+= 1
+    nextPoll = .distantPast
+    keyboard.update(c, enabled: false, ghostRendered: false, isGhostTruncated: false)
+    keyboard.stop()
+    lastRenderResult = .hidden
+    lastRender = nil
+    overlay?.hide()
+    if appSwitch { c.leaveForAnotherApp() }
+    else { c.clearMemory() }
+    scheduleTick()
+  }
+
+  @objc private func sessionChanged(_ event: Notification) {
+    if let wake = Self.suspensionEvents[event.name] {
+      suspendedUntil.insert(wake)
+      guard suspendedUntil.count == 1 else { return }
+      timer?.invalidate()
+      timer = nil
+      tracking = false
+      tracker.stop()
+      dropFocus(appSwitch: false)
+      localBackend?.unload()
+    } else if suspendedUntil.remove(event.name) != nil, suspendedUntil.isEmpty {
+      tick()
+    }
+  }
+
   // Keep the exact pixels and tap tokens paired while OCR rechecks the visible reply.
   // Focus loss, edits, movement and permission changes still revoke the panel immediately.
   private var verifyingVisibleGhost: Bool {
     guard case .rendered = lastRenderResult else { return false }
-    return c.isCapturing && !c.isGenerating && c.isGhostVisible && c.config.isEnabled &&
+    return c.isCheckingPage && !c.isGenerating && c.isGhostVisible && c.config.isEnabled &&
       latest != nil && latest == c.activeSnapshot && detailPanel?.panel.isKeyWindow != true
   }
 
@@ -302,6 +349,7 @@ struct DraftPresentationTiming {
   private func scheduleTick() {
     timer?.invalidate()
     timer = nil
+    guard suspendedUntil.isEmpty else { return }
     let waitingOnPermission = permissionState.contains(false)
     guard waitingOnPermission || (tracking && latest != nil) else { return }
     let canPoll = latest?.canSuggestInline == true && !c.isBusy && !c.isDetailsOpen &&
@@ -314,6 +362,7 @@ struct DraftPresentationTiming {
   }
 
   private func tick() {
+    guard suspendedUntil.isEmpty else { return }
     defer { scheduleTick() }
     let ax = AXIsProcessTrusted()
     let sc = capture.hasScreenRecordingPermission()
@@ -435,6 +484,11 @@ struct DraftPresentationTiming {
     let continuation = menu.addItem(withTitle: "Continue While Typing", action: #selector(toggleContinuation), keyEquivalent: "")
     continuation.target = self
     continuation.state = c.config.conversation.continueWhileTyping ? .on : .off
+    if c.config.conversation.automaticSuggestions {
+      let prepare = menu.addItem(withTitle: "Prepare Recent Replies", action: #selector(togglePreparation), keyEquivalent: "")
+      prepare.target = self
+      prepare.state = c.config.conversation.prepareRecentReplies ? .on : .off
+    }
     if localBackend != nil, LocalModel.supported, LocalModel.installed {
       let local = menu.addItem(withTitle: "On-Device Replies", action: #selector(toggleLocal), keyEquivalent: "")
       local.target = self
@@ -462,6 +516,10 @@ struct DraftPresentationTiming {
 
   @objc func toggleContinuation() {
     c.config.conversation.continueWhileTyping.toggle()
+  }
+
+  @objc func togglePreparation() {
+    c.config.conversation.prepareRecentReplies.toggle()
   }
 
   @objc func toggleLocal() {

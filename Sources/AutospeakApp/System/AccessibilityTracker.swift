@@ -5,6 +5,8 @@ import Carbon
 
 @MainActor final class AccessibilityTracker: NSObject {
   var onSnapshotChange: ((FocusedComposerSnapshot?) -> Void)?
+  var onAppDeparture: (() -> Void)?
+  var onPrivacyBoundary: (() -> Void)?
   var onTranscriptChange: (() -> Void)?
 
   private let configProvider: () -> AutospeakConfig
@@ -84,11 +86,19 @@ import Carbon
     detach()
     let hadFocus = previous != nil
     clearCachedFocus()
-    if hadFocus { onSnapshotChange?(nil) }
+    if hadFocus {
+      if !IsSecureEventInputEnabled(), let onAppDeparture { onAppDeparture() }
+      else { onSnapshotChange?(nil) }
+    }
     // Drop the old keyboard target synchronously. Let AX settle before reading
     // the new one. A late departure must never cancel the only pending read.
     let bundle = activating ? app?.bundleIdentifier ?? foreground?.bundleIdentifier : foreground?.bundleIdentifier
-    if let bundle, privacy.isSupportedBundle(bundle, config: configProvider()) {
+    let config = configProvider()
+    if IsSecureEventInputEnabled() || !config.isEnabled ||
+       config.excludedBundleIDs.contains(where: { $0.lowercased() == bundle?.lowercased() }) {
+      onPrivacyBoundary?()
+    }
+    if let bundle, privacy.isSupportedBundle(bundle, config: config) {
       scheduleRefresh()
     }
   }
@@ -224,7 +234,9 @@ import Carbon
   private func frame(_ e: AXUIElement) -> CGRect? {
     var p = CGPoint.zero
     var s = CGSize.zero
-    guard let a = Self.attr(e, "AXPosition"), let b = Self.attr(e, "AXSize"),
+    let pair = Self.attributes(e, ["AXPosition", "AXSize"])
+    guard let a = pair.map({ $0[0] as CFTypeRef }) ?? Self.attr(e, "AXPosition"),
+      let b = pair.map({ $0[1] as CFTypeRef }) ?? Self.attr(e, "AXSize"),
       CFGetTypeID(a) == AXValueGetTypeID(), CFGetTypeID(b) == AXValueGetTypeID(),
       AXValueGetValue(a as! AXValue, .cgPoint, &p), AXValueGetValue(b as! AXValue, .cgSize, &s),
       s.width > 0, s.height > 0
@@ -237,9 +249,9 @@ import Carbon
   }
 
   private func resolveUnambiguousWindowID(pid: pid_t, bounds: CGRect, title: String, window: AXUIElement) -> UInt32? {
-    let rows =
-      CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0)
-      as? [[String: Any]] ?? []
+    // Do not bridge every window's metadata to a Swift dictionary just
+    // to reject it by PID. Keep the full ambiguity and hit-test checks.
+    let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0) as? [NSDictionary] ?? []
     let closeMatches = rows.compactMap { row -> (id: UInt32, name: String?)? in
       guard row[kCGWindowOwnerPID as String] as? Int32 == pid,
         row[kCGWindowLayer as String] as? Int == 0,
@@ -311,10 +323,10 @@ import Carbon
     var path: [AXUIElement] = []
     var ancestor: AXUIElement? = field
     var reachedWindow = false
+    let keys = rejectMessageBubble ? ["AXRole", "AXParent", "AXIdentifier"] : ["AXRole", "AXParent"]
     for _ in 0..<64 {
       guard let e = ancestor else { break }
       path.append(e)
-      let keys = rejectMessageBubble ? ["AXRole", "AXParent", "AXIdentifier"] : ["AXRole", "AXParent"]
       guard let values = Self.attributes(e, keys) else { break }
       if rejectMessageBubble && values[2] as? String == "TranscriptCollectionView" { break }
       if values[0] as? String == "AXWebArea" {
@@ -356,10 +368,9 @@ import Carbon
   // Discord and Instagram expose structural characters in their empty editors.
   // Verify the single empty line's structure before treating either representation as blank.
   nonisolated static func isEmptyEditor<Node>(
-    _ field: Node, bundleID: String, url: String?, role: String,
+    _ field: Node, bundleID: String, url: String?, role: String, count: Int?, placeholder: String?,
     attribute: (Node, String) -> Any?
   ) -> Bool {
-    let count = attribute(field, "AXNumberOfCharacters") as? Int
     if count == 0 || count == nil {
       let value = attribute(field, "AXValue") as? String
       return value == "" || (value == nil && count == 0)
@@ -374,7 +385,7 @@ import Carbon
     if origin.host == "www.instagram.com" || origin.host == "instagram.com" {
       return origin.segments.first == "direct" && count == 1 && leaves.isEmpty &&
         attribute(field, "AXValue") as? String == "\n" &&
-        !(attribute(field, "AXPlaceholderValue") as? String ?? "").isEmpty
+        !(placeholder ?? "").isEmpty
     }
     guard count == 2,
           bundleID.lowercased() != "com.apple.mobilesms",
@@ -451,8 +462,12 @@ import Carbon
   }
 
   nonisolated static func selection(_ field: AXUIElement, key: String = "AXSelectedTextRange") -> CFRange? {
+    range(attr(field, key))
+  }
+
+  private nonisolated static func range(_ object: CFTypeRef?) -> CFRange? {
     var result = CFRange()
-    guard let value = attr(field, key), CFGetTypeID(value) == AXValueGetTypeID(),
+    guard let value = object, CFGetTypeID(value) == AXValueGetTypeID(),
           AXValueGetValue(value as! AXValue, .cfRange, &result) else { return nil }
     return result
   }
@@ -483,14 +498,32 @@ import Carbon
     return text
   }
 
-  private func verifiedDraft(_ field: AXUIElement, app: SupportedChatApp, role: String, box: CGRect) -> (text: String, caret: CGRect)? {
-    guard ["AXTextField", "AXTextArea"].contains(role),
-          (Self.selection(field, key: "AXMarkedTextRange")?.length ?? 0) == 0,
-          let selection = Self.selection(field),
-          let count = Self.attr(field, "AXNumberOfCharacters") as? Int,
+  private struct EditorState {
+    let count: Int?
+    var selection: CFRange?
+    var marked: CFRange?
+  }
+
+  // Reuse the same length for empty detection and draft validation. Query
+  // selection and IME state only when completion is enabled for this field.
+  private func editorState(_ field: AXUIElement, readDraft: Bool) -> EditorState {
+    guard readDraft else { return EditorState(count: Self.attr(field, "AXNumberOfCharacters") as? Int) }
+    let keys = ["AXMarkedTextRange", "AXSelectedTextRange", "AXNumberOfCharacters"]
+    let state = Self.attributes(field, keys)
+    func value(_ i: Int) -> CFTypeRef? {
+      if let state { return state[i] as CFTypeRef }
+      return Self.attr(field, keys[i])
+    }
+    return EditorState(count: value(2) as? Int, selection: Self.range(value(1)), marked: Self.range(value(0)))
+  }
+
+  private func verifiedDraft(_ field: AXUIElement, state: EditorState, app: SupportedChatApp, box: CGRect) -> (text: String, caret: CGRect)? {
+    guard (state.marked?.length ?? 0) == 0,
+          let selection = state.selection, selection.length == 0, selection.location > 0,
+          let count = state.count,
           count > 0, count <= DraftCompletion.maximumLength + 1,
-          let value = Self.attr(field, "AXValue") as? String,
-          let text = Self.draftText(value, selection: selection, web: app != .messages) else { return nil }
+          let raw = Self.attr(field, "AXValue") as? String,
+          let text = Self.draftText(raw, selection: selection, web: app != .messages) else { return nil }
     if let caret = caretBounds(field, at: selection.location, inside: box) { return (text, caret) }
     // Chromium sometimes has no range geometry but exposes the full single line as
     // one text leaf. Its right edge is usable only when it represents the entire draft.
@@ -505,8 +538,9 @@ import Carbon
 
   func read() -> (FocusedComposerSnapshot, AXUIElement, AXUIElement, ConversationAnchor)? {
     let config = configProvider()
-    guard AXIsProcessTrusted() else { return nil }
+    guard AXIsProcessTrusted() else { onPrivacyBoundary?(); return nil }
     guard !IsSecureEventInputEnabled() else {
+      onPrivacyBoundary?()
       RuntimeDiagnostics.record("Focus", "Secure input is active")
       return nil
     }
@@ -582,7 +616,10 @@ import Carbon
     let url = docResult.url
     let isPrivate = detectPrivateWindow(metadata: metadata, url: url)
     guard privacy.isWindowMetadataAllowed(windowTitle: windowTitle, browserURL: url,
-                                          isPrivateWindow: isPrivate, config: config) else { return nil }
+                                          isPrivateWindow: isPrivate, config: config) else {
+      onPrivacyBoundary?()
+      return nil
+    }
     if !isMessageEditor, let preview = previewComposer(root: root, focused: focused, path: docResult.path,
                                      url: url, bounds: docResult.contentFrame ?? bounds,
                                      bundleID: id, config: config) {
@@ -620,6 +657,7 @@ import Carbon
       isSecureField: secure,
       config: config
     ) else {
+      if secure { onPrivacyBoundary?() }
       RuntimeDiagnostics.record("Focus", "Outside an eligible chat composer")
       return nil
     }
@@ -647,7 +685,10 @@ import Carbon
     }
 
     // Positive-evidence empty detection ONLY AFTER full eligibility approval.
-    let empty = Self.isEmptyEditor(field, bundleID: id, url: url, role: role, attribute: Self.attr)
+    let readDraft = hasKeyboardFocus && config.conversation.continueWhileTyping && (role == "AXTextField" || role == "AXTextArea")
+    let state = editorState(field, readDraft: readDraft)
+    let empty = Self.isEmptyEditor(field, bundleID: id, url: url, role: role, count: state.count,
+                                   placeholder: placeholder, attribute: Self.attr)
 
     let token: UUID
     if let prevElement = activeElement,
@@ -664,8 +705,7 @@ import Carbon
       token = UUID()
     }
 
-    let draft = !empty && hasKeyboardFocus && config.conversation.continueWhileTyping
-      ? verifiedDraft(field, app: chatApp, role: role, box: box) : nil
+    let draft = !empty && readDraft ? verifiedDraft(field, state: state, app: chatApp, box: box) : nil
     let caret = empty ? caretBounds(field, at: 0, inside: box) : draft?.caret
 
     let snapshot = FocusedComposerSnapshot(

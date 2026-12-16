@@ -17,6 +17,14 @@ public struct ConversationPreferences: Codable, Equatable, Sendable {
     private var emptyPause: TimeInterval?
     private var localPause: TimeInterval?
     private var localTypingPause: TimeInterval?
+    private var prepareUnanswered: Bool?
+
+    /// Opt-in reuse across application switches. Older preferences keep
+    /// their original clear-on-deactivation behavior.
+    public var prepareRecentReplies: Bool {
+        get { prepareUnanswered ?? false }
+        set { prepareUnanswered = newValue }
+    }
 
     public var instantSuggestions: Bool {
         get { instant ?? true }
@@ -153,17 +161,26 @@ struct ConversationHistory {
     private var identity: String?
     private var lastScreenText: (hash: String, firstSeen: Date)?
     private var verifiedInterval: ClosedRange<Date>?
+    /// Only a complete, negative scan can issue this receipt. The digest
+    /// includes exact bytes and row boundaries before any text is filtered.
+    struct CheckedPage: Sendable {
+        fileprivate let digest: SHA256.Digest
+    }
+    private(set) var checkedPage: CheckedPage?
     private var pageCache: (digest: SHA256.Digest, settings: ConversationPreferences, valid: ClosedRange<Date>,
                             text: String, summary: ContextSummary)?
     private(set) var turns: [Turn] = []
     private(set) var familiarPhrases: [String] = []
     private(set) var voice = PersonalVoice()
+    private var styleFingerprint = ""
+    private var usingPhrases = false
     private(set) var textFingerprint = ""
     /// Direction is needed even if personal style is disabled. No outgoing
     /// text needs to be included in the transcript to detect an answered turn.
     private(set) var latestIsOutgoing = false
     private(set) var incomingID: String?
     var verifiedText: String? { pageCache?.text }
+    var validThrough: Date? { pageCache?.valid.upperBound }
     private let privacy = PrivacyGuard()
 
     // Length-prefix every field. A chat message can contain any separator.
@@ -203,7 +220,7 @@ struct ConversationHistory {
 
     mutating func read(
         _ capture: CapturedWindowContext, identity key: String,
-        now: Date, settings: ConversationPreferences
+        now: Date, settings: ConversationPreferences, previouslyChecked: CheckedPage? = nil
     ) -> (text: String, summary: ContextSummary) {
         if identity != key {
             self = Self()
@@ -220,7 +237,10 @@ struct ConversationHistory {
             turns = []
             familiarPhrases = []
             voice = PersonalVoice()
+            styleFingerprint = ""
+            usingPhrases = false
             pageCache = nil
+            checkedPage = nil
             let raw = privacy.redactSensitivePatterns(in: capture.transcript).trimmingCharacters(in: .whitespacesAndNewlines)
             let hash = ChangeDetector.fingerprint(ChangeDetector.normalizedTranscript(raw))
             if lastScreenText?.hash != hash { lastScreenText = (hash, now) }
@@ -257,7 +277,12 @@ struct ConversationHistory {
         // A label may fall just outside the time window while its code is inside.
         // Find cross-row matches before filtering the page or adding speaker prefixes.
         let texts = pageRows.map { PromptSanitizer.sanitizeSingleLinePreserveEmoji($0.text) }
-        let sensitive = privacy.sensitiveRanges(in: texts.joined(separator: "\n"))
+        // An exact return needs no second scan. Never reuse a negative
+        // result for edited rows, a subset, or a newly appended message.
+        let sensitive = previouslyChecked?.digest == digest
+            ? [] : privacy.sensitiveRanges(in: texts.joined(separator: "\n"))
+        checkedPage = sensitive.isEmpty && pageRows.last(where: withinWindow)?.author.isIncoming == true
+            ? CheckedPage(digest: digest) : nil
         var offset = 0
         var incoming: [Row] = []
         for (message, text) in zip(pageRows, texts) {
@@ -339,7 +364,11 @@ struct ConversationHistory {
                 // Direct and Messages can repeat the same text within a
                 // single timestamp. Count only occurrences of this exact row.
                 let occurrence = row.hasStableID ? 1 : eligible.count { $0.key == row.key && $0.media == row.media }
-                targetKey = "\(row.media?.rawValue ?? 0)\u{0}\(occurrence)\u{0}" + row.key
+                // The same anonymous speaker number may be assigned to a
+                // different participant when the host corrects a heading.
+                let sender: String
+                if case .participant(let digest) = row.author { sender = digest } else { sender = "" }
+                targetKey = "\(sender)\u{0}\(row.media?.rawValue ?? 0)\u{0}\(occurrence)\u{0}" + row.key
             }
             let line = speaker + row.text
             sampleBudget -= line.count + 1
@@ -361,14 +390,21 @@ struct ConversationHistory {
         // Only complete, in-budget rows with structural sender metadata can influence personal style.
         turns = kept.reversed()
         samples.reverse()
-        voice = PersonalVoice(turns: samples)
-        familiarPhrases = settings.matchMyStyle && settings.continueWhileTyping && settings.instantSuggestions
-            ? InstantSuggestions.repeatedPhrases(in: samples) : []
+        // New incoming messages rarely change the user's style. Include
+        // boundaries so that one multiline post and two posts stay distinct.
+        let style = samples.isEmpty ? "" : ChangeDetector.fingerprint(
+            samples.map { "\($0.text.utf8.count):\($0.text)" }.joined())
+        let usePhrases = settings.matchMyStyle && settings.continueWhileTyping && settings.instantSuggestions
+        if style != styleFingerprint { voice = PersonalVoice(turns: samples) }
+        if style != styleFingerprint || usePhrases != usingPhrases {
+            familiarPhrases = usePhrases ? InstantSuggestions.repeatedPhrases(in: samples) : []
+            styleFingerprint = style
+            usingPhrases = usePhrases
+        }
         // An identically worded message can be a new turn. Keep the local row
         // identity in the acceptance token's context, never in the model input.
         let tailKey = targetKey.map(ChangeDetector.fingerprint) ?? ""
         incomingID = targetKey == nil ? nil : tailKey
-        let style = samples.isEmpty ? "" : ChangeDetector.fingerprint(samples.map(\.text).joined(separator: "\n"))
         var direction = "page"
         if latestIsOutgoing, let lastPost {
             // A second send also invalidates a manual suggestion. Use only

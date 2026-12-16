@@ -6,6 +6,7 @@ import Foundation
     @Published public var config: AutospeakConfig {
         didSet {
             if oldValue != config {
+                preparationEnabled = Self.canPrepare(config)
                 consecutiveFailures = 0
                 retryBackendAt = .distantPast
                 retryLocalAt = .distantPast
@@ -27,6 +28,7 @@ import Foundation
     @Published public private(set) var requestCount = 0
     @Published public private(set) var localModelRequestCount = 0
     @Published public private(set) var localSuggestionCount = 0
+    @Published public private(set) var preparedReplyCount = 0
     @Published public private(set) var personalMessageCount = 0
     public var nextRequestDate: Date { max(detector.readyAt, automaticRetryDate, nextAllowedCaptureAt) }
     @Published public private(set) var lastErrorMessage: String?
@@ -42,7 +44,16 @@ import Foundation
     /// Optional live focus revalidator checked before capture, after capture, and before display/insertion.
     public var focusRevalidator: (@MainActor () -> FocusedComposerSnapshot?)?
 
-    public var isBusy: Bool { isCapturing || isGenerating || isInserting }
+    /// An unchanged page check should not invalidate the overlay or wake
+    /// observers twice. Tab still waits for the authoritative check.
+    private var verifyingKnownPage = false
+    public var isCheckingPage: Bool { isCapturing || verifyingKnownPage }
+    public var isBusy: Bool { isCheckingPage || isGenerating || isInserting }
+
+    private func endCapture() {
+        verifyingKnownPage = false
+        if isCapturing { isCapturing = false }
+    }
 
     public struct SendOrigin: Sendable, Equatable {
         let focus: UUID
@@ -164,6 +175,15 @@ import Foundation
     private var nextAllowedCaptureAt: Date = .distantPast
     private var nextDraftRead: Date = .distantPast
     private var activeOperationTask: Task<Void, Never>?
+    private let prepared: PreparedReplies
+    private var preparationEnabled: Bool
+    private static func canPrepare(_ config: AutospeakConfig) -> Bool {
+        config.isEnabled && config.conversation.automaticSuggestions && config.conversation.prepareRecentReplies
+    }
+    var allowsLocalPreparation: () -> Bool = {
+        !ProcessInfo.processInfo.isLowPowerModeEnabled &&
+        ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
+    }
     /// Bounded in-memory cache (keyed by opaque SHA-256 conversation+transcript hash) so returning to an unanswered chat
     /// restores suggestions immediately instead of staying silent. Wiped completely on `clearMemory()`, pause, quit, or secure/excluded focus.
     private struct Cached {
@@ -189,6 +209,8 @@ import Foundation
         self.capturer = capturer
         self.inserter = inserter
         self.clock = clock
+        self.prepared = PreparedReplies(clock: clock)
+        self.preparationEnabled = Self.canPrepare(config)
         status = config.isEnabled ? .idle : .paused
     }
 
@@ -204,6 +226,7 @@ import Foundation
     }
 
     private func invalidate(conversationKey: String? = nil) {
+        prepared.interruptForeground()
         nextDraftRead = .distantPast
         if let conversationKey {
             detector.onConversationChanged(conversationKey)
@@ -213,7 +236,7 @@ import Foundation
         currentGenerationID = detector.generationID
         activeOperationTask?.cancel()
         activeOperationTask = nil
-        if isCapturing { isCapturing = false }
+        endCapture()
         if isGenerating { isGenerating = false }
         if awaitingDebounce { awaitingDebounce = false }
         updateStatus()
@@ -230,15 +253,67 @@ import Foundation
     }
 
     public func clearMemory() {
-        activeSnapshot = nil
-        activeApp = nil
+        prepared.clear()
+        clearActiveConversation()
+    }
+
+    /// A private or excluded window may appear between the old app's
+    /// deactivation and the first focus notification from the next app.
+    public func discardPreparedReplies() {
+        prepared.clear()
+    }
+
+    /// Release optional caches under memory pressure. Do not invalidate a
+    /// visible reply, an active draft, the current history or a foreground job.
+    public func releaseUnusedMemory() {
+        prepared.trim()
+        cachedBundles.removeAll()
+        cachedBundleOrder.removeAll()
+        emptyAppearance = nil
+        draftAppearance = nil
+    }
+
+    /// Only for an ordinary app switch. A denied field, permission change,
+    /// pause, explicit clear or loss of the verified target still clears all.
+    public func leaveForAnotherApp() {
+        guard preparationEnabled else { clearMemory(); return }
+        prepareOnDeparture()
+        clearActiveConversation()
+    }
+
+    private func prepareOnDeparture() {
+        prepared.leave()
+        // A quick glance can end before the configured delay elapses.
+        // Use only the verified text already in hand, never another capture.
+        // The selected cloud backend is never called by this path.
+        guard config.usesLocalModel, let localBackend, awaitingDebounce, !isBusy, !isDetailsOpen,
+              let snapshot = activeSnapshot, let app = activeApp, let entry = ticket(for: snapshot),
+              !prepared.mayRestore(chat: entry.chat), currentBundle == nil, dismissedFingerprint == nil,
+              nextRequestDate < entry.expires, allowsLocalPreparation() else { return }
+        let delay = max(0, nextRequestDate.timeIntervalSince(clock()))
+        guard delay <= config.conversation.localEmptyDelay else { return }
+        let request = SuggestionRequest(
+            generationID: currentGenerationID, app: app, windowTitle: "", ocrTranscript: transcript,
+            contextCharacterLimit: config.conversation.characterLimit, draftPrefix: nil, mode: .ambientGhost,
+            personaStyle: config.personaStyle, voice: config.conversation.matchMyStyle ? history.voice : nil,
+            hasSpeakerLabels: true
+        )
+        _ = prepared.start(entry, provider: localBackend, request: request, localDelay: .seconds(delay),
+                           permitsBackgroundStart: { [weak self] in self?.allowsLocalPreparation() == true }) { [weak self] in
+            self?.localModelRequestCount += 1
+        }
+    }
+
+    private func clearActiveConversation() {
+        if activeSnapshot != nil { activeSnapshot = nil }
+        if activeApp != nil { activeApp = nil }
         nextAllowedCaptureAt = .distantPast
         cachedBundles.removeAll()
         cachedBundleOrder.removeAll()
         history = ConversationHistory()
         verifyCurrentPage = nil
-        personalMessageCount = 0
-        contextSummary = nil
+        if personalMessageCount != 0 { personalMessageCount = 0 }
+        if contextSummary != nil { contextSummary = nil }
         typingCandidates = nil
         emptyAppearance = nil
         draftAppearance = nil
@@ -278,6 +353,17 @@ import Foundation
         snapshot.focusesPreview(activeSnapshot) && !isDetailsOpen && activeGhostText != nil
     }
 
+    /// Overlap startup with the first read when the selected style needs
+    /// the model. Give instant replies and prepared results first refusal.
+    public var shouldPrewarmLocalModel: Bool {
+        guard config.isEnabled, config.usesLocalModel, config.conversation.automaticSuggestions,
+              let snapshot = activeSnapshot, snapshot.canSuggestInline, currentBundle == nil,
+              !config.conversation.instantSuggestions || config.personaStyle == .custom || awaitingDebounce,
+              !waitingForIncoming(snapshot), clock() >= retryLocalAt,
+              allowsLocalPreparation() else { return false }
+        return !prepared.mayRestore(chat: conversationID(for: snapshot))
+    }
+
     public func handleFocusUpdate(_ snapshot: FocusedComposerSnapshot?) async {
         guard let snapshot, case .allow(let app) = privacy.evaluate(snapshot: snapshot, config: config) else {
             clearMemory()
@@ -313,10 +399,11 @@ import Foundation
             old?.placeholderValue != snapshot.placeholderValue
         let newConversation = changed && (old?.focusToken != snapshot.focusToken || old.map(key) != key(snapshot))
         if newConversation {
+            if preparationEnabled, let old, key(old) != key(snapshot) { prepareOnDeparture() }
             history = ConversationHistory()
             pendingSend = nil
-            personalMessageCount = 0
-            contextSummary = nil
+            if personalMessageCount != 0 { personalMessageCount = 0 }
+            if contextSummary != nil { contextSummary = nil }
             typingCandidates = nil
             emptyAppearance = nil
             draftAppearance = nil
@@ -328,7 +415,10 @@ import Foundation
         if activeApp != app { activeApp = app }
         if let send = pendingSend, let deadline = send.confirmBy, snapshot.isEmpty {
             if clock() >= deadline { pendingSend = nil }
-            else if send.incoming != nil { pendingSend?.confirmBy = nil }
+            else if let incoming = send.incoming {
+                pendingSend?.confirmBy = nil
+                if preparationEnabled { prepared.markAnswered(chat: conversationID(for: snapshot), incoming: incoming) }
+            }
         }
         if changed || old?.isEmpty != snapshot.isEmpty || old?.hasKeyboardFocus != snapshot.hasKeyboardFocus || old?.draft != snapshot.draft {
             dismissedFingerprint = nil
@@ -358,7 +448,42 @@ import Foundation
     }
 
     private func key(_ snapshot: FocusedComposerSnapshot) -> String {
-        [snapshot.bundleIdentifier.lowercased(), snapshot.windowTitle, snapshot.browserURL ?? "", String(snapshot.windowID ?? 0)].joined(separator: "\u{0}")
+        let parts = [snapshot.bundleIdentifier.lowercased(), snapshot.windowTitle, snapshot.browserURL ?? "",
+                     String(snapshot.windowID ?? 0), String(snapshot.processID)]
+        return parts.map { "\($0.utf8.count):\($0)" }.joined()
+    }
+
+    /// Require a fresh sender-aware read, a stable route or Messages title,
+    /// and an unanswered incoming turn. Never transfer draft completions or OCR.
+    private func ticket(for snapshot: FocusedComposerSnapshot, readingForDraft: Bool = false) -> PreparedReplies.Ticket? {
+        guard preparationEnabled, snapshot.windowID != nil,
+              snapshot.processID > 0, let app = activeApp, history.incomingID != nil,
+              !history.latestIsOutgoing, history.turns.last?.author.isIncoming == true,
+              let checked = history.checkedPage, let end = history.validThrough, end > clock(), !transcript.isEmpty,
+              !transcript.contains("[REDACTED]") else { return nil }
+        if readingForDraft {
+            guard config.conversation.continueWhileTyping, snapshot.draft != nil,
+                  let incoming = history.incomingID, !prepared.isAnswered(chat: conversationID(for: snapshot), incoming: incoming),
+                  pendingSend == nil else { return nil }
+        } else {
+            guard snapshot.isEmpty, snapshot.draft == nil, !waitingForIncoming(snapshot) else { return nil }
+        }
+        switch app {
+        case .messages:
+            guard !snapshot.windowTitle.isEmpty, snapshot.windowTitle.lowercased() != "messages" else { return nil }
+        case .discord, .instagram:
+            guard let url = snapshot.browserURL, let route = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: url),
+                  route.segments.count >= 3, !route.segments[2].isEmpty else { return nil }
+            if app == .discord {
+                guard route.host == "discord.com" || route.host.hasSuffix(".discord.com"), route.segments[0] == "channels" else { return nil }
+            } else {
+                guard route.host == "instagram.com" || route.host == "www.instagram.com",
+                      route.segments[0] == "direct", route.segments[1] == "t" else { return nil }
+            }
+        default: return nil
+        }
+        return .init(chat: conversationID(for: snapshot), revision: history.textFingerprint,
+                     expires: min(end, clock().addingTimeInterval(PreparedReplies.lifetime)), checkedPage: checked)
     }
 
     private func matchesLiveFocus(_ snapshot: FocusedComposerSnapshot, requireInlineTarget: Bool) -> Bool {
@@ -383,12 +508,16 @@ import Foundation
         }
         guard now >= nextAllowedCaptureAt else { return }
         if !incomingHint && now < nextDraftRead {
-            awaitingDebounce = true
+            if !awaitingDebounce { awaitingDebounce = true }
             return
         }
         nextDraftRead = .distantPast
-        if now < automaticRetryDate && !config.conversation.instantSuggestions { return }
-        await runOperation(.ambientGhost, force: false)
+        if now < automaticRetryDate && !config.conversation.instantSuggestions,
+           activeSnapshot.map({ prepared.mayRestore(chat: conversationID(for: $0)) }) != true { return }
+        // Once the first read has prepared the overlay, subsequent checks
+        // only need to publish a changed result, including during typing.
+        let quiet = isGhostVisible || contextSummary != nil
+        await runOperation(.ambientGhost, force: false, quietCheck: quiet)
     }
 
     /// AX change notifications are hints. Only a verified change to the in-window
@@ -428,6 +557,8 @@ import Foundation
     private func waitingForIncoming(_ snapshot: FocusedComposerSnapshot) -> Bool {
         guard snapshot.isEmpty, snapshot.draft == nil else { return false }
         if history.latestIsOutgoing { return true }
+        if preparationEnabled, let incoming = history.incomingID,
+           prepared.isAnswered(chat: conversationID(for: snapshot), incoming: incoming) { return true }
         guard let pendingSend, pendingSend.confirmBy.map({ $0 > clock() }) ?? true else { return false }
         return pendingSend.incoming == nil || pendingSend.incoming == history.incomingID
     }
@@ -435,12 +566,15 @@ import Foundation
     /// Apply the same time, size and redaction policy on first read, after generation and on Tab.
     @discardableResult
     private func ingest(_ capture: CapturedWindowContext, for snapshot: FocusedComposerSnapshot) -> String {
-        let result = history.read(capture, identity: conversationID(for: snapshot),
-                                  now: clock(), settings: config.conversation)
+        let chat = conversationID(for: snapshot)
+        let checked = preparationEnabled && contextSummary == nil ? prepared.checkedPage(for: chat) : nil
+        let result = history.read(capture, identity: chat, now: clock(), settings: config.conversation,
+                                  previouslyChecked: checked)
         if history.latestIsOutgoing, let answered = history.incomingID {
             // A virtualized list can briefly drop the sent bubble on its
             // next read. The same incoming post is still answered.
             pendingSend = (answered, nil)
+            if preparationEnabled { prepared.markAnswered(chat: chat, incoming: answered) }
         } else if let send = pendingSend, (send.confirmBy.map { $0 <= clock() } ?? false) ||
                     (send.incoming != nil && history.incomingID != nil && history.incomingID != send.incoming) {
             pendingSend = nil
@@ -449,7 +583,7 @@ import Foundation
         if personalMessageCount != history.voice.sampleCount { personalMessageCount = history.voice.sampleCount }
         transcript = result.text
         if let patch = capture.composerBackgroundPatch {
-            latestComposerPatch = patch
+            if latestComposerPatch !== patch { latestComposerPatch = patch }
             if capture.page != nil {
                 let expires = clock().addingTimeInterval(30)
                 if snapshot.isEmpty { emptyAppearance = (snapshot, patch, expires) }
@@ -459,6 +593,9 @@ import Foundation
             }
         }
         let hash = fingerprint(snapshot)
+        if preparationEnabled {
+            prepared.observe(chat: chat, revision: history.latestIsOutgoing || history.checkedPage == nil ? nil : history.textFingerprint)
+        }
         if dismissedFingerprint != hash { dismissedFingerprint = nil }
         if (transcript.isEmpty && snapshot.draft == nil) || (bundleTranscriptFingerprint != nil && bundleTranscriptFingerprint != hash) {
             detector.restartDebounce()
@@ -491,7 +628,7 @@ import Foundation
         updateStatus()
     }
 
-    private func runOperation(_ mode: SuggestionRequestMode, force: Bool, prompt: String? = nil) async {
+    private func runOperation(_ mode: SuggestionRequestMode, force: Bool, prompt: String? = nil, quietCheck: Bool = false) async {
         let requireInlineTarget = (mode == .ambientGhost)
         guard !isInserting, let snapshot = activeSnapshot, (!requireInlineTarget || snapshot.canSuggestInline), let app = activeApp else { return }
         guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
@@ -502,6 +639,8 @@ import Foundation
             ? LocalReply.Refresh(fingerprint: bundleTranscriptFingerprint, bundle: currentBundle,
                                  index: selectedSuggestionIndex, draft: snapshot.draft) : nil
         if force {
+            prepared.cancelPending()
+            if requireInlineTarget { prepared.observe(chat: conversationID(for: snapshot), revision: nil) }
             dismissedFingerprint = nil
             invalidate()
             if mode != .steerOrAsk {
@@ -513,7 +652,7 @@ import Foundation
             return
         }
 
-        isCapturing = true
+        if quietCheck { verifyingKnownPage = true } else { isCapturing = true }
         let op = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.executeRequest(snapshot: snapshot, app: app, mode: mode, force: force, prompt: prompt, refresh: refresh)
@@ -542,7 +681,7 @@ import Foundation
             // check needs no fingerprints, candidate lookup or status change.
             let checkingBundle = !force && currentBundle != nil && bundleGenerationID == generation
             if checkingBundle, await samePage(as: generation) {
-                isCapturing = false
+                endCapture()
                 if !matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) { clearMemory() }
                 return
             }
@@ -562,7 +701,8 @@ import Foundation
                 candidatePatch = nil
             }
             let needsImage = png || (latestComposerPatch == nil && candidatePatch == nil && currentBundle == nil && !force &&
-                                     (config.conversation.instantSuggestions || !cachedBundles.isEmpty))
+                                     (config.conversation.instantSuggestions || !cachedBundles.isEmpty ||
+                                      (preparationEnabled && prepared.mayRestore(chat: conversationID(for: snapshot)))))
             let normalizedFingerprint: String
             var screenshot: Data?
             if !force, !checkingBundle, !needsImage, await samePage(as: generation), let verified = history.verifiedText {
@@ -590,7 +730,7 @@ import Foundation
                     screenshot = capture.screenshotPNGData
                 }
             }
-            isCapturing = false
+            endCapture()
             if latestComposerPatch == nil, let candidatePatch { latestComposerPatch = candidatePatch }
             if !force && (!config.conversation.automaticSuggestions ||
                           (currentBundle != nil && bundleTranscriptFingerprint == normalizedFingerprint) ||
@@ -600,7 +740,7 @@ import Foundation
                 return
             }
             guard !transcript.isEmpty || snapshot.draft != nil, normalizedFingerprint != dismissedFingerprint else {
-                awaitingDebounce = false
+                if awaitingDebounce { awaitingDebounce = false }
                 if force && transcript.isEmpty { lastErrorMessage = contextSummary?.label }
                 updateStatus()
                 return
@@ -610,6 +750,8 @@ import Foundation
             let now = clock()
             let baseHash = history.textFingerprint
             let cacheKey = bundleCacheKey(for: snapshot, transcriptFingerprint: normalizedFingerprint)
+            var ticket: PreparedReplies.Ticket?
+            var resumed: Task<SuggestionBundle, Error>?
             let hash: String
             if force {
                 awaitingDebounce = false
@@ -634,6 +776,27 @@ import Foundation
                     display(cached.bundle, for: snapshot, hash: normalizedFingerprint, local: true)
                     return
                 }
+                // Someone may have started typing while the host was settling.
+                // Reuse only the suffix of a verified matching reply. Never
+                // start, join or store a cross-app request containing a draft.
+                let lookup: PreparedReplies.Ticket?
+                if preparationEnabled, requireInlineTarget, prepared.mayRestore(chat: conversationID(for: snapshot)) {
+                    lookup = self.ticket(for: snapshot, readingForDraft: snapshot.draft != nil)
+                    if snapshot.draft == nil { ticket = lookup }
+                } else {
+                    lookup = nil
+                }
+                if let lookup, let ready = prepared.ready(for: lookup) {
+                    let suggestions = snapshot.draft.map { DraftCompletion.continuations(ready, after: $0) } ?? ready
+                    if !suggestions.suggestions.isEmpty {
+                        if config.conversation.continueWhileTyping {
+                            typingCandidates = (snapshot.focusToken, baseHash, ready, now.addingTimeInterval(30))
+                        }
+                        preparedReplyCount += 1
+                        display(suggestions, for: snapshot, hash: normalizedFingerprint, local: true)
+                        return
+                    }
+                }
                 if let response = InstantSuggestions.suggest(in: history, draft: snapshot.draft, config: config) {
                     let bundle = snapshot.draft.map { DraftCompletion.continuations(response, after: $0) } ?? response
                     if config.conversation.continueWhileTyping {
@@ -643,7 +806,8 @@ import Foundation
                     display(bundle, for: snapshot, hash: normalizedFingerprint, local: true)
                     return
                 }
-                guard now >= automaticRetryDate else { updateStatus(); return }
+                resumed = ticket.flatMap { prepared.rejoin($0) }
+                guard resumed != nil || now >= automaticRetryDate else { updateStatus(); return }
                 let convKey = key(snapshot)
                 let screenText = contextSummary?.isScreenText == true && snapshot.draft == nil
                 func evaluate() -> ChangeDecision {
@@ -661,7 +825,7 @@ import Foundation
                     }
                     return detector.evaluateFingerprint(normalizedFingerprint, conversationKey: convKey, now: now, config: timing)
                 }
-                var decision = evaluate()
+                var decision = resumed == nil ? evaluate() : .trigger(transcriptHash: normalizedFingerprint)
                 if case .unchanged = decision, currentBundle == nil {
                     detector.forgetCandidate(conversationKey: convKey, isScreenText: screenText)
                     decision = evaluate()
@@ -683,7 +847,10 @@ import Foundation
             generation = detector.generationID
             currentGenerationID = generation
             dispatchedHash = hash
-            isGhostVisible = false
+            if isGhostVisible { isGhostVisible = false }
+            if ticket == nil, preparationEnabled, !force, requireInlineTarget, snapshot.draft == nil {
+                ticket = self.ticket(for: snapshot)
+            }
 
             let request = SuggestionRequest(
                 generationID: generation,
@@ -705,16 +872,26 @@ import Foundation
             if onDevice {
                 // Never fall back to a network request when local inference fails.
                 guard let localBackend else { throw LocalModelFailure.unavailable }
-                localModelRequestCount += 1
+                if resumed == nil { localModelRequestCount += 1 }
                 provider = localBackend
             } else {
-                detector.markRequestStarted(now: startedAt)
-                requestCount += 1
+                if resumed == nil {
+                    detector.markRequestStarted(now: startedAt)
+                    requestCount += 1
+                }
                 provider = backend
             }
             isGenerating = true
             status = .generating(app)
-            let generated = try await provider.generateSuggestions(for: request)
+            let generated: SuggestionBundle
+            if let resumed {
+                generated = try await resumed.value
+            } else if let ticket {
+                generated = try await prepared.start(ticket, provider: provider, request: request).value
+            } else {
+                prepared.cancelPending()
+                generated = try await provider.generateSuggestions(for: request)
+            }
             let response = refresh?.order(generated, fingerprint: normalizedFingerprint) ?? generated
             let bundle = snapshot.draft.map { DraftCompletion.continuations(response, after: $0) } ?? response
             guard generation == detector.generationID, !Task.isCancelled else { return }
@@ -766,11 +943,13 @@ import Foundation
                 updateStatus()
                 return
             }
-            if let dispatchedHash {
+            if let dispatchedHash, resumed == nil {
                 // The model's runtime already counts toward the minimum interval.
                 detector.markRequestDispatched(transcriptHash: dispatchedHash, now: startedAt, applyCooldown: !onDevice)
             }
             if mode == .ambientGhost {
+                if let ticket { prepared.store(bundle, for: ticket) }
+                if resumed != nil { preparedReplyCount += 1 }
                 storeCachedBundle(bundle, for: cacheKey, snapshot: snapshot)
             }
             if config.conversation.continueWhileTyping && mode == .ambientGhost {
@@ -780,8 +959,8 @@ import Foundation
             display(bundle, for: snapshot, hash: normalizedFingerprint, local: false)
         } catch {
             guard generation == detector.generationID, !Task.isCancelled else { return }
-            let wasCapturing = isCapturing
-            isCapturing = false
+            let wasCapturing = isCheckingPage
+            endCapture()
             activeOperationTask = nil
             isGenerating = false
             // Revoke stale replies on capture failure so old ghosts cannot re-activate after isCapturing clears.
@@ -962,11 +1141,22 @@ import Foundation
             (sendOrigin.incoming != nil && sendOrigin.incoming != history.incomingID) { return .passThrough }
         if event == .returnOrEnter, let field = activeSnapshot, field.hasKeyboardFocus, !field.isEmpty || sendOrigin != nil {
             let confirmed = field.isEmpty && history.incomingID != nil
-            pendingSend = (history.incomingID, confirmed ? nil : clock().addingTimeInterval(3))
+            let confirmBy = confirmed ? nil : clock().addingTimeInterval(3)
+            if preparationEnabled {
+                let chat = conversationID(for: field)
+                if let incoming = history.incomingID {
+                    // An immediate app switch can precede the sent bubble.
+                    // Preserve only the normal three-second confirmation window.
+                    prepared.markAnswered(chat: chat, incoming: incoming, confirmBy: confirmBy)
+                } else {
+                    prepared.observe(chat: chat, revision: nil)
+                }
+            }
+            pendingSend = (history.incomingID, confirmBy)
             typingCandidates = nil
         }
         if case .tab = event, let expectedToken {
-            if isCapturing && isGhostVisible { await activeOperationTask?.value }
+            if isCheckingPage && isGhostVisible { await activeOperationTask?.value }
             guard isGhostVisible, currentDisplayedTokens.contains(expectedToken) else { return .passThrough }
         }
         let action = keyAction(for: event, isGhostTruncated: isGhostTruncated)
@@ -1024,6 +1214,7 @@ import Foundation
             }
         case .dismissGhostAndPassThrough:
             if event == .escape {
+                if let field = activeSnapshot { prepared.observe(chat: conversationID(for: field), revision: nil) }
                 dismissedFingerprint = bundleTranscriptFingerprint
                 typingCandidates = nil
             }

@@ -110,7 +110,9 @@ final class FocusTests: XCTestCase {
             ["AXValue": "", "AXRole": "AXGroup", "AXChildren": [Int]()]
         ]
         func empty(_ url: String = "https://www.instagram.com/direct/t/1") -> Bool {
-            AccessibilityTracker.isEmptyEditor(0, bundleID: "com.google.Chrome", url: url, role: "AXTextArea") { nodes[$0][$1] }
+            AccessibilityTracker.isEmptyEditor(0, bundleID: "com.google.Chrome", url: url, role: "AXTextArea",
+                                               count: nodes[0]["AXNumberOfCharacters"] as? Int,
+                                               placeholder: nodes[0]["AXPlaceholderValue"] as? String) { nodes[$0][$1] }
         }
         XCTAssertTrue(empty())
         XCTAssertFalse(empty("https://www.instagram.com/accounts/login"))
@@ -131,7 +133,8 @@ final class FocusTests: XCTestCase {
             ["AXRole": "AXStaticText", "AXValue": "\u{feff}"]
         ]
         func empty(_ bundle: String = "com.hnc.Discord", _ url: String = "https://discord.com/channels/@me/123") -> Bool {
-            AccessibilityTracker.isEmptyEditor(0, bundleID: bundle, url: url, role: "AXTextArea") { nodes[$0][$1] }
+            AccessibilityTracker.isEmptyEditor(0, bundleID: bundle, url: url, role: "AXTextArea",
+                                               count: nodes[0]["AXNumberOfCharacters"] as? Int, placeholder: nil) { nodes[$0][$1] }
         }
         XCTAssertTrue(empty())
         XCTAssertFalse(empty("com.apple.MobileSMS"))

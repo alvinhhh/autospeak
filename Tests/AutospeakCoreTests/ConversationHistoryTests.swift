@@ -14,6 +14,7 @@ final class ConversationHistoryTests: XCTestCase {
         XCTAssertFalse(loaded.conversation.continueWhileTyping)
         XCTAssertTrue(loaded.conversation.matchMyStyle)
         XCTAssertTrue(loaded.conversation.instantSuggestions)
+        XCTAssertFalse(loaded.conversation.prepareRecentReplies)
         XCTAssertEqual(loaded.conversation.emptyEditorDelay, 0.15)
         XCTAssertTrue(loaded.conversation.discordDisplayNames.isEmpty)
         XCTAssertEqual(loaded.conversation.window, 86_400)
@@ -23,6 +24,7 @@ final class ConversationHistoryTests: XCTestCase {
         loaded.conversation.emptyEditorDelay = 0.8
         loaded.conversation.discordDisplayNames = ["Example"]
         loaded.conversation.continueWhileTyping = true
+        loaded.conversation.prepareRecentReplies = true
         loaded.conversation.automaticSuggestions = false
         loaded.conversation.refreshSeconds = 5
         loaded.codexModel = "chosen-model"
@@ -31,6 +33,7 @@ final class ConversationHistoryTests: XCTestCase {
         XCTAssertEqual(updated.conversation.window, 1_620)
         XCTAssertFalse(updated.conversation.matchMyStyle)
         XCTAssertFalse(updated.conversation.instantSuggestions)
+        XCTAssertTrue(updated.conversation.prepareRecentReplies)
         XCTAssertEqual(updated.conversation.emptyEditorDelay, 0.8)
         XCTAssertEqual(updated.conversation.discordDisplayNames, ["Example"])
         XCTAssertEqual(updated.codexModel, "chosen-model")
@@ -157,6 +160,64 @@ final class ConversationHistoryTests: XCTestCase {
             }
             XCTAssertFalse(page.containsOnlyIncomingMessages)
         }
+    }
+
+    func testStyleTracksSampleBoundariesSettingsAndTransitionsToScreenText() {
+        var history = ConversationHistory()
+        var options = ConversationPreferences()
+        options.continueWhileTyping = true
+        func read(_ posts: [String], incoming: String = "How about later?") {
+            let rows = posts.map { ChatMessage($0, author: .me) } + [.init(incoming, author: .other, id: "target")]
+            let output = history.read(.init(transcript: "", page: .init(messages: rows)), identity: "chat",
+                                      now: now, settings: options)
+            XCTAssertEqual(output.text, "[Other] " + incoming)
+        }
+        let lines = ["that works", "that works"]
+        read(lines)
+        let separate = history.textFingerprint
+        XCTAssertEqual(history.familiarPhrases, ["that works"])
+        read([lines.joined(separator: "\n")])
+        XCTAssertNotEqual(separate, history.textFingerprint)
+        XCTAssertTrue(history.familiarPhrases.isEmpty)
+        read(lines)
+        read(lines, incoming: "Tomorrow?")
+        XCTAssertEqual(history.voice.sampleCount, 2)
+        XCTAssertEqual(history.familiarPhrases, ["that works"])
+        options.continueWhileTyping = false
+        read(lines)
+        XCTAssertTrue(history.familiarPhrases.isEmpty)
+        _ = history.read(.init(transcript: "screen"), identity: "chat", now: now, settings: options)
+        XCTAssertEqual(history.voice.sampleCount, 0)
+        read(lines)
+        XCTAssertEqual(history.voice.sampleCount, 2)
+        options.matchMyStyle = false
+        read(lines)
+        XCTAssertEqual(history.voice.sampleCount, 0)
+    }
+
+    func testPriorScanOnlyAppliesToExactRowsAndCannotHideCrossMessageSecrets() throws {
+        var first = ConversationHistory()
+        let settings = ConversationPreferences()
+        let rows = [ChatMessage("meet at", author: .me), .init("123456", author: .other, id: "same")]
+        _ = first.read(.init(transcript: "", page: .init(messages: rows)), identity: "chat", now: now, settings: settings)
+        let receipt = try XCTUnwrap(first.checkedPage)
+        for changed in [
+            [ChatMessage("verification code", author: .me), rows[1]],
+            [rows[0], ChatMessage("OTP: 123456", author: .other, id: "same")],
+            rows + [.init("verification", author: .unknown), .init("code 123456", author: .other)]
+        ] {
+            var fresh = ConversationHistory()
+            let output = fresh.read(.init(transcript: "", page: .init(messages: changed)), identity: "chat",
+                                    now: now, settings: settings, previouslyChecked: receipt)
+            XCTAssertTrue(output.text.contains("[REDACTED]"))
+            XCTAssertFalse(output.text.hasSuffix("123456"))
+            XCTAssertNil(fresh.checkedPage)
+        }
+        var restored = ConversationHistory()
+        let output = restored.read(.init(transcript: "", page: .init(messages: rows)), identity: "chat",
+                                   now: now, settings: settings, previouslyChecked: receipt)
+        XCTAssertEqual(output.text, "[Other] 123456")
+        XCTAssertNotNil(restored.checkedPage)
     }
 
     func testNoReplyContextWhenLastIncomingPostExpiresOrIsReattributed() {

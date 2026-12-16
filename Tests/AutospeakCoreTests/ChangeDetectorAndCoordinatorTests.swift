@@ -377,6 +377,43 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertNotNil(c.activeGhostText)
     }
 
+    @MainActor func testAppSwitchBetweenEnterAndSentBubblePreservesOnlyTheConfirmationWindow() async {
+        for confirmed in [false, true] {
+            let chat = ChatFixture()
+            let time = OSAllocatedUnfairLock(initialState: Date())
+            var config = AutospeakConfig(debounceSeconds: 0)
+            config.conversation.prepareRecentReplies = true
+            config.conversation.continueWhileTyping = true
+            let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat,
+                                         clock: { time.withLock { $0 } })
+            let first = ChatMessage("hi", author: .other, id: "first")
+            chat.page = .init(messages: [first])
+            let id = UUID()
+            await c.handleFocusUpdate(draftSnapshot(nil, id: id))
+            await c.pollCaptureIfNeeded()
+            XCTAssertNotNil(c.activeGhostText)
+            await c.handleFocusUpdate(draftSnapshot("hello", id: id))
+            await c.handleKeyEvent(.returnOrEnter)
+            c.leaveForAnotherApp()
+            await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+            await c.pollCaptureIfNeeded()
+            XCTAssertNil(c.activeGhostText)
+            if confirmed {
+                chat.page = .init(messages: [first, .init("hello", author: .me)])
+                await c.pollCaptureIfNeeded()
+                c.leaveForAnotherApp()
+                chat.page = .init(messages: [first])
+                await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+            }
+            time.withLock { $0.addTimeInterval(4) }
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText == nil, confirmed)
+            chat.page = .init(messages: [first, .init("thanks", author: .other, id: "new")])
+            await c.pollCaptureIfNeeded()
+            XCTAssertNotNil(c.activeGhostText)
+        }
+    }
+
     @MainActor func testIdenticalIncomingBubblesWithoutStableIDsReleaseSendSuppression() async {
         for stamp in [Date(), nil] {
             let chat = ChatFixture()

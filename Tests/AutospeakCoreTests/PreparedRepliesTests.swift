@@ -1,0 +1,443 @@
+import Combine
+import CoreGraphics
+import os
+import XCTest
+@testable import AutospeakCore
+
+@MainActor private final class ReturnChat: SuggestionBackend, WindowContextCapturing, TextInserting {
+    var page: ConversationPage? = .init(messages: [.init("Which film should we watch?", author: .other, id: "one")])
+    var requests: [SuggestionRequest] = []
+    var captures = 0, cancelled = 0
+    var inserted: [String] = []
+    var waiting: CheckedContinuation<Void, Never>?
+    var hold = false
+    var willCapture: (() -> Void)?
+    let patch = CGContext(data: nil, width: 16, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+
+    func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
+        requests.append(request)
+        let reply = "choice \(requests.count)"
+        if hold {
+            hold = false
+            await withCheckedContinuation { waiting = $0 }
+        }
+        if Task.isCancelled { cancelled += 1 }
+        return .init(suggestions: [.init(text: (request.draftPrefix ?? "") + reply, tone: "casual")],
+                     topicSummary: "summary stays in the foreground")
+    }
+
+    func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
+        captures += 1
+        willCapture?()
+        return .init(transcript: "Screen text only", page: page, composerBackgroundPatch: patch)
+    }
+
+    func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
+        inserted.append(text)
+        return true
+    }
+
+    func recheckText(for snapshot: FocusedComposerSnapshot) async throws -> CapturedWindowContext {
+        .init(transcript: "Screen text only", page: page)
+    }
+
+    func coordinator(local: Bool = false, clock: @escaping @Sendable () -> Date = { Date() }) -> AutospeakCoordinator {
+        var cfg = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        cfg.usesLocalModel = local
+        cfg.conversation.instantSuggestions = false
+        cfg.conversation.continueWhileTyping = true
+        cfg.conversation.localTypingDelay = 0
+        cfg.conversation.prepareRecentReplies = true
+        return AutospeakCoordinator(config: cfg, backend: self, localBackend: local ? self : nil,
+                                    capturer: self, inserter: self, clock: clock)
+    }
+
+    func startSlowRequest(_ c: AutospeakCoordinator) async throws -> Task<Void, Never> {
+        hold = true
+        await c.handleFocusUpdate(composerFixture())
+        let task = Task { await c.pollCaptureIfNeeded() }
+        for _ in 0..<500 where waiting == nil { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertNotNil(waiting)
+        return task
+    }
+
+    func release() {
+        waiting?.resume()
+        waiting = nil
+    }
+}
+
+final class PreparedRepliesTests: XCTestCase {
+    @MainActor func testWorkerStartupOnlyOverlapsAProbableRequest() async {
+        let chat = ReturnChat(), c = chat.coordinator(local: true)
+        c.allowsLocalPreparation = { true }
+        XCTAssertFalse(c.shouldPrewarmLocalModel)
+        c.config.conversation.instantSuggestions = true
+        chat.page = .init(messages: [.init("hi", author: .other)])
+        await c.handleFocusUpdate(composerFixture())
+        XCTAssertFalse(c.shouldPrewarmLocalModel)
+        await c.pollCaptureIfNeeded()
+        XCTAssertNotNil(c.activeGhostText)
+        XCTAssertFalse(c.shouldPrewarmLocalModel)
+        XCTAssertTrue(chat.requests.isEmpty)
+        c.config.conversation.localEmptyDelay = 0.5
+        chat.page = .init(messages: [.init("What would you change about your commute?", author: .other)])
+        await c.handleFocusUpdate(composerFixture())
+        await c.pollCaptureIfNeeded()
+        XCTAssertTrue(c.awaitingDebounce)
+        XCTAssertTrue(c.shouldPrewarmLocalModel)
+        c.config.conversation.instantSuggestions = false
+        c.config.conversation.localEmptyDelay = 0
+        await c.handleFocusUpdate(composerFixture())
+        XCTAssertTrue(c.shouldPrewarmLocalModel)
+        c.allowsLocalPreparation = { false }
+        XCTAssertFalse(c.shouldPrewarmLocalModel)
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 1, "Manual and foreground inference stay available")
+        c.leaveForAnotherApp()
+        c.allowsLocalPreparation = { true }
+        await c.handleFocusUpdate(composerFixture())
+        XCTAssertFalse(c.shouldPrewarmLocalModel)
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.preparedReplyCount, 1)
+        XCTAssertEqual(chat.requests.count, 1)
+    }
+
+    @MainActor func testReleaseDuringModelCallFinishesSilentlyAndRebindsTabOnlyAfterCheckingPage() async throws {
+        for local in [true, false] {
+            let chat = ReturnChat(), c = chat.coordinator(local: local)
+            let task = try await chat.startSlowRequest(c)
+            let reads = chat.captures
+            c.leaveForAnotherApp()
+            XCTAssertNil(c.activeSnapshot)
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertNil(c.latestComposerPatch)
+            XCTAssertNil(c.contextSummary)
+            chat.release()
+            await task.value
+            XCTAssertEqual(chat.captures, reads)
+            XCTAssertEqual(chat.cancelled, 0)
+            XCTAssertNil(c.activeGhostText)
+            XCTAssertNil(c.currentBundle)
+            let next = composerFixture()
+            await c.handleFocusUpdate(next)
+            XCTAssertNil(c.activeDisplayedToken)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.captures, reads + 1)
+            XCTAssertEqual(c.activeGhostText, "choice 1")
+            XCTAssertTrue(c.latestComposerPatch === chat.patch)
+            XCTAssertEqual(c.activeDisplayedToken?.focusToken, next.focusToken)
+            XCTAssertTrue(c.currentBundle?.topicSummary.isEmpty == true)
+            XCTAssertEqual(c.preparedReplyCount, 1)
+            XCTAssertEqual(c.localModelRequestCount, local ? 1 : 0)
+            XCTAssertEqual(c.requestCount, local ? 0 : 1)
+            let token = try XCTUnwrap(c.activeDisplayedToken)
+            chat.page = .init(messages: [.init("Which film should we watch?", author: .other, id: "two")])
+            let accepted = await c.acceptDisplayedSuggestion(token)
+            XCTAssertFalse(accepted)
+            XCTAssertTrue(chat.inserted.isEmpty)
+        }
+    }
+
+    @MainActor func testReturningWhilePendingJoinsOnlyOneRequestAndRepeatsFinalCheck() async throws {
+        for changed in [false, true] {
+            let chat = ReturnChat(), c = chat.coordinator()
+            c.config.minimumRequestIntervalSeconds = 60
+            let old = try await chat.startSlowRequest(c)
+            c.leaveForAnotherApp()
+            await c.handleFocusUpdate(composerFixture())
+            let next = Task { await c.pollCaptureIfNeeded() }
+            for _ in 0..<500 where !c.isGenerating { try await Task.sleep(for: .milliseconds(2)) }
+            XCTAssertTrue(c.isGenerating)
+            XCTAssertNil(c.activeGhostText)
+            if changed { chat.page = .init(messages: [.init("other plans?", author: .other, id: "two")]) }
+            chat.release()
+            await old.value
+            await next.value
+            XCTAssertEqual(c.activeGhostText, changed ? nil : "choice 1")
+            XCTAssertEqual(c.requestCount, 1)
+            XCTAssertEqual(chat.requests.count, 1)
+            XCTAssertEqual(c.preparedReplyCount, changed ? 0 : 1)
+        }
+    }
+
+    @MainActor func testEditingAndPrivacyChangesCancelWorkEvenWhenBackendIgnoresCancellation() async throws {
+        for path in 0...7 {
+            let chat = ReturnChat(), c = chat.coordinator()
+            let request = try await chat.startSlowRequest(c)
+            if path != 0 { c.leaveForAnotherApp() }
+            switch path {
+            case 0:
+                let token = try XCTUnwrap(c.activeSnapshot?.focusToken)
+                await c.handleFocusUpdate(composerFixture(focusToken: token, empty: false))
+            case 1: c.clearMemory()
+            case 2: c.pause(); c.resume()
+            case 3: await c.handleFocusUpdate(composerFixture(secure: true))
+            case 4: c.setPermissionsRequired(accessibility: false, screenRecording: true)
+            case 5: c.config.conversation.matchMyStyle.toggle()
+            case 6: c.discardPreparedReplies()
+            default: await c.handleFocusUpdate(composerFixture(privateWindow: true))
+            }
+            chat.release()
+            await request.value
+            XCTAssertEqual(chat.cancelled, 1)
+            XCTAssertNil(c.currentBundle)
+            await c.handleFocusUpdate(composerFixture())
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, "choice 2")
+            XCTAssertEqual(c.preparedReplyCount, 0)
+        }
+    }
+
+    @MainActor func testTypingDuringReturnOnlyReusesAnExactPrefixAfterFreshRead() async throws {
+        for path in 0...4 {
+            let chat = ReturnChat(), c = chat.coordinator()
+            let field = composerFixture()
+            await c.handleFocusUpdate(field)
+            await c.pollCaptureIfNeeded()
+            c.leaveForAnotherApp()
+            if path == 2 { chat.page = .init(messages: [.init("Another question", author: .other)]) }
+            if path == 3 { chat.page = .init(messages: chat.page!.messages + [.init("done", author: .me)]) }
+            if path == 4 { c.config.conversation.continueWhileTyping = false }
+            let draft = path == 1 ? "otherwise " : "choi"
+            let next = FocusedComposerSnapshot(
+                bundleIdentifier: field.bundleIdentifier, appName: field.appName, windowTitle: field.windowTitle,
+                windowID: field.windowID, windowFrameAX: field.windowFrameAX, inputFrameAX: field.inputFrameAX,
+                caretFrameAX: CGRect(x: 220, y: 530, width: 1, height: 12), axRole: field.axRole,
+                isSecureField: false, isEmpty: false, draft: draft, placeholderValue: "iMessage", processID: field.processID)
+            await c.handleFocusUpdate(next)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.preparedReplyCount, path == 0 ? 1 : 0)
+            if path == 0 {
+                XCTAssertEqual(c.activeGhostText, "ce 1")
+                XCTAssertEqual(chat.requests.count, 1)
+                XCTAssertEqual(chat.captures, 2)
+            } else if path == 4 {
+                XCTAssertNil(c.activeGhostText)
+                XCTAssertEqual(chat.requests.count, 1)
+            } else {
+                XCTAssertEqual(chat.requests.count, 2)
+                XCTAssertEqual(chat.requests.last?.draftPrefix, draft)
+            }
+        }
+    }
+
+    @MainActor func testNoReusingDraftScreenTextSensitiveTurnAmbiguousRouteOrExpiredEntry() async throws {
+        for path in 0...8 {
+            let now = OSAllocatedUnfairLock(initialState: Date())
+            let chat = ReturnChat(), c = chat.coordinator(clock: { now.withLock { $0 } })
+            var snapshot = composerFixture()
+            switch path {
+            case 0: c.config.conversation.prepareRecentReplies = false
+            case 1: chat.page = nil
+            case 2: chat.page = .init(messages: [.init("verification code 123456", author: .other)])
+            case 3: snapshot = composerFixture(title: "Messages")
+            case 4: snapshot = composerFixture("com.google.Chrome", url: "https://www.instagram.com/direct/inbox/")
+            case 5: snapshot = composerFixture("com.hnc.Discord", url: nil)
+            case 6:
+                snapshot = .init(bundleIdentifier: "com.apple.MobileSMS", appName: "Messages", windowTitle: "Friends", windowID: 42,
+                                 windowFrameAX: snapshot.windowFrameAX, inputFrameAX: snapshot.inputFrameAX,
+                                 caretFrameAX: CGRect(x: 220,y: 530,width: 1,height: 12), axRole: "AXTextField", isSecureField: false,
+                                 isEmpty: false, draft: "yes ", placeholderValue: "iMessage", processID: 1234)
+            default: break
+            }
+            await c.handleFocusUpdate(snapshot)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, 1, "path \(path)")
+            c.leaveForAnotherApp()
+            if path == 7 { now.withLock { $0.addTimeInterval(301) } }
+            if path == 8 { c.config.conversation.historyMinutes = 15 }
+            await c.handleFocusUpdate(snapshot)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, 2, "path \(path)")
+            XCTAssertEqual(c.preparedReplyCount, 0)
+        }
+    }
+
+    @MainActor func testNoReuseAfterSendChangedTargetEditOrDifferentChat() async {
+        for path in 0...4 {
+            let chat = ReturnChat(), c = chat.coordinator()
+            await c.handleFocusUpdate(composerFixture())
+            await c.pollCaptureIfNeeded()
+            c.leaveForAnotherApp()
+            if path == 0 { chat.page = .init(messages: [.init("Which film should we watch?", author: .other, id: "two")]) }
+            if path == 1 { chat.page = .init(messages: [.init("Which play should we watch?", author: .other, id: "one")]) }
+            if path == 2 { chat.page = .init(messages: chat.page!.messages + [.init("already answered", author: .me)]) }
+            if path == 3 { chat.page = .init(messages: []) }
+            await c.handleFocusUpdate(composerFixture(title: path == 4 ? "Another conversation" : "Friends"))
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, path == 2 || path == 3 ? nil : "choice 2")
+            XCTAssertEqual(c.preparedReplyCount, 0)
+        }
+    }
+
+    @MainActor func testPreparationIsBoundedAndManualRefreshBypassesIt() async {
+        let chat = ReturnChat(), c = chat.coordinator()
+        for i in 0...8 {
+            await c.handleFocusUpdate(composerFixture(title: "chat \(i)"))
+            await c.pollCaptureIfNeeded()
+            c.leaveForAnotherApp()
+        }
+        await c.handleFocusUpdate(composerFixture(title: "chat 0"))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "choice 10")
+        c.leaveForAnotherApp()
+        await c.handleFocusUpdate(composerFixture(title: "chat 8"))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "choice 9")
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(c.activeGhostText, "choice 11")
+        c.leaveForAnotherApp()
+        await c.handleFocusUpdate(composerFixture(title: "chat 8"))
+        await c.pollCaptureIfNeeded()
+        XCTAssertNotEqual(c.activeGhostText, "choice 9")
+    }
+
+    @MainActor func testRecentUseAffectsEvictionButNeverExtendsRetention() async {
+        let now = OSAllocatedUnfairLock(initialState: Date())
+        let chat = ReturnChat(), c = chat.coordinator(clock: { now.withLock { $0 } })
+        func visit(_ i: Int) async -> String? {
+            c.leaveForAnotherApp()
+            await c.handleFocusUpdate(composerFixture(title: "chat \(i)"))
+            await c.pollCaptureIfNeeded()
+            return c.activeGhostText
+        }
+        for i in 0..<8 { _ = await visit(i) }
+        now.withLock { $0.addTimeInterval(240) }
+        let first = await visit(0)
+        _ = await visit(8)
+        let frequent = await visit(0)
+        let evicted = await visit(1)
+        XCTAssertEqual(first, "choice 1")
+        XCTAssertEqual(frequent, first)
+        XCTAssertEqual(evicted, "choice 10")
+        now.withLock { $0.addTimeInterval(61) }
+        let expired = await visit(0)
+        XCTAssertEqual(expired, "choice 11")
+    }
+
+    @MainActor func testCorrectedSpeakerAndUnidentifiedTailInvalidatePreparedWork() async {
+        for sameName in [true, false] {
+            let chat = ReturnChat(), c = chat.coordinator()
+            let post = ChatMessage("how about tomorrow?", author: .participant("one"), id: "post")
+            chat.page = .init(messages: [post])
+            await c.handleFocusUpdate(composerFixture())
+            await c.pollCaptureIfNeeded()
+            c.leaveForAnotherApp()
+            if sameName {
+                chat.page = .init(messages: [post, .init("unidentified", author: .unknown)])
+            } else {
+                chat.page = .init(messages: [.init(post.text, author: .participant("two"), id: post.id)])
+            }
+            await c.handleFocusUpdate(composerFixture())
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.preparedReplyCount, 0)
+            XCTAssertNotEqual(c.activeGhostText, "choice 1")
+        }
+    }
+
+    @MainActor func testAnsweredTurnStaysQuietAcrossAppSwitchAndVanishingOutgoingBubble() async throws {
+        let chat = ReturnChat(), c = chat.coordinator()
+        let original = try XCTUnwrap(chat.page)
+        await c.handleFocusUpdate(composerFixture())
+        await c.pollCaptureIfNeeded()
+        chat.page = .init(messages: original.messages + [.init("already replied", author: .me, id: "mine")])
+        await c.pollCaptureIfNeeded(incomingHint: true)
+        XCTAssertNil(c.activeGhostText)
+        c.leaveForAnotherApp()
+        chat.page = original
+        await c.handleFocusUpdate(composerFixture())
+        await c.pollCaptureIfNeeded()
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertEqual(chat.requests.count, 1)
+        chat.page = .init(messages: [.init("Which film should we watch?", author: .other, id: "another")])
+        await c.pollCaptureIfNeeded(incomingHint: true)
+        XCTAssertEqual(c.activeGhostText, "choice 2")
+    }
+
+    @MainActor func testQuickGlanceCanPrepareLocallyButNeverStartsCodexAfterDeparture() async throws {
+        for mode in ["local", "remote", "power", "clear", "lowPowerAfterLeaving"] {
+            let chat = ReturnChat(), c = chat.coordinator(local: mode != "remote")
+            c.allowsLocalPreparation = { mode != "power" }
+            c.config.debounceSeconds = 0.04
+            c.config.conversation.localEmptyDelay = 0.04
+            await c.handleFocusUpdate(composerFixture())
+            await c.pollCaptureIfNeeded()
+            XCTAssertTrue(c.awaitingDebounce)
+            XCTAssertEqual(chat.requests.count, 0)
+            let reads = chat.captures
+            c.leaveForAnotherApp()
+            if mode == "clear" { c.clearMemory() }
+            if mode == "lowPowerAfterLeaving" { c.allowsLocalPreparation = { false } }
+            try await Task.sleep(for: .milliseconds(120))
+            XCTAssertNil(c.activeSnapshot)
+            XCTAssertNil(c.currentBundle)
+            XCTAssertEqual(c.requestCount, 0)
+            XCTAssertEqual(chat.captures, reads)
+            XCTAssertEqual(chat.requests.count, mode == "local" ? 1 : 0)
+            if mode == "local" {
+                let request = try XCTUnwrap(chat.requests.first)
+                XCTAssertNil(request.screenshotPNGData)
+                XCTAssertNil(request.draftPrefix)
+                XCTAssertEqual(request.windowTitle, "")
+                XCTAssertEqual(c.localModelRequestCount, 1)
+                await c.handleFocusUpdate(composerFixture())
+                await c.pollCaptureIfNeeded()
+                XCTAssertEqual(c.activeGhostText, "choice 1")
+                XCTAssertEqual(c.preparedReplyCount, 1)
+                XCTAssertEqual(chat.requests.count, 1)
+            }
+        }
+    }
+
+    @MainActor func testSteadyPageDoesNotWakeObserversButChangedTurnStillDoes() async throws {
+        let chat = ReturnChat(), c = chat.coordinator()
+        await c.handleFocusUpdate(composerFixture())
+        await c.pollCaptureIfNeeded()
+        let token = try XCTUnwrap(c.activeDisplayedToken)
+        var changes = 0
+        let subscription = c.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+        for _ in 0..<50 { await c.pollCaptureIfNeeded() }
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(c.activeDisplayedToken, token)
+        chat.page = .init(messages: [.init("something new", author: .other)])
+        await c.pollCaptureIfNeeded()
+        XCTAssertGreaterThan(changes, 0)
+        XCTAssertEqual(c.activeGhostText, "choice 2")
+    }
+
+    @MainActor func testMemoryPressureKeepsVisibleReplyButDropsInactiveResults() async {
+        let chat = ReturnChat(), c = chat.coordinator()
+        await c.handleFocusUpdate(composerFixture())
+        await c.pollCaptureIfNeeded()
+        c.releaseUnusedMemory()
+        XCTAssertEqual(c.activeGhostText, "choice 1")
+        c.leaveForAnotherApp()
+        await c.handleFocusUpdate(composerFixture())
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "choice 2")
+    }
+
+    @MainActor func testAnsweredChatStaysQuietUntilTheNextIncomingMessage() async throws {
+        let chat = ReturnChat(), c = chat.coordinator()
+        let first = try XCTUnwrap(chat.page?.messages)
+        let sent = first + [.init("done", author: .me)]
+        chat.page = .init(messages: sent)
+        await c.handleFocusUpdate(composerFixture())
+        await c.pollCaptureIfNeeded()
+        var changes = 0
+        let subscription = c.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+        for _ in 0..<50 { await c.pollCaptureIfNeeded() }
+        XCTAssertEqual(changes, 0)
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertEqual(chat.requests.count, 0)
+        chat.page = .init(messages: sent + [.init("Which film should we watch?", author: .other, id: "two")])
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "choice 1")
+        XCTAssertGreaterThan(changes, 0)
+        XCTAssertEqual(chat.requests.count, 1)
+    }
+}

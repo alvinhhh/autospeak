@@ -170,6 +170,13 @@ struct SettingsView: View {
       Section {
         Toggle("Suggest automatically", isOn: $c.config.conversation.automaticSuggestions)
         if c.config.conversation.automaticSuggestions {
+          Toggle("Prepare recent replies", isOn: $c.config.conversation.prepareRecentReplies)
+          if c.config.conversation.prepareRecentReplies {
+            Text(c.config.usesLocalModel
+                 ? "After you switch apps, this Mac can prepare replies from an open chat’s last verified messages. Replies stay in memory for up to five minutes across eight chats."
+                 : "A Codex request already in progress can finish after you switch apps. Replies stay in memory for up to five minutes across eight chats.")
+              .font(.caption).foregroundStyle(.secondary)
+          }
           Toggle("Instant suggestions", isOn: $c.config.conversation.instantSuggestions)
             .disabled(c.config.personaStyle == .custom)
           Text(c.config.personaStyle == .custom
@@ -201,6 +208,9 @@ struct SettingsView: View {
         LabeledContent("Codex requests", value: "\(c.requestCount)")
         LabeledContent("On-device model requests", value: "\(c.localModelRequestCount)")
         LabeledContent("Cached and instant suggestions", value: "\(c.localSuggestionCount)")
+        if c.config.conversation.prepareRecentReplies {
+          LabeledContent("Prepared replies reused", value: "\(c.preparedReplyCount)")
+        }
       }
     }
   }
