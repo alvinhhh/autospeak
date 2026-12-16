@@ -702,10 +702,28 @@ public extension WindowContextCapturing {
     }
 }
 
+public enum InsertionResult: Sendable, Equatable {
+    case verified
+    /// The original key carried the approved text and the same editor changed,
+    /// but its formatted value cannot be compared verbatim.
+    case editorChanged
+    case failed
+}
+
 public protocol TextInserting: Sendable {
     /// Inserts text into the focused composer. Implementations MUST NEVER synthesize Enter/Return.
     @MainActor
     func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool
+
+    @MainActor
+    func insertAndCheck(_ text: String, into snapshot: FocusedComposerSnapshot) async -> InsertionResult
+}
+
+public extension TextInserting {
+    @MainActor
+    func insertAndCheck(_ text: String, into snapshot: FocusedComposerSnapshot) async -> InsertionResult {
+        await insertText(text, into: snapshot) ? .verified : .failed
+    }
 }
 
 public enum AutospeakError: Error, Equatable, LocalizedError, Sendable {

@@ -71,7 +71,9 @@ open /Applications/Autospeak.app
 
 The installer uses an available Apple Development signing identity. An ad hoc signature may require granting permissions again after a rebuild. In System Settings under Privacy & Security, allow the installed Autospeak app to use Device Control (Accessibility) and Screen Recording. Reopen Autospeak after changing permissions.
 
-If no suggestion appears, check the status in the menu bar. Focus the message textbox, verify the app is enabled and check the history interval. Option–R makes a manual request. If the editor cannot confirm insertion, check the textbox before using **Copy** in More Details.
+If no suggestion appears, check the status in the menu bar. Focus the message textbox, verify the app is enabled and check the history interval. Option–R makes a manual request.
+
+Discord can turn emoji into images, so the draft may look right even when its text no longer matches exactly. After a Tab edit changes that textbox, Autospeak leaves the draft visible. If needed, choose **Copy Last Suggestion** in the menu bar before editing or switching chats. If the textbox stays empty, Autospeak checks again before offering **Copy Reply** in More Details. It never repeats the keystroke.
 
 For a local visual check, run the following commands with an empty output directory.
 
@@ -80,4 +82,4 @@ swift build
 .build/debug/AutospeakApp --simulate-render /tmp/AutospeakVisualCheck
 ~~~
 
-The separate **--simulate-live** mode reads the active chat and uses canned replies without calling Codex. It can still insert drafts on Tab.
+The separate **--simulate-live** mode reads the active chat and uses canned replies without calling Codex. It can still insert drafts on Tab. In an empty Discord textbox with a suggestion, press Option–R and then Option–Tab once to select the emoji example. Tab should insert one copy and leave More Details closed.

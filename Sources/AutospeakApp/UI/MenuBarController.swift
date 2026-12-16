@@ -77,7 +77,9 @@ struct DraftPresentationTiming {
         guard self.tracker.readLiveSnapshot()?.matchesComposer(self.c.activeSnapshot) == true else { return }
       }
     }
-    let edit = delivery.acceptedKey.map { TextInsertionService(tracker: self.tracker, acceptedKey: $0) }
+    let edit = delivery.acceptedKey.map {
+      TextInsertionService(tracker: self.tracker, acceptedKey: $0, editor: self.c.activeApp)
+    }
     await self.c.handleKeyEvent(
       delivery.event,
       expectedToken: delivery.expectedToken,
@@ -427,6 +429,9 @@ struct DraftPresentationTiming {
     if let issue = RuntimeDiagnostics.shared.lastIssue, c.activeSnapshot == nil {
       menu.addItem(withTitle: "Last diagnostic · " + issue, action: nil, keyEquivalent: "")
     }
+    if c.pendingManualCopyReply != nil && !c.isDetailsOpen {
+      menu.addItem(withTitle: "Copy Last Suggestion", action: #selector(copyLastSuggestion), keyEquivalent: "").target = self
+    }
     let continuation = menu.addItem(withTitle: "Continue While Typing", action: #selector(toggleContinuation), keyEquivalent: "")
     continuation.target = self
     continuation.state = c.config.conversation.continueWhileTyping ? .on : .off
@@ -465,6 +470,12 @@ struct DraftPresentationTiming {
 
   @objc func showDetails() { Task { await c.handleKeyEvent(.keyD(modifiers: .option)) } }
   @objc func refresh() { Task { await c.handleKeyEvent(.keyR(modifiers: .option)) } }
+
+  @objc func copyLastSuggestion() {
+    guard let text = c.pendingManualCopyReply else { return }
+    NSPasteboard.general.clearContents()
+    if NSPasteboard.general.setString(text, forType: .string) { c.clearPendingManualCopy() }
+  }
 
   @objc func clear() {
     localBackend?.unload()

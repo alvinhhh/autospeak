@@ -269,6 +269,83 @@ final class KeyboardInterceptorTests: XCTestCase {
     XCTAssertNil(cancelled.waitForText())
   }
 
+  @MainActor func testDiscordReadbackDistinguishesReformattedEmojiFromAnEmptyEditor() async throws {
+    let gate = AcceptedKeyText(processID: 42)
+    let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true))
+    event.flags = []
+    let expected = "that was wild 😭"
+    XCTAssertTrue(gate.authorize(expected, processID: 42))
+    XCTAssertFalse(gate.wasApplied)
+    XCTAssertTrue(gate.applyIfApproved(to: event) { true })
+    XCTAssertTrue(gate.wasApplied)
+    XCTAssertFalse(gate.applyIfApproved(to: event) { true })
+    let empty = "\u{feff}\n"
+    let discord = "that was wild \n\n:sob:\n\u{feff}\n\u{feff}\n"
+    for (samples, expectedResult, checks) in [
+      ([expected], InsertionResult.verified, 1),
+      ([expected + "\n"], .verified, 1),
+      ([empty, "", expected], .verified, 3),
+      ([discord], .editorChanged, 1),
+      ([empty, discord], .editorChanged, 2),
+      (["other text"], .editorChanged, 1),
+      (["", empty, "\u{200b}\n"], .failed, 3)
+    ] {
+      var reads = 0
+      let result = await TextInsertionService.checkDiscordEdit(
+        expected: expected, draft: nil, key: gate, delays: [.zero, .zero, .zero]
+      ) {
+        defer { reads += 1 }
+        return samples.indices.contains(reads) ? samples[reads] : nil
+      }
+      XCTAssertEqual(result, expectedResult)
+      XCTAssertEqual(reads, checks)
+    }
+    let unchanged = await TextInsertionService.checkDiscordEdit(
+      expected: expected, draft: "that", key: gate, delays: [.zero, .zero]
+    ) { "that\n" }
+    XCTAssertEqual(unchanged, .failed)
+    var checks = 0
+    let lost = await TextInsertionService.checkDiscordEdit(
+      expected: expected, draft: nil, key: gate, delays: [.zero, .zero]
+    ) {
+      checks += 1
+      return checks == 1 ? nil : expected
+    }
+    XCTAssertEqual(lost, .failed)
+    XCTAssertEqual(checks, 1)
+  }
+
+  @MainActor func testDiscordCannotAttributeAnEditToAnUnappliedKey() async throws {
+    for code: CGKeyCode in [48, 51] {
+      let gate = AcceptedKeyText(processID: 42)
+      let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
+      event.flags = []
+      XCTAssertTrue(gate.authorize("sample", processID: 42))
+      XCTAssertFalse(gate.applyIfApproved(to: event) { code != 48 })
+      XCTAssertFalse(gate.wasApplied)
+      let result = await TextInsertionService.checkDiscordEdit(
+        expected: "sample", draft: nil, key: gate, delays: [.zero]
+      ) {
+        XCTFail("Readback must wait for the accepting event")
+        return "sample"
+      }
+      XCTAssertEqual(result, .failed)
+    }
+  }
+
+  func testCancellingDuringTheFinalTargetCheckCannotApplyText() throws {
+    let gate = AcceptedKeyText(processID: 42)
+    let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true))
+    event.flags = []
+    XCTAssertTrue(gate.authorize("sample", processID: 42))
+    XCTAssertFalse(gate.applyIfApproved(to: event) {
+      gate.cancel()
+      return true
+    })
+    XCTAssertFalse(gate.wasApplied)
+    XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), 48)
+  }
+
   func testAcceptingEventPreservesTheExactTextIncludingEmojiAndBoundarySpaces() throws {
     for value in ["test", " ok", "here 👩‍💻", " mañana!", "日本語", String(repeating: "a", count: 140)] {
       let key = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true))

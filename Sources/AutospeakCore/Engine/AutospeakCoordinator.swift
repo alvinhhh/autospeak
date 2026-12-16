@@ -36,7 +36,7 @@ import Foundation
     @Published public private(set) var memoryClearEpoch: UInt64 = 0
     /// Preserves the exact truncated reply the user pressed Tab on so Details displays it cleanly.
     @Published public private(set) var previewedTruncatedSuggestion: ReplySuggestion?
-    /// Preserves a reply whose element-bound AX insertion was unsupported by the app so the user can Copy it from Details.
+    /// Keep the displayed text available for an explicit copy when exact readback is unavailable.
     @Published public private(set) var pendingManualCopyReply: String?
 
     /// Optional live focus revalidator checked before capture, after capture, and before display/insertion.
@@ -903,7 +903,23 @@ import Foundation
         guard snapshot.canSuggestInline, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         // Preserve the exact displayed text if this editor does not confirm the edit.
         isGhostVisible = false
-        let ok = await edit.insertText(text, into: snapshot)
+        let result = await edit.insertAndCheck(text, into: snapshot)
+        if result == .editorChanged, activeApp == .discord, usesEditorInput {
+            guard let current = activeSnapshot, current.matchesFocusTarget(snapshot, allowInputReflow: true) else { return false }
+            if let focusRevalidator {
+                guard let live = focusRevalidator(), !live.isEmpty,
+                      case .allow(.discord) = privacy.evaluate(snapshot: live, config: config),
+                      live.matchesFocusTarget(snapshot, allowInputReflow: true) else { return false }
+                // Readback can beat the editor's value-change notification.
+                // Bind recovery to the edited field so that notification doesn't clear it.
+                if !live.matchesComposer(current) { await handleFocusUpdate(live) }
+            }
+            // Do not cover a populated composer or encourage a duplicate paste.
+            dismiss()
+            pendingManualCopyReply = text
+            return false
+        }
+        let ok = result == .verified
         guard activeSnapshot?.focusToken == snapshot.focusToken,
               matchesLiveFocus(snapshot, requireInlineTarget: false)
         else { return ok }

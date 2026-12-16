@@ -328,12 +328,13 @@ func handleKeyboardEvent(
     await state.deliver(delivery)
   }
   if let acceptedKey {
-    guard let text = acceptedKey.waitForText(), !IsSecureEventInputEnabled(),
-          state.locked.withLock({ snapshot in
-            snapshot.machine.isAllowedContext && snapshot.pointerCheck == nil && snapshot.usesEditorInput &&
-              snapshot.expectedPID == acceptedKey.processID && snapshot.frontmostPID == acceptedKey.processID
-          }),
-          AcceptedKeyText.apply(text, to: event) else {
+    let applied = acceptedKey.applyIfApproved(to: event) {
+      !IsSecureEventInputEnabled() && state.locked.withLock { snapshot in
+        snapshot.machine.isAllowedContext && snapshot.pointerCheck == nil && snapshot.usesEditorInput &&
+          snapshot.expectedPID == acceptedKey.processID && snapshot.frontmostPID == acceptedKey.processID
+      }
+    }
+    guard applied else {
       RuntimeDiagnostics.record("Shortcut", "Edit expired or focus changed before insertion")
       return nil
     }

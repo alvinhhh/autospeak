@@ -2,6 +2,20 @@ import os
 import XCTest
 @testable import AutospeakCore
 
+@MainActor private final class FormattedEditor: TextInserting {
+    var edits: [String] = []
+    var didEdit: (() async -> Void)?
+    func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
+        XCTFail("The same key must never be replayed")
+        return false
+    }
+    func insertAndCheck(_ text: String, into snapshot: FocusedComposerSnapshot) async -> InsertionResult {
+        edits.append(text)
+        await didEdit?()
+        return .editorChanged
+    }
+}
+
 @MainActor private final class ChatFixture: SuggestionBackend, WindowContextCapturing, TextInserting {
     var requests: [SuggestionRequest] = []
     var inserts: [String] = []
@@ -1229,6 +1243,65 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         await coordinator.pollCaptureIfNeeded()
         XCTAssertEqual(chat.requests.count, 2)
         XCTAssertNotNil(coordinator.activeDisplayedToken)
+    }
+
+    @MainActor func testDiscordEmojiReadbackKeepsDetailsClosedBeforeOrAfterFocusNotification() async throws {
+        for notified in [true, false] {
+            let chat = ChatFixture(), edit = FormattedEditor()
+            chat.modelReply = "that was wild 😭"
+            chat.page = .init(messages: [.init("the dog stole my sandwich", author: .other)])
+            let c = AutospeakCoordinator(config: .init(debounceSeconds: 0), backend: chat, capturer: chat, inserter: chat)
+            let token = UUID()
+            let app = "com.hnc.Discord", url = "https://discord.com/channels/1/2"
+            let empty = composerFixture(app, focusToken: token, url: url)
+            let filled = composerFixture(app, focusToken: token, url: url, empty: false)
+            var live = empty
+            c.focusRevalidator = { live }
+            await c.handleFocusUpdate(empty)
+            await c.pollCaptureIfNeeded()
+            let reply = try XCTUnwrap(c.activeDisplayedToken)
+            edit.didEdit = {
+                live = filled
+                if notified { await c.handleFocusUpdate(filled) }
+            }
+            await c.handleKeyEvent(.tab(modifiers: []), expectedToken: reply, via: edit)
+            await c.handleFocusUpdate(filled)
+            XCTAssertFalse(c.isDetailsOpen)
+            XCTAssertNil(c.activeGhostText)
+            XCTAssertNil(c.lastErrorMessage)
+            XCTAssertEqual(c.pendingManualCopyReply, reply.text)
+            XCTAssertEqual(c.status, .watching(.discord))
+            let duplicate = await c.acceptDisplayedSuggestion(reply, via: edit)
+            XCTAssertFalse(duplicate)
+            XCTAssertEqual(edit.edits, [reply.text])
+            XCTAssertTrue(chat.inserts.isEmpty)
+            XCTAssertEqual(chat.requests.count, 1)
+            await c.handleFocusUpdate(composerFixture(app, url: "https://discord.com/channels/1/3"))
+            XCTAssertNil(c.pendingManualCopyReply)
+        }
+    }
+
+    @MainActor func testDiscordCopyRecoveryRequiresTheSameComposerAndStillHandlesRealFailures() async throws {
+        for changed in [true, false] {
+            let chat = ChatFixture(), edit = FormattedEditor()
+            let c = AutospeakCoordinator(config: .init(debounceSeconds: 0), backend: chat, capturer: chat, inserter: chat)
+            var live = composerFixture("com.hnc.Discord", url: "https://discord.com/channels/1/2")
+            c.focusRevalidator = { live }
+            await c.handleFocusUpdate(live)
+            await c.pollCaptureIfNeeded()
+            let token = try XCTUnwrap(c.activeDisplayedToken)
+            if changed {
+                edit.didEdit = { live = composerFixture("com.hnc.Discord", url: "https://discord.com/channels/1/3", empty: false) }
+                await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token, via: edit)
+                XCTAssertFalse(c.isDetailsOpen)
+                XCTAssertNil(c.pendingManualCopyReply)
+            } else {
+                chat.shouldFailNextInsert = true
+                await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
+                XCTAssertTrue(c.isDetailsOpen)
+                XCTAssertEqual(c.pendingManualCopyReply, token.text)
+            }
+        }
     }
 
     @MainActor func testFailedInsertionAfterFocusLossDoesNotExposeCopyPanel() async {

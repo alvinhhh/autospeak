@@ -10,7 +10,7 @@ final class AcceptedKeyText: Sendable {
   let processID: Int32
   private let deadline: DispatchTime
   private let ready = DispatchSemaphore(value: 0)
-  private enum State: Sendable { case waiting, verified(String), finished }
+  private enum State: Sendable { case waiting, verified(String), applying, finished, applied }
   private let state = OSAllocatedUnfairLock<State>(initialState: .waiting)
 
   init(processID: Int32, budget: DispatchTimeInterval = .milliseconds(230)) {
@@ -34,17 +34,45 @@ final class AcceptedKeyText: Sendable {
   }
 
   func cancel() {
-    state.withLock { $0 = .finished }
+    state.withLock { state in
+      if case .applied = state { return }
+      state = .finished
+    }
     ready.signal()
+  }
+
+  /// Authorization alone doesn't mean the callback was able to return the edit.
+  var wasApplied: Bool {
+    state.withLock { if case .applied = $0 { return true }; return false }
+  }
+
+  func applyIfApproved(to event: CGEvent, stillCurrent: () -> Bool) -> Bool {
+    guard let text = waitForText() else { return false }
+    let current = stillCurrent()
+    // This synchronous critical section keeps the CGEvent on the callback thread.
+    return state.withLockUnchecked { state in
+      guard case .applying = state else { return false }
+      let applied = current && DispatchTime.now() < deadline && Self.apply(text, to: event)
+      state = applied ? .applied : .finished
+      return applied
+    }
   }
 
   /// The callback holds no other locks while the user-initiated edit is being checked.
   func waitForText() -> String? {
-    guard state.withLock({ if case .finished = $0 { return false }; return true }) else { return nil }
+    guard state.withLock({ state in
+      switch state {
+      case .applying, .finished, .applied: return false
+      case .waiting, .verified: return true
+      }
+    }) else { return nil }
     let result = ready.wait(timeout: deadline)
     return state.withLock { state in
-      defer { state = .finished }
-      guard result == .success, DispatchTime.now() < deadline, case .verified(let value) = state else { return nil }
+      guard result == .success, DispatchTime.now() < deadline, case .verified(let value) = state else {
+        state = .finished
+        return nil
+      }
+      state = .applying
       return value
     }
   }

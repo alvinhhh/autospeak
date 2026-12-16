@@ -40,6 +40,9 @@ public final class MockSuggestionBackend: SuggestionBackend, Sendable {
         let count = request.mode == .ambientGhost ? 3 : request.mode == .moreDetails ? 5 : 4
         if let draft = request.draftPrefix {
             replies = ["if that works", "later today", "when you have time", "tomorrow", "after that"].map { draft + " " + $0 }
+        } else if request.app == .discord, request.mode == .ambientGhost {
+            // Keep both a plain and an emoji edit available in the live simulation.
+            replies[1] = "that was wild 😭"
         }
         return SuggestionBundle(suggestions: replies.prefix(count).enumerated().map { ReplySuggestion(id: id($0.offset), text: $0.element, tone: "casual") }, topicSummary: summary, terms: glossary.enumerated().compactMap {
             words.contains($0.element.0) ? TermExplanation(id: id(10 + $0.offset), term: $0.element.0, explanation: $0.element.1) : nil
