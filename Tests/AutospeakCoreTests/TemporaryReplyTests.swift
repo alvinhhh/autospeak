@@ -256,6 +256,51 @@ final class TemporaryReplyTests: XCTestCase {
         }
     }
 
+    @MainActor func testManualReplyRecoversWithoutTurningAutomaticRequestsOn() async throws {
+        for changed in [false, true] {
+            let chat = ActiveChat()
+            let c = chat.coordinator(enabled: false)
+            c.config.conversation.automaticSuggestions = false
+            await c.handleFocusUpdate(chat.current)
+            XCTAssertFalse(c.needsInlineCheck)
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            let prior = try XCTUnwrap(c.activeDisplayedToken)
+            c.interruptVisibleEditor()
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertTrue(c.needsInlineCheck)
+            if changed { chat.messages.append(.init("Something new", author: .other, id: "2")) }
+            chat.current = composerFixture()
+            await c.handleFocusUpdate(chat.current)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, changed ? nil : prior.text)
+            XCTAssertNotEqual(c.activeDisplayedToken, prior)
+            XCTAssertEqual(c.needsInlineCheck, !changed)
+            if !changed { await c.handleKeyEvent(.escape) }
+            await c.pollCaptureIfNeeded()
+            XCTAssertFalse(c.needsInlineCheck)
+            XCTAssertEqual(chat.primary.calls, 1)
+        }
+    }
+
+    @MainActor func testCLIRefreshCanShowAPreviewWhenTheDefaultRouteIsLocal() async throws {
+        let chat = ActiveChat()
+        let c = chat.coordinator()
+        c.config.usesLocalModel = true
+        c.config.refreshWithCodex = true
+        c.config.provider = .claude
+        let task = await chat.start(c, force: true)
+        defer { chat.primary.finish() }
+        try await chat.waitFor { c.activeGhostText == "preview" && chat.primary.wait != nil }
+        chat.primary.finish()
+        await task.value
+        XCTAssertEqual(c.activeGhostText, "primary")
+        XCTAssertEqual(chat.primary.calls, 1)
+        XCTAssertEqual(chat.local.calls, 1)
+        await c.handleKeyEvent(.keyD(modifiers: .option))
+        XCTAssertEqual(chat.primary.calls, 2)
+        XCTAssertEqual(chat.local.calls, 1)
+    }
+
     @MainActor func testBriefFocusGapNeedsFreshIdenticalVerifiedPageWithNewTabToken() async throws {
         for event in ["same", "edited", "new ID", "switched", "ineligible", "timeout", "different window", "sent"] {
             let chat = ActiveChat()

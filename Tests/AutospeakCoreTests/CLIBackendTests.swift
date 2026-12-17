@@ -86,6 +86,13 @@ import XCTest
                 let policy = try String(contentsOf: dir.appendingPathComponent("text-only.toml"), encoding: .utf8)
                 XCTAssertTrue(policy.contains("decision = \"deny\""))
                 XCTAssertTrue(policy.contains("toolName = \"*\""))
+            case .copilot:
+                XCTAssertFalse(text.contains("@"))
+                for flag in ["--silent", "--stream=off", "--available-tools=ask_user", "--no-ask-user",
+                             "--disable-builtin-mcps", "--deny-tool=read,write,shell,url,memory",
+                             "--sync-session=off", "--no-auto-update"] {
+                    XCTAssertTrue(command.arguments.contains(flag))
+                }
             case .ollama:
                 XCTAssertFalse(text.contains("picture.jpg"))
                 XCTAssertTrue(command.arguments.contains("--hidethinking"))

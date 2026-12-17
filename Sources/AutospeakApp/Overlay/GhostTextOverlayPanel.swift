@@ -60,7 +60,7 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
     // A fresh capture may differ only in the blinking caret. For a solid
     // mask or a draft the plan completely specifies the output pixels.
     let usesGlass = plan.strategy == .verticalGradientClone && !plan.maskRectLocal.isEmpty
-    let same = panel.isVisible && shown?.plan == plan && shown?.text == text
+    let same = isPresented && shown?.plan == plan && shown?.text == text
     if same, let shown, !usesGlass || reference != nil {
       return shown.result
     }

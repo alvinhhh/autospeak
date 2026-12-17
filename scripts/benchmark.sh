@@ -34,13 +34,14 @@ if [[ "$*" == "--local" || "$*" == "--local --check" || "$*" == "--local --growt
   "$scratch/local" "$bundle" "$@"
   exit 0
 fi
-if [[ "$*" == "--panel" || "$*" == "--panel-serial" || "$*" == "--panel --local" || "$*" == "--panel --local --check" ]]; then
+if [[ "$*" == "--panel" || "$*" == "--panel-serial" || "$*" == "--panel --local" || "$*" == "--panel --local --check" ||
+      "$*" == "--panel --preview" || "$*" == "--panel --preview --check" ]]; then
   swiftc -Osize -whole-module-optimization -swift-version 6 -parse-as-library \
     -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
     Sources/AutospeakApp/Overlay/GhostTextOverlayPanel.swift \
     Sources/AutospeakApp/Simulation/VisualSimulationHarness.swift \
     Benchmarks/Panel.swift -o "$scratch/panel"
-  if [[ " $* " == *" --local "* ]]; then
+  if [[ " $* " == *" --local "* || " $* " == *" --preview "* ]]; then
     bundle="$PWD/dist/Autospeak.app"
     codesign --verify --deep --strict "$bundle"
     "$scratch/panel" "$@" "$bundle"

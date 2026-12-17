@@ -235,7 +235,16 @@ import Carbon
   }
 
   func readLiveSnapshot() -> FocusedComposerSnapshot? {
-    read()?.0
+    denied = false
+    if let live = read() { return live.0 }
+    // A transient AX read can also occur between tracker notifications.
+    // Retry once, synchronously, only within the same verified foreground
+    // process. Never substitute the last snapshot for a failed read.
+    guard !denied, let previous, previous.isEmpty, let activeElement,
+          previous.processID > 0, previous.processID == NSWorkspace.shared.frontmostApplication?.processIdentifier,
+          let (fresh, field, _, _) = read(), CFEqual(field, activeElement),
+          fresh.matchesComposer(previous) else { return nil }
+    return fresh
   }
 
   nonisolated static func attr(_ element: AXUIElement, _ key: String) -> CFTypeRef? {

@@ -2,13 +2,14 @@ import Foundation
 
 /// The CLI also serves Details when inline replies use the bundled model.
 public enum ReplyProvider: String, CaseIterable, Codable, Sendable {
-    case codex, claude, gemini, ollama, lmStudio, llm
+    case codex, claude, gemini, copilot, ollama, lmStudio, llm
 
     public var title: String {
         switch self {
         case .codex: "Codex"
         case .claude: "Claude Code"
         case .gemini: "Gemini CLI"
+        case .copilot: "GitHub Copilot"
         case .ollama: "Ollama"
         case .lmStudio: "LM Studio"
         case .llm: "LLM"
@@ -21,6 +22,7 @@ public enum ReplyProvider: String, CaseIterable, Codable, Sendable {
         case .codex: "Codex default"
         case .claude: "Default, sonnet or opus"
         case .gemini: "Gemini default"
+        case .copilot: "Copilot default or auto"
         case .ollama: "Model from ollama list"
         case .lmStudio: "Model from lms ls"
         case .llm: "Model from llm models"

@@ -230,7 +230,8 @@ struct ModelSettings: View {
       if c.config.usesLocalModel {
         Divider()
         SettingSwitch("Use \(providerName) for ⌥R", value: $c.config.refreshWithCodex)
-      } else {
+      }
+      if !c.config.refreshesOnDevice {
         Divider()
         SettingSwitch("Temporary local replies",
                       !canUseLocal ? "Requires the on-device model." : "Show an on-device suggestion while \(providerName) responds. Selecting it keeps that reply.",
@@ -242,7 +243,7 @@ struct ModelSettings: View {
 
   private var device: some View {
     SettingsCard("On-device model") {
-      SettingRow("LiquidAI \(LocalModel.name)", session.local == .unsupported ? "Requires the Apple silicon app." : nil) {
+      SettingRow("LiquidAI \(LocalModel.name)", session.local == .unsupported ? "Requires the bundled on-device helper." : nil) {
         switch session.local {
         case .unsupported: EmptyView()
         case .ready:

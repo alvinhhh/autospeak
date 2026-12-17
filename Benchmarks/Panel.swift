@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import AutospeakCore
 
 // Use the actual nonactivating panel with a fictional editor outside every
@@ -66,7 +67,8 @@ import AutospeakCore
         let display = DisplayDescriptor(id: 1, appKitFrame: CGRect(x: origin, y: 0, width: 2000, height: 1100),
                                         scaleFactor: 2, isPrimary: true)
         let box = CGRect(x: origin + 270, y: 820, width: 640, height: 52)
-        let modelTest = CommandLine.arguments.contains("--local")
+        let temporary = CommandLine.arguments.contains("--preview")
+        let modelTest = CommandLine.arguments.contains("--local") || temporary
         var config = AutospeakConfig()
         config.conversation.continueWhileTyping = true
         var local: LocalSuggestionBackend?
@@ -74,9 +76,11 @@ import AutospeakCore
             guard let path = CommandLine.arguments.last, let bundle = Bundle(path: path), LocalModel.installed else {
                 throw AutospeakError.invalidGeometry("Build the app and install the on-device model first")
             }
-            config.usesLocalModel = true
+            config.usesLocalModel = !temporary
+            config.temporaryLocalReplies = temporary
             config.conversation.instantSuggestions = false
-            config.conversation.prepareRecentReplies = true
+            config.conversation.prepareRecentReplies = !temporary
+            if temporary { config.debounceSeconds = 0 }
             local = LocalSuggestionBackend(config: config, application: bundle)
         }
         defer { local?.unload() }
@@ -85,7 +89,10 @@ import AutospeakCore
                                  (.instagram, "com.google.Chrome", "Message...")] {
             let fixture = try Editor(app, label: label, target: modelTest
                 ? "What should I add to a grilled cheese sandwich?" : "want to grab lunch?")
-            let c = AutospeakCoordinator(config: config, backend: MockSuggestionBackend(), localBackend: local,
+            let backend = temporary ? MockSuggestionBackend(simulatedDelayNanoseconds: 3_000_000_000) { _ in
+                .init(suggestions: [.init(text: "i’d add some pickles", tone: "")])
+            } : MockSuggestionBackend()
+            let c = AutospeakCoordinator(config: config, backend: backend, localBackend: local,
                                          capturer: fixture, inserter: fixture)
             let focus = UUID()
             var panel: GhostTextOverlayPanel?
@@ -111,6 +118,11 @@ import AutospeakCore
                     draft: draft, placeholderValue: label, processID: 42)
                 let start = DispatchTime.now().uptimeNanoseconds
                 await c.handleFocusUpdate(snapshot)
+                if temporary {
+                    if c.shouldPrewarmLocalModel { local?.prewarm() }
+                    try await checkPreview(c, editor: fixture, app: app, display: display, start: start)
+                    break
+                }
                 await c.pollCaptureIfNeeded()
                 guard modelTest ? c.activeGhostText != nil : c.activeGhostText == expected,
                       c.requestCount == 0, fixture.captures == (modelTest ? i + 1 : 1) else {
@@ -154,10 +166,16 @@ import AutospeakCore
                           panel.isPresented, !window.isKeyWindow, c.activeDisplayedToken == token else {
                         throw AutospeakError.invalidGeometry("Unable to restore an externally hidden panel")
                     }
+                    view.image = nil
+                    guard !panel.isPresented, panel.show(c, displays: [display]) == .rendered(wasTruncated: false),
+                          panel.isPresented, c.activeDisplayedToken == token else {
+                        throw AutospeakError.invalidGeometry("Unable to redraw a lost overlay image")
+                    }
                 }
                 panel.hide()
                 guard !window.isVisible else { throw AutospeakError.invalidGeometry("Panel stayed visible") }
             }
+            if temporary { c.clearMemory(); continue }
             guard let token = c.activeDisplayedToken else { throw AutospeakError.invalidGeometry("Missing reply") }
             await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
             guard fixture.inserted == [token.text] else { throw AutospeakError.invalidGeometry("Unexpected draft edit") }
@@ -191,6 +209,49 @@ import AutospeakCore
             ]
             print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
             c.clearMemory()
+        }
+    }
+
+    static func checkPreview(_ c: AutospeakCoordinator, editor: Editor, app: SupportedChatApp,
+                             display: DisplayDescriptor, start: UInt64) async throws {
+        let panel = GhostTextOverlayPanel()
+        defer { panel.hide() }
+        let (events, continuation) = AsyncStream<Void>.makeStream()
+        let subscription = c.$isGhostVisible.sink { if $0 { continuation.yield(()) } }
+        defer { subscription.cancel() }
+        let request = Task {
+            await c.pollCaptureIfNeeded()
+            continuation.finish()
+        }
+        defer { request.cancel() }
+        var first = events.makeAsyncIterator()
+        guard await first.next() != nil, let initial = c.activeDisplayedToken, c.showingTemporaryReply,
+              c.isGenerating, case .rendered = panel.show(c, displays: [display]) else {
+            throw AutospeakError.invalidGeometry("Expected a local preview before the delayed response. Check power and thermal state.")
+        }
+        let preview = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        await request.value
+        guard panel.isPresented, !c.showingTemporaryReply, !c.isBusy, let final = c.activeDisplayedToken,
+              final != initial, final.text == "i’d add some pickles", c.requestCount == 1,
+              c.localModelRequestCount == 1, c.preparedReplyCount == 0,
+              case .rendered(wasTruncated: false) = panel.show(c, displays: [display]) else {
+            throw AutospeakError.invalidGeometry("Expected one replacement and no hidden interval")
+        }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        await c.pollCaptureIfNeeded()
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: initial)
+        guard editor.inserted.isEmpty, c.activeDisplayedToken == final else {
+            throw AutospeakError.invalidGeometry("A superseded preview was still usable")
+        }
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: final)
+        guard editor.inserted == [final.text] else { throw AutospeakError.invalidGeometry("Wrong draft after replacement") }
+        let result: [String: Any] = [
+            "scenario": "preview/" + app.rawValue, "simulatedReadMS": 50, "simulatedCLIMS": 3000,
+            "previewMS": preview, "finalMS": elapsed, "actualCLICalls": 0, "insertions": editor.inserted.count
+        ]
+        print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+        if CommandLine.arguments.contains("--check"), preview >= (app == .discord ? 2800 : 1500) {
+            throw AutospeakError.invalidGeometry("Slow temporary reply")
         }
     }
 }

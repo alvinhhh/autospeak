@@ -250,7 +250,7 @@ struct DraftPresentationTiming {
     }
     tracker.onTranscriptChange = { [weak self] in
       guard let self, let snapshot = self.latest, snapshot.canSuggestInline, !self.c.isDetailsOpen,
-            self.c.config.conversation.automaticSuggestions || self.c.isGhostVisible else { return }
+            self.c.needsInlineCheck else { return }
       Task { [weak self] in
         guard let self, self.latest == snapshot else { return }
         if self.c.isGenerating { await self.c.checkIncomingWhileGenerating() }
@@ -341,7 +341,7 @@ struct DraftPresentationTiming {
 
   private func poll(incomingHint: Bool = false) async {
     guard let snapshot = latest, snapshot.canSuggestInline, !c.isBusy,
-          c.config.conversation.automaticSuggestions || c.isGhostVisible, !c.isDetailsOpen else { return }
+          c.needsInlineCheck, !c.isDetailsOpen else { return }
     pollNumber &+= 1
     let started = pollNumber
     nextPoll = .distantFuture
@@ -364,7 +364,7 @@ struct DraftPresentationTiming {
     let waitingOnPermission = permissionState.contains(false)
     guard waitingOnPermission || (tracking && latest != nil) else { return }
     let canPoll = latest?.canSuggestInline == true && !c.isBusy && !c.isDetailsOpen &&
-      (c.config.conversation.automaticSuggestions || c.isGhostVisible)
+      c.needsInlineCheck
     let delay = canPoll ? min(1.5, max(0.01, nextPoll.timeIntervalSinceNow)) : 1.5
     timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated { self?.tick() }
@@ -524,7 +524,7 @@ struct DraftPresentationTiming {
     action("Continue While Typing", #selector(toggleContinuation), checked: c.config.conversation.continueWhileTyping)
     if localBackend != nil, LocalModel.supported, LocalModel.installed {
       action("On-Device Replies", #selector(toggleLocal), checked: c.config.usesLocalModel)
-      if !c.config.usesLocalModel {
+      if !c.config.refreshesOnDevice {
         action("Temporary Local Replies", #selector(toggleTemporary), checked: c.config.temporaryLocalReplies)
       }
     }

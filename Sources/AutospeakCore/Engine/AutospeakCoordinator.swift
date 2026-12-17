@@ -49,6 +49,9 @@ import Foundation
     private var verifyingKnownPage = false
     public var isCheckingPage: Bool { isCapturing || verifyingKnownPage }
     public var isBusy: Bool { isCheckingPage || isGenerating || isInserting }
+    public var needsInlineCheck: Bool {
+        config.conversation.automaticSuggestions || isGhostVisible || interruptedReply != nil
+    }
     public private(set) var showingTemporaryReply = false
     private var previewTask: Task<Void, Never>?
     private var canUseDisplayedReplies: Bool {
@@ -270,7 +273,7 @@ import Foundation
     /// requests and history immediately. The tracker keeps the old element
     /// for at most one second and discards this reply on any other target.
     public func interruptVisibleEditor() {
-        guard config.conversation.automaticSuggestions, !isDetailsOpen, isGhostVisible,
+        guard !isDetailsOpen, isGhostVisible,
               !isGenerating, let snapshot = activeSnapshot, let bundle = currentBundle,
               bundleGenerationID == currentGenerationID, bundleTranscriptFingerprint == history.textFingerprint,
               let ticket = ticket(for: snapshot, restoringEditor: true),
@@ -533,7 +536,7 @@ import Foundation
     }
 
     public func pollCaptureIfNeeded(incomingHint: Bool = false) async {
-        guard config.conversation.automaticSuggestions || isGhostVisible, !isBusy, !isDetailsOpen else { return }
+        guard needsInlineCheck, !isBusy, !isDetailsOpen else { return }
         let now = clock()
         if let expiry = typingCandidates?.expires, expiry < now { typingCandidates = nil }
         if let expiry = emptyAppearance?.expires, expiry < now { emptyAppearance = nil }
@@ -933,7 +936,7 @@ import Foundation
             }
             isGenerating = true
             status = .generating(app)
-            if !onDevice, requireInlineTarget, !config.usesLocalModel, config.temporaryLocalReplies {
+            if !onDevice, requireInlineTarget, config.temporaryLocalReplies {
                 startLocalPreview(request, snapshot: snapshot, fingerprint: normalizedFingerprint)
             }
             let generated: SuggestionBundle

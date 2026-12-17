@@ -63,6 +63,15 @@ struct TextInvocation {
                          "--allowed-mcp-server-names", "autospeak-no-servers", "--prompt", "Return the requested JSON only."] + modelFlags
             // Gemini expands at-file references before its model sees the text.
             text = text.replacingOccurrences(of: "@", with: #"\u0040"#)
+        case .copilot:
+            // Piped input selects noninteractive mode. Limit the catalog to
+            // the question tool, then disable that tool for this invocation.
+            arguments = ["--silent", "--stream=off", "--no-color", "--output-format=text",
+                         "--available-tools=ask_user", "--no-ask-user", "--disable-builtin-mcps",
+                         "--deny-tool=read,write,shell,url,memory", "--no-custom-instructions",
+                         "--disable-client-telemetry", "--sync-session=off", "--log-level=none",
+                         "--no-auto-update"] + modelFlags
+            text = text.replacingOccurrences(of: "@", with: #"\u0040"#)
         case .ollama:
             guard let model else { throw CLIError.chooseModel(provider) }
             arguments = ["run", model, "--format", "json", "--hidethinking", "--nowordwrap"]
