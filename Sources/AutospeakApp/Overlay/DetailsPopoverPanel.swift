@@ -3,21 +3,36 @@ import AutospeakCore
 import SwiftUI
 
 @MainActor final class DetailsPopoverPanel {
-  let panel = NSPanel(
-    contentRect: CGRect(x: 0, y: 0, width: 410, height: 540),
-    styleMask: [.titled, .nonactivatingPanel, .utilityWindow], backing: .buffered, defer: false)
+  let panel: NSPanel
+  private var lastWindow: CGRect?
 
   init(_ c: AutospeakCoordinator) {
-    panel.title = "More Details (⌥D)"
+    panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 448, height: 568),
+                    styleMask: [.titled, .nonactivatingPanel, .fullSizeContentView, .resizable],
+                    backing: .buffered, defer: false)
+    panel.title = "More Details"
+    panel.titleVisibility = .hidden
+    panel.titlebarAppearsTransparent = true
+    panel.isMovableByWindowBackground = true
     panel.level = .floating
     panel.becomesKeyOnlyIfNeeded = true
     panel.hidesOnDeactivate = false
     panel.isReleasedWhenClosed = false
-    panel.contentView = NSHostingView(rootView: DetailsView(c: c))
+    panel.host(DetailsView(c: c), minimum: CGSize(width: 368, height: 350))
+  }
+
+  static func placement(beside frame: CGRect, visible: CGRect, size: CGSize) -> CGRect {
+    let width = min(size.width, visible.width)
+    let height = min(size.height, visible.height)
+    let right = frame.maxX + 8
+    let left = frame.minX - 8 - width
+    let x = right + width <= visible.maxX ? right : (left >= visible.minX ? left : visible.maxX - width)
+    let y = min(visible.maxY, max(frame.maxY, visible.minY + height)) - height
+    return CGRect(x: max(visible.minX, x), y: y, width: width, height: height)
   }
 
   func show(at window: CGRect) {
-    guard let primary = NSScreen.screens.first else { return }
+    guard !panel.isVisible || lastWindow != window, let primary = NSScreen.screens.first else { return }
     let frame = CoordinateConverter.axToAppKit(rect: window, primaryHeight: primary.frame.height)
     var bestScreen = primary
     var bestArea: CGFloat = 0
@@ -31,13 +46,8 @@ import SwiftUI
         }
       }
     }
-    panel.setFrameTopLeftPoint(
-      CGPoint(
-        x: min(
-          max(frame.maxX, bestScreen.visibleFrame.minX), bestScreen.visibleFrame.maxX - panel.frame.width),
-        y: min(
-          max(frame.maxY, bestScreen.visibleFrame.minY + panel.frame.height), bestScreen.visibleFrame.maxY))
-    )
+    lastWindow = window
+    panel.setFrame(Self.placement(beside: frame, visible: bestScreen.visibleFrame, size: panel.frame.size), display: true)
     panel.orderFrontRegardless()
   }
 }
@@ -45,154 +55,227 @@ import SwiftUI
 private struct DetailsView: View {
   @ObservedObject var c: AutospeakCoordinator
   @State private var prompt = ""
+  @State private var copied: String?
+  @State private var confirmation: Task<Void, Never>?
+  private var provider: String { c.config.provider.title }
+  private var canAsk: Bool { !c.isBusy && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+  private var app: String { c.activeApp == .messages ? "Messages" : c.activeApp?.displayName ?? "Chat" }
 
-  var body: some View {
-    VStack(alignment: .leading) {
-      HStack {
-        Label(c.activeApp == .messages ? "Messages" : c.activeApp?.displayName ?? "Chat", systemImage: "text.bubble")
-        Spacer()
-        if c.config.refreshesOnDevice {
-          Button("Refresh inline on this Mac", systemImage: "arrow.clockwise") {
-            Task { await c.handleKeyEvent(.keyR(modifiers: .option)) }
-          }
-          .labelStyle(.iconOnly)
-          .keyboardShortcut("r", modifiers: .option)
-          .disabled(c.activeSnapshot?.canSuggestInline != true)
-          .help("Refresh the inline suggestion on this Mac (⌥R)")
+  private func copy(_ text: String, key: String) {
+    NSPasteboard.general.clearContents()
+    guard NSPasteboard.general.setString(text, forType: .string) else { return }
+    confirmation?.cancel()
+    copied = key
+    confirmation = Task {
+      do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
+      copied = nil
+    }
+  }
+
+  private func reset() {
+    confirmation?.cancel()
+    confirmation = nil
+    copied = nil
+    prompt = ""
+  }
+
+  private func ask() {
+    guard canAsk else { return }
+    let input = prompt
+    prompt = ""
+    Task { await c.submitSteeringPrompt(input) }
+  }
+
+  private var header: some View {
+    HStack(spacing: 10) {
+      Image(systemName: "text.bubble.fill").font(.system(size: 16))
+        .foregroundStyle(Color.autospeak).frame(width: 32, height: 32)
+        .background(Color.autospeak.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(app).font(.system(size: 15, weight: .semibold)).accessibilityAddTraits(.isHeader)
+        Text("More Details").font(.callout).foregroundStyle(Color.autospeakSecondary)
+      }
+      Spacer(minLength: 0)
+      if c.config.refreshesOnDevice {
+        Button("Refresh inline on this Mac", systemImage: "desktopcomputer") {
+          Task { await c.handleKeyEvent(.keyR(modifiers: .option)) }
         }
-        Button(c.config.usesLocalModel ? "Refresh via Codex" : "Refresh") {
-          Task { await c.refreshDetails() }
-        }
+        .labelStyle(.iconOnly).keyboardShortcut("r", modifiers: .option)
+        .disabled(c.activeSnapshot?.canSuggestInline != true)
+        .help("Refresh inline on this Mac (⌥R)")
+      }
+      Button("Refresh", systemImage: "arrow.clockwise") { Task { await c.refreshDetails() } }
+        .labelStyle(.iconOnly)
+        .disabled(c.isBusy)
         .keyboardShortcut(c.config.refreshesOnDevice ? nil : KeyboardShortcut("r", modifiers: .option))
-        Button("Close") { Task { await c.handleKeyEvent(.keyD(modifiers: .option)) } }
-          .keyboardShortcut("d", modifiers: .option)
-      }
-      if c.isBusy { ProgressView() }
-      ScrollView {
-        VStack(alignment: .leading, spacing: 10) {
-          if let manualCopy = c.pendingManualCopyReply {
-            VStack(alignment: .leading, spacing: 6) {
-              Text("Couldn’t confirm insertion").bold()
-              Text("Check the textbox before pasting.").font(.caption).foregroundStyle(.secondary)
-              Text(manualCopy)
-                .textSelection(.enabled)
-              HStack {
-                Button("Copy Reply") {
-                  NSPasteboard.general.clearContents()
-                  NSPasteboard.general.setString(manualCopy, forType: .string)
-                  c.clearPendingManualCopy()
-                }
-                Button("Dismiss") { c.clearPendingManualCopy() }
-              }
-            }
-            .padding(8)
-            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityLabel("Refresh details with \(provider)")
+        .help("Refresh details with \(provider)" + (c.config.refreshesOnDevice ? "" : " (⌥R)"))
+      Button("Close", systemImage: "xmark") { Task { await c.handleKeyEvent(.keyD(modifiers: .option)) } }
+        .labelStyle(.iconOnly).keyboardShortcut("d", modifiers: .option)
+        .help("Close Details (⌥D)")
+    }
+    .buttonStyle(.bordered)
+    .padding(.horizontal, 17).padding(.vertical, 13)
+  }
+
+  @ViewBuilder private var recovery: some View {
+    if let manual = c.pendingManualCopyReply {
+      SettingsCard("Check the textbox before pasting") {
+        Text(manual).textSelection(.enabled).padding(.vertical, 12)
+        HStack {
+          Button("Copy Reply") {
+            copy(manual, key: "manual")
+            if copied == "manual" { c.clearPendingManualCopy() }
           }
-          if let preview = c.previewedTruncatedSuggestion {
-            VStack(alignment: .leading, spacing: 6) {
-              Text("Full suggestion").bold()
-              Text(preview.text)
-                .textSelection(.enabled)
-              HStack {
-                let previewToken: DisplayedSuggestionToken? = c.activeSnapshot.flatMap { snap in
-                  guard !c.isBusy, snap.canSuggestInline, snap.hasKeyboardFocus, c.bundleGenerationID == c.currentGenerationID else { return nil }
-                  return DisplayedSuggestionToken(
-                    generationID: c.bundleGenerationID,
-                    suggestionID: preview.id,
-                    text: preview.text,
-                    focusToken: snap.focusToken
-                  )
-                }
-                if c.usesEditorInput {
-                  if previewToken != nil, c.selectedSuggestionIndex < 5 {
-                    Text("Press \(c.selectedSuggestionIndex + 1) in the chat to insert.")
-                      .font(.caption).foregroundStyle(.secondary)
-                  }
-                } else {
-                  Button("Insert Full Reply") {
-                    if let previewToken {
-                      Task { _ = await c.acceptDisplayedSuggestion(previewToken) }
-                    }
-                  }
-                  .disabled(previewToken == nil)
-                }
-                Button("Copy") {
-                  NSPasteboard.general.clearContents()
-                  NSPasteboard.general.setString(preview.text, forType: .string)
-                }
-              }
-            }
-            .padding(8)
-            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 8))
-          }
-          if let b = c.currentBundle {
-            if !b.topicSummary.isEmpty {
-              Text("Conversation").bold()
-              Text(b.topicSummary)
-            }
-            if !b.terms.isEmpty { Text("Terms and slang").bold() }
-            ForEach(Array(b.terms.prefix(PromptSanitizer.maxTerms))) {
-              Text("\(Text($0.term).bold())  \($0.explanation)")
-            }
-            if let answer = b.answerToUserQuestion {
-              Text("Answer").bold()
-              Text(answer)
-            }
-            if !b.suggestions.isEmpty {
-              Text(c.activeSnapshot?.draft == nil ? "Suggested replies" : "Suggested endings").bold()
-            }
-            ForEach(Array(b.suggestions.prefix(5).enumerated()), id: \.element.id) { i, s in
-              let token = c.displayedToken(forSuggestionAt: i)
-              HStack(spacing: 6) {
-                Button {
-                  if let token {
-                    if c.usesEditorInput {
-                      c.previewInline(token, at: i)
-                    } else {
-                      Task { _ = await c.acceptDisplayedSuggestion(token) }
-                    }
-                  }
-                } label: {
-                  HStack {
-                    Text(String(i + 1))
-                    Text(s.text)
-                    Spacer()
-                    if !s.tone.isEmpty {
-                      Text(s.tone).font(.caption).padding(3).background(.thinMaterial, in: Capsule())
-                    }
-                  }
-                }
-                .disabled(c.isBusy || token == nil)
-                .help(c.usesEditorInput ? "Show in the textbox" : "Insert into the textbox")
-                Button {
-                  NSPasteboard.general.clearContents()
-                  NSPasteboard.general.setString(s.text, forType: .string)
-                } label: {
-                  Image(systemName: "doc.on.doc")
-                }
-                .help("Copy reply to clipboard")
-              }
-            }
-          }
-          if let error = c.lastErrorMessage, c.pendingManualCopyReply == nil { Text(error).foregroundStyle(.red) }
-        }.frame(maxWidth: .infinity, alignment: .leading)
-      }
-      HStack {
-        TextField("Ask what a term means or steer the reply", text: $prompt)
-        Button(c.config.usesLocalModel ? "Ask Codex" : "Ask") {
-          let input = prompt
-          prompt = ""
-          Task { await c.submitSteeringPrompt(input) }
-        }.disabled(c.isBusy || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-      }
-      if c.usesEditorInput && c.currentBundle?.suggestions.isEmpty == false {
-        Text("Press a reply’s number in the chat to insert it, or click the reply to preview it inline.")
-          .font(.caption).foregroundStyle(.secondary)
+          Button("Dismiss") { c.clearPendingManualCopy() }
+        }.padding(.bottom, 12)
       }
     }
-    .padding()
-    .background(.regularMaterial)
-    .onChange(of: c.memoryClearEpoch) { _, _ in prompt = "" }
-    .onChange(of: c.isDetailsOpen) { _, open in if !open { prompt = "" } }
+    if let preview = c.previewedTruncatedSuggestion {
+      let token = c.displayedToken(forSuggestionAt: c.selectedSuggestionIndex)
+      SettingsCard("Full suggestion") {
+        Text(preview.text).textSelection(.enabled).padding(.vertical, 12)
+        HStack {
+          if c.usesEditorInput {
+            if token?.suggestionID == preview.id, c.selectedSuggestionIndex < 5 {
+              SettingsHint("Press \(c.selectedSuggestionIndex + 1) in the chat to insert.")
+            }
+          } else {
+            Button("Insert Full Reply") {
+              if let token, token.suggestionID == preview.id {
+                Task { _ = await c.acceptDisplayedSuggestion(token) }
+              }
+            }.disabled(token?.suggestionID != preview.id)
+          }
+          Spacer()
+          Button(copied == "preview" ? "Copied" : "Copy") { copy(preview.text, key: "preview") }
+        }.padding(.bottom, 12)
+      }
+    }
+  }
+
+  private func reply(_ s: ReplySuggestion, index: Int, showTone: Bool) -> some View {
+    let token = c.displayedToken(forSuggestionAt: index)
+    let key = s.id.uuidString
+    let action = c.usesEditorInput ? "Preview" : "Insert"
+    return HStack(spacing: 9) {
+      Button {
+        guard let token else { return }
+        if c.usesEditorInput { c.previewInline(token, at: index) }
+        else { Task { _ = await c.acceptDisplayedSuggestion(token) } }
+      } label: {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+          KeyLabel(key: String(index + 1)).foregroundStyle(Color.autospeak)
+          VStack(alignment: .leading, spacing: 4) {
+            Text(s.text).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            if showTone && !s.tone.isEmpty { Text(s.tone).font(.caption).foregroundStyle(Color.autospeakSecondary) }
+          }
+          Spacer(minLength: 0)
+        }
+        .padding(.vertical, 11).contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(c.isBusy || token == nil)
+      .accessibilityLabel("\(action) reply \(index + 1), \(s.text)")
+      .help("\(action) in the textbox")
+      Button {
+        copy(s.text, key: key)
+      } label: {
+        Image(systemName: copied == key ? "checkmark" : "doc.on.doc")
+          .frame(width: 25, height: 28).contentShape(Rectangle())
+      }
+      .buttonStyle(.borderless)
+      .foregroundStyle(copied == key ? Color.autospeak : Color.secondary)
+      .accessibilityLabel(copied == key ? "Copied" : "Copy reply \(index + 1)")
+      .help(copied == key ? "Copied" : "Copy reply")
+    }
+  }
+
+  @ViewBuilder private func section(_ title: String, _ text: String) -> some View {
+    VStack(alignment: .leading, spacing: 5) {
+      Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+      Text(text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
+  @ViewBuilder private func responses(_ bundle: SuggestionBundle) -> some View {
+    if let answer = bundle.answerToUserQuestion { section("Answer", answer) }
+    if !bundle.topicSummary.isEmpty { section("Conversation", bundle.topicSummary) }
+    if !bundle.suggestions.isEmpty {
+      let choices = Array(bundle.suggestions.prefix(5))
+      let tones = Set(choices.map(\.tone))
+      let title = c.activeSnapshot?.draft == nil ? "Suggested replies" : "Suggested endings"
+      SettingsCard(title + (tones.count == 1 && !choices[0].tone.isEmpty ? " · " + choices[0].tone : "")) {
+        ForEach(Array(choices.enumerated()), id: \.element.id) { i, s in
+          if i != 0 { Divider() }
+          reply(s, index: i, showTone: tones.count > 1)
+        }
+      }
+    }
+    if !bundle.terms.isEmpty {
+      VStack(alignment: .leading, spacing: 7) {
+        Text("Terms and slang").font(.headline).accessibilityAddTraits(.isHeader)
+        ForEach(Array(bundle.terms.prefix(PromptSanitizer.maxTerms))) {
+          Text("\(Text($0.term).fontWeight(.medium))  \($0.explanation)")
+            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }
+      }
+    }
+  }
+
+  private var question: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      if c.usesEditorInput && c.currentBundle?.suggestions.isEmpty == false && c.pendingManualCopyReply == nil {
+        SettingsHint("Click to preview or press a reply’s number in the chat to insert.")
+      }
+      HStack(spacing: 8) {
+        TextField("Ask about the chat or adjust a reply", text: $prompt)
+          .textFieldStyle(.roundedBorder).accessibilityLabel("Question or reply instructions").onSubmit(ask)
+        Button("Ask", action: ask)
+          .buttonStyle(.borderedProminent).disabled(!canAsk).help("Ask \(provider)")
+          .accessibilityLabel("Ask \(provider)")
+      }.controlSize(.large)
+      Text("Questions go to \(provider)").font(.caption).foregroundStyle(Color.autospeakSecondary)
+    }.padding(.horizontal, 17).padding(.vertical, 12)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      header
+      Divider()
+      ScrollViewReader { scroll in
+        ScrollView {
+          VStack(alignment: .leading, spacing: 16) {
+            if c.isBusy {
+              HStack {
+                ProgressView().controlSize(.small)
+                Text(c.isCapturing ? "Checking conversation…" : "Waiting for \(provider)…")
+                  .foregroundStyle(Color.autospeakSecondary)
+              }
+            }
+            recovery
+            if let error = c.lastErrorMessage, c.pendingManualCopyReply == nil {
+              Label(error, systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true)
+            }
+            if let bundle = c.currentBundle {
+              responses(bundle)
+            } else if !c.isBusy && c.lastErrorMessage == nil && c.pendingManualCopyReply == nil {
+              SettingsHint("No reply available. Check the active chat and refresh.")
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(17).id("top")
+        }
+        .onChange(of: c.isBusy) { _, _ in scroll.scrollTo("top", anchor: .top) }
+      }
+      Divider()
+      question
+    }
+    .background(Color(nsColor: .windowBackgroundColor))
+    .tint(Color.autospeakFill)
+    .ignoresSafeArea()
+    .onChange(of: c.memoryClearEpoch) { _, _ in reset() }
+    .onChange(of: c.isDetailsOpen) { _, open in if !open { reset() } }
   }
 }

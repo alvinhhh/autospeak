@@ -42,7 +42,7 @@ struct DraftPresentationTiming {
   }
 }
 
-@MainActor final class MenuBarController: NSObject, NSMenuDelegate {
+@MainActor final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate, NSApplicationDelegate {
   let capture: ScreenCaptureService
   private var overlay: GhostTextOverlayPanel?
   private var detailPanel: DetailsPopoverPanel?
@@ -99,6 +99,7 @@ struct DraftPresentationTiming {
   private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
   private var subscriptions = Set<AnyCancellable>()
   private var settings: NSWindow?
+  private var session: SettingsSession?
   private var timer: Timer?
   private var draftTiming = DraftPresentationTiming()
   private var deferredRender: Task<Void, Never>?
@@ -120,7 +121,9 @@ struct DraftPresentationTiming {
 
   init(mock: MockSuggestionBackend? = nil, requestPermissionsOnLaunch: Bool = false) {
     Task.detached(priority: .utility) { CodexBackend.reapStaleTempDirectories() }
-    let loaded = ConfigStore.load()
+    var loaded = ConfigStore.load()
+    let firstRun = mock == nil && UserDefaults.standard.object(forKey: ConfigStore.key) == nil
+    if firstRun { loaded.config.isEnabled = false }
     corruptedConfigOnLaunch = loaded.corruptedSavedData
 
     var activeConfigBox = loaded.config
@@ -175,7 +178,9 @@ struct DraftPresentationTiming {
 
     item.button?.image = NSImage(
       systemSymbolName: "text.bubble", accessibilityDescription: "Autospeak")
+    item.button?.toolTip = "Autospeak"
     item.menu = NSMenu()
+    item.menu?.autoenablesItems = false
     item.menu?.delegate = self
 
     // Single authoritative owner for config synchronization & persistence.
@@ -263,8 +268,8 @@ struct DraftPresentationTiming {
         capture.requestScreenRecordingPermission()
       }
     }
-    if !AXIsProcessTrusted() || !capture.hasScreenRecordingPermission() {
-      openSettings()
+    if firstRun || corruptedConfigOnLaunch || !AXIsProcessTrusted() || !capture.hasScreenRecordingPermission() {
+      openSetup()
     }
   }
 
@@ -388,6 +393,7 @@ struct DraftPresentationTiming {
     }
     if permissionState != [ax, sc] {
       permissionState = [ax, sc]
+      session?.access = SystemAccess(accessibility: ax, recording: sc)
       RuntimeDiagnostics.record("DeviceControl", ax ? "Device Control granted" : "Enable Device Control (Accessibility) in System Settings.", issue: !ax)
       RuntimeDiagnostics.record("ScreenRecording", sc ? "Screen Recording granted" : "Enable Screen & System Audio Recording in System Settings.", issue: !sc)
     }
@@ -462,61 +468,79 @@ struct DraftPresentationTiming {
   func menuNeedsUpdate(_ menu: NSMenu) {
     tick()
     menu.removeAllItems()
+    func label(_ text: String) {
+      menu.addItem(withTitle: text, action: nil, keyEquivalent: "").isEnabled = false
+    }
+    func action(_ text: String, _ selector: Selector, _ icon: String? = nil, key: String = "",
+                modifiers: NSEvent.ModifierFlags = .command, enabled: Bool = true, checked: Bool? = nil) {
+      let entry = menu.addItem(withTitle: text, action: selector, keyEquivalent: key)
+      entry.target = self
+      if let icon { entry.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil) }
+      entry.keyEquivalentModifierMask = modifiers
+      entry.isEnabled = enabled
+      if let checked { entry.state = checked ? .on : .off }
+    }
+
     let status: String
     if corruptedConfigOnLaunch && !c.config.isEnabled {
-      status = "Paused (Saved settings reset — review Settings)"
+      status = "Settings reset · Review setup"
+    } else if permissionState.contains(false) {
+      status = "Setup needed"
+    } else if c.showingTemporaryReply {
+      status = "Local reply · Waiting for \(c.config.provider.title)"
     } else {
       switch c.status {
       case .paused: status = "Paused"
       case .idle: status = "Active"
-      case .permissionsRequired: status = "Missing Permissions"
-      case .watching(let app): status = "Watching " + app.displayName
+      case .permissionsRequired: status = "Setup needed"
+      case .watching(let app): status = app.displayName
       case .showingGhost:
-        if case .rendered = lastRenderResult { status = "Ready" } else { status = "Waiting for inline text" }
-      case .generating: status = "Generating"
+        if case .rendered = lastRenderResult { status = "Reply ready" } else { status = "Waiting for textbox" }
+      case .generating: status = "Generating reply…"
       case .error(let message): status = message
       }
     }
-    menu.addItem(withTitle: cliBackend == nil ? "Simulation · " + status : status, action: nil, keyEquivalent: "")
+    label(cliBackend == nil ? "Simulation · " + status : status)
     if let summary = c.contextSummary {
-      menu.addItem(withTitle: summary.label, action: nil, keyEquivalent: "")
-      if c.personalMessageCount > 0 {
-        menu.addItem(withTitle: "Style samples · \(c.personalMessageCount)", action: nil, keyEquivalent: "")
-      }
+      label(summary.label + (c.personalMessageCount > 0 ? " · \(c.personalMessageCount) style samples" : ""))
     }
-    if let issue = RuntimeDiagnostics.shared.lastIssue, c.activeSnapshot == nil {
-      menu.addItem(withTitle: "Last diagnostic · " + issue, action: nil, keyEquivalent: "")
+    if permissionState.contains(false) || corruptedConfigOnLaunch && !c.config.isEnabled {
+      action("Set Up…", #selector(openSetup), "slider.horizontal.3")
     }
+    action(c.config.isEnabled ? "Pause Autospeak" : "Enable Autospeak", #selector(toggle),
+           c.config.isEnabled ? "pause.circle" : "play.circle", enabled: c.config.isEnabled || !permissionState.contains(false))
+    menu.addItem(.separator())
+    let active = c.config.isEnabled && c.activeSnapshot != nil
+    let provider = c.config.provider.title
+    let refreshTitle = c.config.refreshesOnDevice ? "Refresh on This Mac" : "Refresh with " + provider
+    action(refreshTitle, #selector(refresh), "arrow.clockwise", key: "r", modifiers: .option,
+           enabled: active && (c.activeSnapshot?.canSuggestInline == true || c.isDetailsOpen && !c.config.refreshesOnDevice))
+    action(c.isDetailsOpen ? "Close Details" : "More Details", #selector(showDetails), "text.bubble",
+           key: "d", modifiers: .option, enabled: active)
     if c.pendingManualCopyReply != nil && !c.isDetailsOpen {
-      menu.addItem(withTitle: "Copy Last Suggestion", action: #selector(copyLastSuggestion), keyEquivalent: "").target = self
-    }
-    let continuation = menu.addItem(withTitle: "Continue While Typing", action: #selector(toggleContinuation), keyEquivalent: "")
-    continuation.target = self
-    continuation.state = c.config.conversation.continueWhileTyping ? .on : .off
-    if c.config.conversation.automaticSuggestions {
-      let prepare = menu.addItem(withTitle: "Prepare Recent Replies", action: #selector(togglePreparation), keyEquivalent: "")
-      prepare.target = self
-      prepare.state = c.config.conversation.prepareRecentReplies ? .on : .off
-    }
-    if localBackend != nil, LocalModel.supported, LocalModel.installed {
-      let local = menu.addItem(withTitle: "On-Device Replies", action: #selector(toggleLocal), keyEquivalent: "")
-      local.target = self
-      local.state = c.config.usesLocalModel ? .on : .off
+      action("Copy Last Suggestion", #selector(copyLastSuggestion), "doc.on.doc")
     }
     menu.addItem(.separator())
-    let onDevice = c.config.usesLocalModel
-    let refreshTitle = c.config.refreshesOnDevice ? "Refresh on This Mac" : (onDevice ? "Refresh via Codex" : "Refresh Suggestion")
-    for (title, action) in [
-      (c.config.isEnabled ? "Pause" : "Enable", #selector(toggle)),
-      (onDevice ? "More Details via Codex (⌥D)" : "More Details (⌥D)", #selector(showDetails)),
-      ("\(refreshTitle) (⌥R)", #selector(refresh)),
-      ("Clear Memory", #selector(clear)),
-      ("Run Visual Simulation Demo", #selector(demo)),
-      ("Settings…", #selector(openSettings)),
-      ("Quit Autospeak", #selector(quit)),
-    ] {
-      menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+    action("Continue While Typing", #selector(toggleContinuation), checked: c.config.conversation.continueWhileTyping)
+    if localBackend != nil, LocalModel.supported, LocalModel.installed {
+      action("On-Device Replies", #selector(toggleLocal), checked: c.config.usesLocalModel)
+      if !c.config.usesLocalModel {
+        action("Temporary Local Replies", #selector(toggleTemporary), checked: c.config.temporaryLocalReplies)
+      }
     }
+    if c.config.conversation.automaticSuggestions {
+      action("Prepare Recent Replies", #selector(togglePreparation), checked: c.config.conversation.prepareRecentReplies)
+    }
+    menu.addItem(.separator())
+    action("Models…", #selector(openModels), "cpu")
+    action("Clear Memory", #selector(clear), "eraser")
+    action("Settings…", #selector(openSettings), "gearshape", key: ",")
+    menu.addItem(.separator())
+    action("Quit Autospeak", #selector(quit), key: "q")
+  }
+
+  @objc func toggleTemporary() {
+    c.config.temporaryLocalReplies.toggle()
   }
 
   @objc func toggle() {
@@ -567,18 +591,45 @@ struct DraftPresentationTiming {
     }
   }
 
-  @objc func openSettings() {
-    if settings == nil {
-      let window = NSWindow(
-        contentViewController: NSHostingController(
-          rootView: SettingsView(c: c, tracker: tracker, capture: capture)))
-      window.title = "Autospeak Settings"
-      window.isReleasedWhenClosed = false
-      window.center()
-      settings = window
+  @objc func openSettings() { presentSettings() }
+  @objc private func openSetup() { presentSettings(.setup) }
+  @objc private func openModels() { presentSettings(.models) }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    openSettings()
+    return false
+  }
+
+  private func presentSettings(_ destination: SettingsPage? = nil) {
+    let access = SystemAccess(accessibility: AXIsProcessTrusted(), recording: capture.hasScreenRecordingPermission())
+    if let session {
+      session.access = access
+      if let destination { session.page = destination }
+      if session.downloadTask == nil { session.local = .current }
+    } else {
+      let state = SettingsSession(
+        config: c.config, page: destination ?? (access.ready ? .suggestions : .setup),
+        access: access, local: .current, models: CodexModel.available(),
+        requestAccessibility: { [weak self] in self?.tracker.requestAccessibilityPermissionIfNeeded() },
+        requestRecording: { [weak self] in self?.capture.requestScreenRecordingPermission() },
+        demo: { [weak self] in self?.demo() }, clear: { [weak self] in self?.clear() })
+      session = state
+      SettingsWindow.installCommands(target: self)
     }
-    NSApp.activate(ignoringOtherApps: true)
+    if settings == nil, let session {
+      settings = SettingsWindow.make(c, session: session)
+      settings?.delegate = self
+    }
+    NSApp.activate()
     settings?.makeKeyAndOrderFront(nil)
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    guard let window = notification.object as? NSWindow, settings === window else { return }
+    // A closed SwiftUI tree would keep observing each chat update. Keep
+    // settings edits and any active model download in the smaller session.
+    settings = nil
+    session?.resetCheck()
   }
 
   @objc func quit() {

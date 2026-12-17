@@ -1050,8 +1050,10 @@ import Foundation
             } else {
                 RuntimeDiagnostics.record("Coordinator", "Suggestion request failed. Check the provider in Models.", issue: true)
             }
-            lastErrorMessage = error.localizedDescription
-            status = .error(error.localizedDescription)
+            let message = (error as? URLError)?.code == .notConnectedToInternet
+                ? "No internet connection. Reconnect and refresh." : error.localizedDescription
+            lastErrorMessage = message
+            status = .error(message)
         }
     }
 
@@ -1257,7 +1259,9 @@ import Foundation
     }
 
     public func clearPendingManualCopy() {
+        if pendingManualCopyReply != nil { lastErrorMessage = nil }
         pendingManualCopyReply = nil
+        updateStatus()
     }
 
     public func keyAction(for event: KeyboardStateMachine.KeyEvent, isGhostTruncated: Bool = false) -> KeyboardStateMachine.KeyAction {

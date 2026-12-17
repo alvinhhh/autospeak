@@ -1,0 +1,286 @@
+import AutospeakCore
+import SwiftUI
+
+/// Prepare edits separately. Applying a provider, path and model must publish a
+/// single configuration so a half-entered model never handles a real chat.
+struct CLISelection: Equatable {
+  var provider: ReplyProvider
+  var model: String
+  var path: String
+  var custom: Bool
+  var speed: CodexSpeed
+
+  init(_ config: AutospeakConfig, models: [CodexModel]) {
+    provider = config.provider
+    model = config.providerModel ?? ""
+    path = config.providerExecutable ?? ""
+    custom = config.provider == .codex && config.providerModel != nil &&
+      !models.contains(where: { $0.id == config.providerModel })
+    speed = config.inlineSpeed
+  }
+
+  var valid: Bool { (!custom || !model.isEmpty) && provider.acceptsModel(model) }
+  var customPath: String? { path.isEmpty ? nil : path }
+  func applying(to current: AutospeakConfig) -> AutospeakConfig {
+    var result = current
+    result.provider = provider
+    result.providerModel = model.isEmpty ? nil : model
+    result.providerExecutable = customPath
+    if provider == .codex { result.inlineSpeed = speed }
+    return result
+  }
+
+  mutating func changeModel(_ id: String, config: AutospeakConfig) {
+    model = id
+    var target = config
+    target.codexModel = id.isEmpty ? nil : id
+    speed = target.inlineSpeed
+  }
+}
+
+struct ModelSettings: View {
+  @ObservedObject var c: AutospeakCoordinator
+  @ObservedObject var session: SettingsSession
+  @State private var pathShown = false
+  @State private var found: URL?
+  @State private var resolved: Lookup?
+
+  private struct Lookup: Equatable {
+    let provider: ReplyProvider
+    let path: String?
+  }
+
+  private var selection: CLISelection { session.selection }
+  private var lookup: Lookup { Lookup(provider: selection.provider, path: selection.customPath) }
+  private var proposed: AutospeakConfig { selection.applying(to: c.config) }
+  private var changed: Bool { proposed != c.config }
+  private var ready: Bool { resolved == lookup && found != nil && selection.valid }
+  private var canUseLocal: Bool { session.local == .ready }
+  private var providerName: String { c.config.provider.title }
+
+  private var provider: Binding<ReplyProvider> {
+    Binding(get: { selection.provider }, set: { next in
+      var config = c.config
+      config.provider = next
+      session.selection = CLISelection(config, models: session.models)
+      pathShown = false
+      session.resetCheck()
+    })
+  }
+
+  private var codexID: Binding<String> {
+    Binding(get: { selection.custom ? "-custom" : selection.model }, set: { value in
+      session.selection.custom = value == "-custom"
+      session.selection.changeModel(value == "-custom" ? "" : value, config: c.config)
+    })
+  }
+
+  private var model: Binding<String> {
+    Binding(get: { selection.model }, set: { id in
+      session.selection.changeModel(id.trimmingCharacters(in: .whitespacesAndNewlines), config: c.config)
+    })
+  }
+
+  private var speeds: [CodexSpeed] {
+    session.models.first { $0.id == selection.model }?.speeds ?? [.standard, .fast]
+  }
+
+  private var signIn: some View {
+    HStack(spacing: 8) {
+      if session.check != .unchecked {
+        Text(session.check.rawValue).foregroundStyle(Color.autospeakSecondary).font(.callout)
+      }
+      if session.check != .checking {
+        Button("Check Sign-In") { session.checkSignIn(c.config) }
+      }
+    }
+  }
+
+  @ViewBuilder private var providerSettings: some View {
+    SettingsCard("Model provider") {
+      SettingRow("Command-line tool") {
+        Picker("Command-line tool", selection: provider) {
+          ForEach(ReplyProvider.allCases, id: \.self) { p in Text(p.title).tag(p) }
+        }.labelsHidden().frame(width: 208, alignment: .trailing)
+      }
+      Divider()
+      if selection.provider == .codex {
+        SettingRow("Model") {
+          Picker("Codex model", selection: codexID) {
+            Text("Codex default").tag("")
+            ForEach(session.models) { model in Text(model.name).tag(model.id) }
+            Divider()
+            Text("Custom…").tag("-custom")
+          }.labelsHidden().frame(width: 208, alignment: .trailing)
+        }
+      }
+      if selection.provider != .codex || selection.custom {
+        SettingRow(selection.provider.requiresModel || selection.custom ? "Model ID" : "Model ID (optional)") {
+          TextField("Model ID", text: model, prompt: Text(selection.custom ? "Model ID" : selection.provider.modelHint))
+            .labelsHidden().frame(width: 245).textFieldStyle(.roundedBorder).accessibilityLabel("Model ID")
+        }
+      }
+      if !selection.valid {
+        SettingsHint(selection.model.isEmpty ? "Enter a model ID to continue." : "Use a model ID without spaces or command flags.")
+          .padding(.bottom, 10)
+      }
+      if selection.provider == .codex {
+        Divider()
+        SettingRow("Inline speed") {
+          Picker("Inline speed", selection: $session.selection.speed) {
+            ForEach(speeds, id: \.self) { speed in Text(speed.title).tag(speed) }
+            if !speeds.contains(selection.speed) {
+              Text("\(selection.speed.title) unavailable").tag(selection.speed)
+            }
+          }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 257, alignment: .trailing)
+            .disabled(speeds.count == 1 && selection.speed == .standard)
+        }
+        SettingsHint(speeds.count == 1 ? "Only Standard is available for this model."
+                     : "Faster replies use more plan allowance. Details uses Standard.")
+          .padding(.bottom, 12)
+      }
+      Divider()
+      HStack(spacing: 8) {
+        Button {
+          pathShown.toggle()
+        } label: {
+          HStack(spacing: 7) {
+            Image(systemName: pathShown ? "chevron.down" : "chevron.right")
+              .frame(width: 10).font(.caption).accessibilityHidden(true)
+            Text("Executable")
+          }
+        }.buttonStyle(.plain).accessibilityValue(pathShown ? "Expanded" : "Collapsed")
+        if resolved == lookup {
+          Label(found == nil ? "Unavailable" : "Found", systemImage: found == nil ? "exclamationmark.circle" : "checkmark.circle")
+            .foregroundStyle(Color.autospeakSecondary).font(.callout)
+        } else {
+          ProgressView().controlSize(.small).accessibilityLabel("Checking executable")
+        }
+        Spacer(minLength: 0)
+        if ready, !changed, selection.provider == .codex || selection.provider == .claude {
+          signIn
+        }
+      }.padding(.vertical, 12)
+      if pathShown {
+        HStack {
+          TextField("Executable path", text: $session.selection.path, prompt: Text("Auto-detect \(selection.provider.command)"))
+            .textFieldStyle(.roundedBorder).labelsHidden().accessibilityLabel("Executable path")
+          Button("Choose…") { chooseExecutable() }
+          if selection.customPath != nil { Button("Reset") { session.selection.path = "" } }
+        }
+        if let found, resolved == lookup {
+          Text(found.path).font(.caption).foregroundStyle(Color.autospeakSecondary).textSelection(.enabled)
+            .lineLimit(2).truncationMode(.middle).padding(.vertical, 10)
+        } else {
+          SettingsHint("Install \(selection.provider.title) or choose a trusted \(selection.provider.command) executable.")
+            .padding(.vertical, 10)
+        }
+      }
+      if changed || selection.custom && !selection.valid {
+        Divider()
+        HStack {
+          SettingsHint("Currently using \(providerName) · \(c.config.providerModel ?? "Default")")
+          Spacer()
+          Button("Cancel") {
+            session.selection = CLISelection(c.config, models: session.models)
+            session.resetCheck()
+          }
+          Button("Apply") { apply() }
+            .buttonStyle(.borderedProminent).disabled(!ready || !changed)
+        }.padding(.vertical, 12)
+      }
+    }
+    .task(id: lookup) {
+      let target = lookup
+      session.resetCheck()
+      let result = await Task.detached(priority: .userInitiated) {
+        target.provider.executable(custom: target.path)
+      }.value
+      guard !Task.isCancelled, target == lookup else { return }
+      found = result
+      if result == nil { pathShown = true }
+      resolved = target
+    }
+  }
+
+  private func chooseExecutable() {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    panel.showsHiddenFiles = true
+    panel.prompt = "Choose"
+    if panel.runModal() == .OK, let url = panel.url { session.selection.path = url.path }
+  }
+
+  private func apply() {
+    guard ready else { return }
+    c.config = proposed
+    session.resetCheck()
+  }
+
+  @ViewBuilder private var routing: some View {
+    SettingsCard("Replies") {
+      SettingRow("Inline replies", "More Details and follow-ups use \(providerName).") {
+        Picker("Inline replies", selection: $c.config.usesLocalModel) {
+          Text(providerName).tag(false)
+          Text("On this Mac").tag(true).disabled(!canUseLocal)
+        }.labelsHidden().pickerStyle(.segmented).frame(width: 216, alignment: .trailing)
+          .disabled(!canUseLocal && !c.config.usesLocalModel)
+      }
+      if c.config.usesLocalModel {
+        Divider()
+        SettingSwitch("Use \(providerName) for ⌥R", value: $c.config.refreshWithCodex)
+      } else {
+        Divider()
+        SettingSwitch("Temporary local replies",
+                      !canUseLocal ? "Requires the on-device model." : "Show an on-device suggestion while \(providerName) responds. Selecting it keeps that reply.",
+                      value: $c.config.temporaryLocalReplies)
+          .disabled(!canUseLocal && !c.config.temporaryLocalReplies)
+      }
+    }
+  }
+
+  private var device: some View {
+    SettingsCard("On-device model") {
+      SettingRow("LiquidAI \(LocalModel.name)", session.local == .unsupported ? "Requires the Apple silicon app." : nil) {
+        switch session.local {
+        case .unsupported: EmptyView()
+        case .ready:
+          Label("Installed", systemImage: "checkmark.circle").foregroundStyle(Color.autospeakSecondary)
+        case .missing:
+          if let download = session.downloadTask {
+            HStack {
+              ProgressView().controlSize(.small).accessibilityLabel("Downloading model")
+              Button("Cancel") { download.cancel() }
+            }
+          } else {
+            Button("Download 731 MB") { session.downloadModel() }
+          }
+        }
+      }
+      if session.downloadFailed && session.local == .missing {
+        SettingsHint("Download failed. Check your connection and available space.").padding(.bottom, 12)
+      }
+      if canUseLocal && (c.config.usesLocalModel || c.config.temporaryLocalReplies) {
+        Divider()
+        SettingRow("Local context") {
+          Picker("Local context", selection: $c.config.fullLocalHistory) {
+            Text("Recent and relevant").tag(false)
+            Text("Full selected history").tag(true)
+          }.labelsHidden().frame(width: 208, alignment: .trailing)
+        }
+        SettingsHint(c.config.fullLocalHistory
+                     ? "Full history can take over a minute. Newer messages take priority."
+                     : "Uses up to six earlier messages. The model unloads after 90 seconds of inactivity.")
+          .padding(.bottom, 12)
+      }
+    }
+  }
+
+  var body: some View {
+    routing
+    providerSettings
+    device
+    SettingsHint("The selected CLI receives chat text and may use a cloud account. Its settings, plugins and usage limits apply.")
+  }
+}

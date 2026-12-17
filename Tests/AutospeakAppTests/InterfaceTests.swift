@@ -1,0 +1,202 @@
+import AppKit
+import AutospeakCore
+import XCTest
+@testable import AutospeakApp
+
+private struct InterfaceFixture: WindowContextCapturing, TextInserting {
+    func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
+        .init(transcript: "", page: .init(messages: [.init("ramen for dinner?", author: .other, id: "1")]))
+    }
+    func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool { false }
+}
+
+final class InterfaceTests: XCTestCase {
+    @MainActor func testDetailsUsesAvailableSpaceOnEitherSideOfTheChat() {
+        for origin in [CGPoint.zero, CGPoint(x: -1920, y: -350)] {
+            let screen = CGRect(origin: origin, size: CGSize(width: 1920, height: 1000))
+            let size = CGSize(width: 448, height: 568)
+            for x in [0, 600, 900, 1300] {
+                let chat = CGRect(x: origin.x + CGFloat(x), y: origin.y + 80, width: 850, height: 640)
+                let panel = DetailsPopoverPanel.placement(beside: chat, visible: screen, size: size)
+                XCTAssertTrue(screen.contains(panel))
+                XCTAssertFalse(panel.intersects(chat))
+                XCTAssertEqual(panel.maxY, chat.maxY)
+            }
+            XCTAssertTrue(screen.contains(DetailsPopoverPanel.placement(beside: screen, visible: screen, size: size)))
+        }
+    }
+
+    func testProviderEditsAreStagedAndSpeedsStayWithTheirOriginalCodexModel() {
+        var cfg = AutospeakConfig()
+        cfg.codexModel = "one"
+        cfg.inlineSpeed = .fast
+        cfg.temporaryLocalReplies = true
+        var draft = CLISelection(cfg, models: [])
+        draft.changeModel("two", config: cfg)
+        XCTAssertEqual(draft.speed, .standard)
+        draft.changeModel("one", config: cfg)
+        XCTAssertEqual(draft.speed, .fast)
+        draft.provider = .ollama
+        draft.custom = false
+        draft.model = ""
+        XCTAssertFalse(draft.valid)
+        draft.changeModel("model:3b", config: cfg)
+        draft.path = "/usr/bin/true"
+        XCTAssertTrue(draft.valid)
+        XCTAssertEqual(cfg.provider, .codex)
+        XCTAssertNil(cfg.codexExecutablePath)
+        let result = draft.applying(to: cfg)
+        XCTAssertEqual(result.provider, .ollama)
+        XCTAssertEqual(result.providerModel, "model:3b")
+        XCTAssertEqual(result.providerExecutable, "/usr/bin/true")
+        XCTAssertTrue(result.temporaryLocalReplies)
+        XCTAssertFalse(result.conversation.prepareRecentReplies)
+        XCTAssertEqual(result.codexModel, "one")
+        XCTAssertEqual(result.inlineSpeed, .fast)
+    }
+
+    @MainActor func testSetupAndPrivacyValues() {
+        for ax in [true, false] {
+            for recording in [true, false] {
+                let access = SystemAccess(accessibility: ax, recording: recording)
+                XCTAssertEqual(access.ready, ax && recording)
+                var requests = 0
+                let session = SettingsSession(config: .init(), page: .setup, access: access, local: .missing,
+                                              models: [], requestAccessibility: { requests += 1 })
+                session.selection.model = "unfinished"
+                for page in SettingsPage.allCases { session.page = page }
+                XCTAssertEqual(requests, 0)
+                XCTAssertEqual(session.selection.model, "unfinished")
+                XCTAssertNil(session.downloadTask)
+                XCTAssertNil(session.loginTask)
+            }
+        }
+        XCTAssertEqual(PrivacySettings.commaList("one, , two , three, "), ["one", "two", "three"])
+    }
+
+    /// Render actual AppKit windows entirely outside all screens. The fixture
+    /// has no tracker, clipboard access, real input, model runner or login check.
+    @MainActor func testNativeWindows() async throws {
+        guard let path = ProcessInfo.processInfo.environment["AUTOSPEAK_INTERFACE_PREVIEWS"] else { return }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        _ = NSApplication.shared
+        let farEdge = (NSScreen.screens.map(\.frame.maxX).max() ?? 0) + 3_000
+        func render(_ window: NSWindow, _ name: String, appearance: NSAppearance.Name = .aqua) async throws {
+            window.appearance = NSAppearance(named: appearance)
+            window.setFrameOrigin(CGPoint(x: farEdge, y: 0))
+            XCTAssertFalse(NSScreen.screens.contains(where: { $0.frame.intersects(window.frame) }))
+            window.orderFrontRegardless()
+            defer { window.orderOut(nil) }
+            let view = try XCTUnwrap(window.contentView)
+            try await Task.sleep(for: .milliseconds(215))
+            window.displayIfNeeded()
+            view.layoutSubtreeIfNeeded()
+            XCTAssertFalse(window.isKeyWindow)
+            let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width),
+                pixelsHigh: Int(view.bounds.height), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            view.cacheDisplay(in: view.bounds, to: rep)
+            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            XCTAssertGreaterThan(png.count, 5000, name)
+            try png.write(to: directory.appendingPathComponent(name + ".png"), options: .atomic)
+
+        }
+
+        let fixture = InterfaceFixture()
+        var config = AutospeakConfig()
+        config.temporaryLocalReplies = true
+        config.conversation.continueWhileTyping = true
+        config.inlineSpeed = .fast
+        let c = AutospeakCoordinator(config: config, backend: MockSuggestionBackend(), capturer: fixture, inserter: fixture)
+        let state = SettingsSession(config: config, page: .suggestions, access: .init(accessibility: true, recording: true),
+                                    local: .ready, models: [])
+        let window = SettingsWindow.make(c, session: state, restoreFrame: false)
+        defer { window.close() }
+        for dark in [false, true] {
+            window.setContentSize(dark ? SettingsView.minimum : SettingsView.size)
+            for page in SettingsPage.allCases {
+                state.page = page
+                try await render(window, "\(page)" + (dark ? "-small" : ""), appearance: dark ? .darkAqua : .aqua)
+                XCTAssertEqual(c.config, config)
+                XCTAssertEqual(c.requestCount + c.localModelRequestCount, 0)
+            }
+        }
+        window.setContentSize(SettingsView.size)
+        state.page = .models
+        for provider in ReplyProvider.allCases where provider != .codex {
+            var selected = config
+            selected.provider = provider
+            state.selection = CLISelection(selected, models: [])
+            try await render(window, provider.rawValue)
+            XCTAssertEqual(c.config, config)
+        }
+        state.local = .missing
+        state.page = .setup
+        state.access = SystemAccess(accessibility: false, recording: false)
+        c.config = AutospeakConfig(isEnabled: false)
+        try await render(window, "first-run")
+        state.page = .models
+        state.selection = CLISelection(c.config, models: [])
+        try await render(window, "install")
+        c.config = config
+        c.config.usesLocalModel = true
+        c.config.provider = .claude
+        state.selection = CLISelection(c.config, models: [])
+        state.local = .ready
+        state.access = .init(accessibility: true, recording: true)
+        try await render(window, "local-and-claude")
+        c.config.personaStyle = .custom
+        c.config.customStylePrompt = "Short replies without punctuation"
+        state.page = .suggestions
+        try await render(window, "custom")
+        c.config = config
+        let field = FocusedComposerSnapshot(bundleIdentifier: "com.hnc.Discord", appName: "Discord",
+            windowTitle: "Friends", browserURL: "https://discord.com/channels/@me/123", windowID: 42,
+            windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650),
+            inputFrameAX: CGRect(x: 100, y: 400, width: 620, height: 40),
+            caretFrameAX: CGRect(x: 150, y: 410, width: 1, height: 17),
+            axRole: "AXTextArea", isSecureField: false, isEmpty: true, placeholderValue: "Message #general", processID: 42)
+        await c.handleFocusUpdate(field)
+        await c.handleKeyEvent(.keyD(modifiers: .option))
+        XCTAssertTrue(c.isDetailsOpen)
+        XCTAssertEqual(c.currentBundle?.suggestions.count, 5)
+        XCTAssertEqual(c.requestCount, 1)
+        let details = DetailsPopoverPanel(c)
+        try await render(details.panel, "details")
+        await c.submitSteeringPrompt("Can you decline?")
+        try await render(details.panel, "follow-up", appearance: .darkAqua)
+        let size = NSSize(width: 368, height: 350)
+        XCTAssertEqual(details.panel.contentMinSize, size)
+        XCTAssertEqual(window.contentMinSize, SettingsView.minimum)
+        details.panel.setContentSize(size)
+        try await render(details.panel, "details-small")
+        if let first = c.displayedToken(forSuggestionAt: 0) {
+            await c.handleKeyEvent(.numberKey(1, modifiers: []), expectedToken: first)
+            XCTAssertNotNil(c.pendingManualCopyReply)
+            try await render(details.panel, "manual-copy")
+            c.clearPendingManualCopy()
+            XCTAssertNil(c.lastErrorMessage)
+        }
+        details.panel.close()
+        let long = MockSuggestionBackend { _ in
+            .init(suggestions: [.init(text: "I could make it by seven if you want to try the new ramen place across from the library. Should I save us a table?", tone: "friendly"),
+                                .init(text: "wait which place?", tone: "curious")], topicSummary: "The group is choosing a restaurant.",
+                  terms: [.init(term: "shoyu", explanation: "A style of ramen seasoned with soy sauce.")])
+        }
+        let alternate = AutospeakCoordinator(config: config, backend: long, capturer: fixture, inserter: fixture)
+        await alternate.handleFocusUpdate(field)
+        await alternate.handleKeyEvent(.keyD(modifiers: .option))
+        let other = DetailsPopoverPanel(alternate)
+        try await render(other.panel, "long")
+        other.panel.close()
+        let failure = MockSuggestionBackend { _ in throw URLError(.notConnectedToInternet) }
+        let failed = AutospeakCoordinator(config: config, backend: failure, capturer: fixture, inserter: fixture)
+        await failed.handleFocusUpdate(field)
+        await failed.handleKeyEvent(.keyD(modifiers: .option))
+        XCTAssertEqual(failed.lastErrorMessage, "No internet connection. Reconnect and refresh.")
+        let error = DetailsPopoverPanel(failed)
+        try await render(error.panel, "offline")
+        error.panel.close()
+    }
+}

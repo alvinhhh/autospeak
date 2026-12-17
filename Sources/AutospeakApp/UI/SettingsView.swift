@@ -1,394 +1,394 @@
+import AppKit
 import AutospeakCore
-import ServiceManagement
 import SwiftUI
 
-struct SettingsView: View {
-  @ObservedObject var c: AutospeakCoordinator
-  let tracker: AccessibilityTracker
-  let capture: ScreenCaptureService
-  @ObservedObject private var diagnostics = RuntimeDiagnostics.shared
-  @State private var login = "Unchecked"
-  @State private var loginCheckGeneration = 0
-  @State private var models: [CodexModel] = []
-  @State private var localReady = LocalModel.installed
-  @State private var downloadTask: Task<Void, Never>?
-  @State private var downloadFailed = false
-  @State private var customModel = false
-  @State private var modelID = ""
-  @State private var customWindow = false
-  @State private var launchStatus = SMAppService.mainApp.status
-  @State private var launchError = false
-  @State private var hosts = ""
-  @State private var exclusions = ""
-  @State private var discordNames = ""
+enum SettingsPage: String, CaseIterable, Identifiable {
+  case suggestions = "Suggestions"
+  case models = "Models"
+  case history = "History"
+  case privacy = "Apps & Privacy"
+  case shortcuts = "Shortcuts"
+  case setup = "Setup"
+  var id: Self { self }
 
-  private let windows = [0, 5, 15, 30, 60, 180, 360, 720, 1440, 4320, 10080]
-  private let windowNames = ["Visible only", "5 minutes", "15 minutes", "30 minutes", "1 hour", "3 hours",
-                             "6 hours", "12 hours", "24 hours", "3 days", "7 days"]
-
-  private func runLoginCheck() {
-    loginCheckGeneration += 1
-    let expectedGeneration = loginCheckGeneration
-    let snapshotConfig = c.config
-    login = "Checking…"
-    Task {
-      let ok = await CodexBackend(config: snapshotConfig).checkLoginStatus()
-      if loginCheckGeneration == expectedGeneration {
-        login = ok ? "Signed in" : "Unavailable"
-        models = CodexModel.available()
-      }
+  var symbol: String {
+    switch self {
+    case .suggestions: "text.bubble"
+    case .models: "cpu"
+    case .history: "clock"
+    case .privacy: "hand.raised"
+    case .shortcuts: "keyboard"
+    case .setup: "slider.horizontal.3"
     }
   }
+}
 
-  private var modelChoice: Binding<String> {
-    Binding(get: {
-      if customModel { return "-custom" }
-      guard let selected = c.config.codexModel else { return "" }
-      return models.contains { $0.id == selected } ? selected : "-custom"
-    }, set: { selected in
-      customModel = selected == "-custom"
-      if !customModel {
-        c.config.codexModel = selected.isEmpty ? nil : selected
-        modelID = selected
-      }
-    })
+struct SystemAccess: Equatable {
+  var accessibility: Bool
+  var recording: Bool
+  var ready: Bool { accessibility && recording }
+}
+
+enum LocalAvailability {
+  case unsupported, missing, ready
+  static var current: Self {
+    guard LocalModel.supported else { return .unsupported }
+    return LocalModel.installed ? .ready : .missing
+  }
+}
+
+/// Window state stays independent of the active chat. Navigation shouldn't
+/// cancel a download, reset a custom ID or save an unfinished model change.
+@MainActor final class SettingsSession: ObservableObject {
+  @Published var page: SettingsPage
+  @Published var access: SystemAccess
+  @Published var local: LocalAvailability
+  @Published var downloadTask: Task<Void, Never>?
+  @Published var downloadFailed = false
+  @Published var selection: CLISelection
+  @Published var models: [CodexModel]
+  @Published var check = LoginCheck.unchecked
+  @Published var customWindow = false
+  var loginTask: Task<Void, Never>?
+
+  enum LoginCheck: String {
+    case unchecked = "Check Sign-In"
+    case checking = "Checking…"
+    case signedIn = "Signed in"
+    case unavailable = "Check the CLI sign-in"
   }
 
-  private var windowChoice: Binding<Int> {
-    Binding(get: {
-      let minutes = c.config.conversation.historyMinutes
-      return customWindow || !windows.contains(minutes) ? -1 : minutes
-    }, set: { selected in
-      customWindow = selected == -1
-      if !customWindow { c.config.conversation.historyMinutes = selected }
-      else if c.config.conversation.historyMinutes == 0 { c.config.conversation.historyMinutes = 60 }
-    })
+  let requestAccessibility: () -> Void
+  let requestRecording: () -> Void
+  let demo: () -> Void
+  let clear: () -> Void
+
+  init(config: AutospeakConfig, page: SettingsPage, access: SystemAccess, local: LocalAvailability,
+       models: [CodexModel], requestAccessibility: @escaping () -> Void = {},
+       requestRecording: @escaping () -> Void = {}, demo: @escaping () -> Void = {},
+       clear: @escaping () -> Void = {}) {
+    self.page = page
+    self.access = access
+    self.local = local
+    self.models = models
+    selection = CLISelection(config, models: models)
+    self.requestAccessibility = requestAccessibility
+    self.requestRecording = requestRecording
+    self.demo = demo
+    self.clear = clear
   }
 
-  private func downloadModel() {
+  func downloadModel() {
+    guard local == .missing, downloadTask == nil else { return }
     downloadFailed = false
-    downloadTask = Task {
-      defer { downloadTask = nil }
+    downloadTask = Task { [weak self] in
+      defer { self?.downloadTask = nil }
       do {
         try await LocalModel.download()
-        localReady = LocalModel.installed
+        self?.local = .current
       } catch {
-        localReady = LocalModel.installed
-        downloadFailed = !Task.isCancelled && !localReady
+        self?.local = .current
+        self?.downloadFailed = !Task.isCancelled && self?.local != .ready
       }
     }
   }
 
-  @ViewBuilder private var localSettings: some View {
-    if LocalModel.supported || c.config.usesLocalModel {
-      Section {
-        if localReady || c.config.usesLocalModel {
-          Picker("Inline replies", selection: $c.config.usesLocalModel) {
-            Text("Codex").tag(false)
-            Text("On this Mac").tag(true)
-          }.pickerStyle(.segmented)
-        }
-        if !LocalModel.supported {
-          Text("Install the Apple silicon app to use the on-device model.").foregroundStyle(.secondary)
-        } else if !localReady {
-          if let downloadTask {
-            HStack {
-              ProgressView().controlSize(.small)
-              Text("Downloading \(LocalModel.name)…")
-              Spacer()
-              Button("Cancel") { downloadTask.cancel() }
-            }
-          } else {
-            Button("Download \(LocalModel.name) for on-device replies (731 MB)") { downloadModel() }
-          }
-          if downloadFailed {
-            Text("Download failed. Check available space and try again.").foregroundStyle(.red).font(.caption)
-          }
-        } else if c.config.usesLocalModel {
-          Picker("Local context", selection: $c.config.fullLocalHistory) {
-            Text("Recent and relevant messages").tag(false)
-            Text("Full selected history").tag(true)
-          }
-          Toggle("Use Codex for ⌥R", isOn: $c.config.refreshWithCodex)
-          Text(c.config.fullLocalHistory
-               ? "Long chats can take over a minute. The newest messages fit first. More Details uses Codex."
-               : "\(LocalModel.name) uses up to six earlier messages for context. More Details uses Codex.")
-            .font(.caption).foregroundStyle(.secondary)
-        }
-      }
-    }
+  func resetCheck() {
+    loginTask?.cancel()
+    loginTask = nil
+    check = .unchecked
   }
 
-  private var suggestions: some View {
-    Form {
-      localSettings
-      Section {
-        Picker("Codex model", selection: modelChoice) {
-          Text("Codex default").tag("")
-          ForEach(models) { model in Text(model.name).tag(model.id) }
-          Divider()
-          Text("Custom…").tag("-custom")
-        }
-        if modelChoice.wrappedValue == "-custom" {
-          HStack {
-            TextField("Model ID", text: $modelID)
-              .onSubmit { if CodexModel.isValidID(modelID) { c.config.codexModel = modelID } }
-            Button("Apply") { c.config.codexModel = modelID }
-              .disabled(!CodexModel.isValidID(modelID) || modelID == c.config.codexModel)
-          }
-          if modelID != c.config.codexModel {
-            Text("In use until you apply a valid ID · \(c.config.codexModel ?? "Codex default")")
-              .foregroundStyle(.secondary).font(.caption)
-          }
-        }
-        let speeds = models.first { $0.id == c.config.codexModel }?.speeds ?? [.standard, .fast]
-        Picker("Codex inline speed", selection: $c.config.inlineSpeed) {
-          ForEach(speeds, id: \.self) { speed in Text(speed.title).tag(speed) }
-          if !speeds.contains(c.config.inlineSpeed) {
-            Text("\(c.config.inlineSpeed.title) (unavailable)").tag(c.config.inlineSpeed)
-          }
-        }
-        .pickerStyle(.segmented)
-        .disabled(speeds.count == 1 && c.config.inlineSpeed == .standard)
-        Text(speeds.count == 1
-             ? "Only Standard is available for this model."
-             : "Faster speeds use more of your plan allowance. More Details stays on Standard.")
-          .font(.caption).foregroundStyle(.secondary)
-        Picker("Reply style", selection: $c.config.personaStyle) {
-          ForEach(ReplyPersonaStyle.allCases, id: \.self) { Text($0.displayName).tag($0) }
-        }
-        Toggle("Match my messages", isOn: $c.config.conversation.matchMyStyle)
-        if c.config.conversation.matchMyStyle {
-          Text("Uses your messages for style. After you send, replies pause until someone else posts.")
-            .font(.caption).foregroundStyle(.secondary)
-        }
-        if c.config.personaStyle == .custom {
-          TextField("Style instructions", text: $c.config.customStylePrompt, axis: .vertical).lineLimit(1...3)
-          Text("Saved on this Mac and included in requests.").font(.caption).foregroundStyle(.secondary)
-        }
-      }
-      Section {
-        Toggle("Suggest automatically", isOn: $c.config.conversation.automaticSuggestions)
-        if c.config.conversation.automaticSuggestions {
-          Toggle("Prepare recent replies", isOn: $c.config.conversation.prepareRecentReplies)
-          if c.config.conversation.prepareRecentReplies {
-            Text(c.config.usesLocalModel
-                 ? "After you switch apps, this Mac can prepare replies from an open chat’s last verified messages. Replies stay in memory for up to five minutes across eight chats."
-                 : "A Codex request already in progress can finish after you switch apps. Replies stay in memory for up to five minutes across eight chats.")
-              .font(.caption).foregroundStyle(.secondary)
-          }
-          Toggle("Instant suggestions", isOn: $c.config.conversation.instantSuggestions)
-            .disabled(c.config.personaStyle == .custom)
-          Text(c.config.personaStyle == .custom
-               ? "Custom style uses the selected model for new replies."
-               : "Common replies and endings can appear on device. Other requests use the selected model. ⌥R always asks the model.")
-            .font(.caption).foregroundStyle(.secondary)
-        }
-        Toggle("Continue while typing", isOn: $c.config.conversation.continueWhileTyping)
-        Text("When enabled, Autospeak can send a single-line draft to the model. Tab adds only the suggested ending.")
-          .font(.caption).foregroundStyle(.secondary)
-        if c.config.conversation.automaticSuggestions {
-          if c.config.usesLocalModel {
-            secondsPicker("Empty textbox pause", $c.config.conversation.localEmptyDelay, [0, 0.15, 0.4, 0.8, 1.2, 2, 3])
-            secondsPicker("Typing pause", $c.config.conversation.localTypingDelay, [0.15, 0.4, 0.8, 1.2, 2, 3])
-          } else if c.config.conversation.instantSuggestions && c.config.personaStyle != .custom {
-            secondsPicker("Empty textbox pause", $c.config.conversation.emptyEditorDelay, [0, 0.15, 0.4, 0.8, 1.2, 2, 3])
-            secondsPicker("Typing pause", $c.config.debounceSeconds, [0.15, 0.4, 0.8, 1.2, 2, 3])
-          } else {
-            secondsPicker("Pause before model requests", $c.config.debounceSeconds, [0.15, 0.4, 0.8, 1.2, 2, 3])
-          }
-          if !c.config.usesLocalModel {
-            secondsPicker("Minimum time between Codex requests", $c.config.minimumRequestIntervalSeconds, [2, 3, 5, 10, 15, 30, 60, 120])
-          }
-        } else {
-          Text("Press ⌥R in a chat to request a suggestion.").font(.caption).foregroundStyle(.secondary)
-        }
-      }
-      Section {
-        LabeledContent("Codex requests", value: "\(c.requestCount)")
-        LabeledContent("On-device model requests", value: "\(c.localModelRequestCount)")
-        LabeledContent("Cached and instant suggestions", value: "\(c.localSuggestionCount)")
-        if c.config.conversation.prepareRecentReplies {
-          LabeledContent("Prepared replies reused", value: "\(c.preparedReplyCount)")
-        }
-      }
+  func checkSignIn(_ config: AutospeakConfig) {
+    resetCheck()
+    check = .checking
+    loginTask = Task { [weak self] in
+      let ok = await CLIBackend.checkSignIn(config)
+      guard !Task.isCancelled, let self else { return }
+      check = ok ? .signedIn : .unavailable
+      if config.provider == .codex { models = CodexModel.available() }
+      loginTask = nil
     }
   }
+}
 
-  private func secondsPicker(_ name: String, _ value: Binding<TimeInterval>, _ options: [TimeInterval]) -> some View {
-    Picker(name, selection: value) {
-      ForEach(Array(Set(options + [value.wrappedValue])).sorted(), id: \.self) { n in
-        Text("\(n.formatted()) s").tag(n)
-      }
-    }
-  }
+extension Color {
+  static let autospeak = Color(nsColor: NSColor(name: nil) { appearance in
+    appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+      ? NSColor(srgbRed: 0.715, green: 0.66, blue: 1, alpha: 1)
+      : NSColor(srgbRed: 0.335, green: 0.215, blue: 0.79, alpha: 1)
+  })
+  static let autospeakSecondary = Color(nsColor: NSColor(name: nil) { appearance in
+    let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    return NSColor(srgbRed: dark ? 0.76 : 0.36, green: dark ? 0.76 : 0.36, blue: dark ? 0.8 : 0.40, alpha: 1)
+  })
+  static let autospeakFill = Color(red: 0.345, green: 0.225, blue: 0.8)
+}
 
-  private var history: some View {
-    Form {
-      Section {
-        Picker("Message history", selection: windowChoice) {
-          ForEach(windows.indices, id: \.self) { i in Text(windowNames[i]).tag(windows[i]) }
-          Divider()
-          Text("Custom…").tag(-1)
-        }
-        if windowChoice.wrappedValue == -1 {
-          HStack {
-            TextField("Minutes", value: Binding(
-              get: { c.config.conversation.historyMinutes },
-              set: { c.config.conversation.historyMinutes = max(1, min(10_080, $0)) }
-            ), format: .number)
-            Stepper("Minutes", value: $c.config.conversation.historyMinutes, in: 1...10_080).labelsHidden()
-          }
-        }
-        Picker("Text limit per request", selection: $c.config.conversation.contextCharacters) {
-          ForEach([4_000, 8_000, 16_000, 32_000, 64_000], id: \.self) { n in
-            Text("\(n.formatted()) characters").tag(n)
-          }
-        }
-        if c.config.conversation.historyMinutes > 0 {
-          Toggle("Include visible messages without timestamps", isOn: $c.config.conversation.includeUndatedVisible)
-        }
-        secondsPicker("Check for changes", $c.config.conversation.refreshSeconds, [0.75, 1.5, 3, 5, 10, 30])
-      } footer: {
-        Text("Autospeak reads up to 512 loaded rows from the active chat, newest messages first. Missing timestamps use the time first seen. Apps may load only part of a thread.")
-      }
-      Section {
-        Toggle("Include incoming messages as an image in More Details", isOn: $c.config.attachScreenshotForDetails)
-          .disabled(c.config.conversation.historyMinutes != 0)
-      } footer: {
-        Text(c.config.conversation.historyMinutes == 0
-             ? "Only identified incoming areas are included. If the chat moves, Autospeak uses text alone. Text recognition may miss sensitive details."
-             : "Select Visible only to allow screenshots. An image could include older messages.")
-      }
-    }
-  }
+struct SettingsCard<Content: View>: View {
+  let title: String
+  let content: Content
 
-  private var privacy: some View {
-    Form {
-      Section("Apps") {
-        ForEach([SupportedChatApp.messages, .discord, .instagram, .genericBrowserChat], id: \.self) { app in
-          Toggle(app == .instagram ? "Instagram Direct in browser" : app.displayName, isOn: Binding(
-            get: { c.config.enabledApps.contains(app) },
-            set: {
-              if $0 { c.config.enabledApps.insert(app) } else { c.config.enabledApps.remove(app) }
-            }))
-        }
-        if c.config.enabledApps.contains(.genericBrowserChat) {
-          TextField("Additional HTTPS hosts", text: $hosts)
-            .onChange(of: hosts) { _, value in
-              let list = Self.commaList(value.lowercased())
-              let selected = Set(list)
-              if selected != c.config.allowedBrowserChatHosts { c.config.allowedBrowserChatHosts = selected }
-            }
-        }
-      }
-      if c.config.enabledApps.contains(.discord) {
-        Section {
-          TextField("Other display names", text: $discordNames)
-            .onChange(of: discordNames) { _, value in
-              let names = Array(Self.commaList(value).prefix(20))
-              if names != c.config.conversation.discordDisplayNames { c.config.conversation.discordDisplayNames = names }
-            }
-        } header: {
-          Text("Discord")
-        } footer: {
-          Text("Autospeak matches the name by User Settings. Add server nicknames separated by commas. Identical names can be mistaken for yours.")
-        }
-      }
-      Section("Exclusions") {
-        TextField("Title or URL contains", text: $exclusions, axis: .vertical)
-          .lineLimit(2...5)
-          .onChange(of: exclusions) { _, value in
-            let list = Self.commaList(value)
-            if list != c.config.excludedTitleKeywords { c.config.excludedTitleKeywords = list }
-          }
-        Text("Separate keywords with commas. Private window detection depends on browser labels.")
-          .font(.caption).foregroundStyle(.secondary)
-      }
-    }
-  }
-
-  private static func commaList(_ value: String) -> [String] {
-    value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-  }
-
-  private var system: some View {
-    Form {
-      Section {
-        Toggle("Open at login", isOn: Binding(
-          get: { launchStatus == .enabled || launchStatus == .requiresApproval },
-          set: { on in
-            do {
-              if on { try SMAppService.mainApp.register() }
-              else { try SMAppService.mainApp.unregister() }
-              launchError = false
-            } catch { launchError = true }
-            launchStatus = SMAppService.mainApp.status
-          }))
-        if launchStatus == .requiresApproval || launchError {
-          Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }
-        }
-      }
-      Section("Codex") {
-        HStack {
-          Text(login)
-          Spacer()
-          Button("Check Login") { runLoginCheck() }
-        }
-        TextField("Executable", text: Binding(
-          get: { c.config.codexExecutablePath ?? "" },
-          set: { c.config.codexExecutablePath = $0.isEmpty ? nil : $0 }), prompt: Text("Auto-detect"))
-      }
-      Section("Permissions") {
-        permission("Device Control and Data Access", granted: AXIsProcessTrusted(), pane: "Privacy_Accessibility") {
-          tracker.requestAccessibilityPermissionIfNeeded()
-        }
-        permission("Screen Recording", granted: capture.hasScreenRecordingPermission(), pane: "Privacy_ScreenCapture") {
-          capture.requestScreenRecordingPermission()
-        }
-      }
-      if let reason = diagnostics.lastIssue {
-        Section("Last diagnostic") { Text(reason) }
-      }
-    }
-  }
-
-  private func permission(_ name: String, granted: Bool, pane: String, request: @escaping () -> Void) -> some View {
-    HStack {
-      Text(name)
-      Spacer()
-      if granted { Label("Granted", systemImage: "checkmark.circle").foregroundStyle(.secondary) }
-      else {
-        Button("Request") {
-          request()
-          if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane) {
-            NSWorkspace.shared.open(url)
-          }
-        }
-      }
-    }
+  init(_ title: String = "", @ViewBuilder content: () -> Content) {
+    self.title = title
+    self.content = content()
   }
 
   var body: some View {
-    TabView {
-      suggestions.tabItem { Label("Suggestions", systemImage: "text.bubble") }
-      history.tabItem { Label("History", systemImage: "clock") }
-      privacy.tabItem { Label("Apps & Privacy", systemImage: "hand.raised") }
-      system.tabItem { Label("System", systemImage: "gearshape") }
+    VStack(alignment: .leading, spacing: 8) {
+      if !title.isEmpty {
+        Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+      }
+      VStack(alignment: .leading, spacing: 0) { content }
+        .padding(.horizontal, 15)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 13))
+        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(.primary.opacity(0.09), lineWidth: 1))
     }
-    .formStyle(.grouped)
-    .frame(width: 570, height: 550)
-    .task {
-      modelID = c.config.codexModel ?? ""
-      hosts = c.config.allowedBrowserChatHosts.sorted().joined(separator: ", ")
-      exclusions = c.config.excludedTitleKeywords.joined(separator: ", ")
-      discordNames = c.config.conversation.discordDisplayNames.joined(separator: ", ")
-      models = CodexModel.available()
-      if login == "Unchecked" { runLoginCheck() }
+  }
+}
+
+struct SettingRow<Control: View>: View {
+  let title: String
+  let note: String?
+  let control: Control
+  init(_ title: String, _ note: String? = nil, @ViewBuilder control: () -> Control) {
+    self.title = title
+    self.note = note
+    self.control = control()
+  }
+
+  var body: some View {
+    HStack(alignment: .center, spacing: 12) {
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title).fixedSize(horizontal: false, vertical: true)
+        if let note { SettingsHint(note) }
+      }
+      Spacer(minLength: 0)
+      control.layoutPriority(1)
     }
-    .onChange(of: c.config.codexExecutablePath) { _, _ in
-      loginCheckGeneration += 1
-      login = "Unchecked"
+    .padding(.vertical, 11)
+  }
+}
+
+struct SettingsHint: View {
+  let text: String
+  init(_ text: String) { self.text = text }
+  var body: some View {
+    Text(text).font(.callout).foregroundStyle(Color.autospeakSecondary)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+}
+
+struct SettingSwitch: View {
+  let title: String
+  let note: String?
+  @Binding var value: Bool
+  init(_ title: String, _ note: String? = nil, value: Binding<Bool>) {
+    self.title = title
+    self.note = note
+    _value = value
+  }
+
+  var body: some View {
+    Toggle(isOn: $value) {
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title)
+        if let note { SettingsHint(note) }
+      }.frame(maxWidth: .infinity, alignment: .leading)
     }
+    .toggleStyle(.switch).controlSize(.small)
+    .accessibilityLabel(Text(title))
+    .accessibilityHint(Text(note ?? ""))
+    .padding(.vertical, 11)
+  }
+}
+
+struct KeyLabel: View {
+  let key: String
+  var body: some View {
+    Text(key).font(.system(size: 12, weight: .medium, design: .rounded))
+      .padding(.horizontal, 7).frame(minWidth: 23, minHeight: 21)
+      .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 5))
+      .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.primary.opacity(0.22)))
+  }
+}
+
+private struct SidebarMaterial: NSViewRepresentable {
+  func makeNSView(context: Context) -> NSVisualEffectView {
+    let view = NSVisualEffectView()
+    view.material = .sidebar
+    view.blendingMode = .behindWindow
+    return view
+  }
+  func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+}
+
+struct SettingsView: View {
+  @ObservedObject var c: AutospeakCoordinator
+  @ObservedObject var session: SettingsSession
+  @FocusState private var focusedPage: SettingsPage?
+  static let size = CGSize(width: 822, height: 664)
+  static let minimum = CGSize(width: 736, height: 500)
+
+  private var sidebar: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 9) {
+        AutospeakIcon().frame(width: 40, height: 40).accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 4) {
+          Text("Autospeak").font(.system(size: 16, weight: .semibold))
+          HStack(spacing: 5) {
+            Circle().fill(!session.access.ready ? .orange : c.config.isEnabled ? .green : .secondary)
+              .frame(width: 7, height: 7).accessibilityHidden(true)
+            Text(!session.access.ready ? "Setup needed" : c.config.isEnabled ? "Active" : "Paused")
+              .font(.callout).foregroundStyle(Color.autospeakSecondary)
+          }
+        }
+      }
+      .padding(.horizontal, 9).padding(.bottom, 23)
+      ForEach(SettingsPage.allCases) { page in
+        let selected = session.page == page
+        Button {
+          session.page = page
+        } label: {
+          HStack(spacing: 10) {
+            Image(systemName: page.symbol).font(.system(size: 15)).frame(width: 19)
+              .foregroundStyle(selected ? Color.white : .autospeak)
+              .accessibilityHidden(true)
+            Text(page.rawValue).fontWeight(selected ? .semibold : .regular)
+            Spacer(minLength: 0)
+            if page == .setup, !session.access.ready {
+              Image(systemName: "exclamationmark.circle.fill").accessibilityLabel("Permissions needed")
+            }
+          }
+          .foregroundStyle(selected ? Color.white : .primary)
+          .padding(.horizontal, 11).frame(height: 35)
+          .background(selected ? Color.autospeakFill : .clear, in: RoundedRectangle(cornerRadius: 9))
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($focusedPage, equals: page)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("settings." + String(describing: page))
+        .padding(.bottom, 3)
+      }
+      Spacer(minLength: 8)
+      if session.page != .setup || c.config.isEnabled {
+        Divider().padding(.bottom, 13)
+        Button {
+          c.config.isEnabled.toggle()
+        } label: {
+          Label(c.config.isEnabled ? "Pause Autospeak" : "Enable Autospeak",
+                systemImage: c.config.isEnabled ? "pause.circle" : "play.circle")
+            .frame(maxWidth: .infinity)
+        }
+        .controlSize(.large)
+        .disabled(!c.config.isEnabled && !session.access.ready)
+      }
+    }
+    .onMoveCommand { direction in
+      let pages = SettingsPage.allCases
+      guard let focusedPage, let index = pages.firstIndex(of: focusedPage),
+            direction == .down || direction == .up else { return }
+      let next = min(pages.count - 1, max(0, index + (direction == .down ? 1 : -1)))
+      session.page = pages[next]
+      self.focusedPage = session.page
+    }
+    .padding(.horizontal, 13).padding(.top, 46).padding(.bottom, 17)
+    .frame(width: 201)
+    .background(SidebarMaterial())
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("Settings pages")
+  }
+
+  var body: some View {
+    HStack(spacing: 0) {
+      sidebar
+      Rectangle().fill(.primary.opacity(0.12)).frame(width: 1)
+      VStack(alignment: .leading, spacing: 0) {
+        Text(session.page.rawValue).font(.system(size: 24, weight: .semibold))
+          .accessibilityAddTraits(.isHeader)
+          .padding(.top, 33).padding(.bottom, 13).padding(.horizontal, 28)
+        ScrollView {
+          VStack(alignment: .leading, spacing: 17) {
+            switch session.page {
+            case .suggestions: SuggestionSettings(c: c, session: session)
+            case .models: ModelSettings(c: c, session: session)
+            case .history: HistorySettings(c: c, session: session)
+            case .privacy: PrivacySettings(c: c)
+            case .shortcuts: ShortcutSettings(c: c, session: session)
+            case .setup: SetupSettings(c: c, session: session)
+            }
+          }
+          .frame(maxWidth: 690, alignment: .leading)
+          .padding(.horizontal, 28).padding(.bottom, 26).padding(.top, 3)
+          .frame(maxWidth: .infinity)
+        }
+        .id(session.page)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .background(Color(nsColor: .windowBackgroundColor))
+    }
+    .tint(Color.autospeakFill)
+    .ignoresSafeArea()
+  }
+}
+
+extension NSWindow {
+  /// A hosting view installed directly as the window content can reset
+  /// contentMinSize during subsequent SwiftUI layout passes.
+  func host<Content: View>(_ root: Content, minimum: CGSize) {
+    let container = NSView(frame: CGRect(origin: .zero, size: frame.size))
+    let hostedView = NSHostingView(rootView: root)
+    hostedView.sizingOptions = []
+    hostedView.frame = container.bounds
+    hostedView.autoresizingMask = [.width, .height]
+    container.addSubview(hostedView)
+    contentView = container
+    contentMinSize = minimum
+  }
+}
+
+@MainActor enum SettingsWindow {
+  static func make(_ c: AutospeakCoordinator, session: SettingsSession, restoreFrame: Bool = true) -> NSWindow {
+    let window = NSWindow(contentRect: CGRect(origin: .zero, size: SettingsView.size),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                          backing: .buffered, defer: false)
+    window.title = "Autospeak Settings"
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.isReleasedWhenClosed = false
+    window.host(SettingsView(c: c, session: session), minimum: SettingsView.minimum)
+    window.setContentSize(SettingsView.size)
+    if restoreFrame {
+      window.center()
+      window.setFrameAutosaveName("AutospeakSettings")
+    }
+    return window
+  }
+
+  /// Accessory apps have no default Edit menu. Give text fields the same
+  /// editing commands as standard macOS controls when our own app is active.
+  static func installCommands(target: MenuBarController) {
+    guard NSApplication.shared.mainMenu == nil else { return }
+    let bar = NSMenu()
+    let app = NSMenu(title: "Autospeak")
+    bar.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = app
+    app.addItem(withTitle: "Settings…", action: #selector(MenuBarController.openSettings), keyEquivalent: ",").target = target
+    app.addItem(.separator())
+    app.addItem(withTitle: "Quit Autospeak", action: #selector(MenuBarController.quit), keyEquivalent: "q").target = target
+    let file = NSMenu(title: "File")
+    bar.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = file
+    file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    let edit = NSMenu(title: "Edit")
+    bar.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = edit
+    edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+    edit.addItem(.separator())
+    edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    NSApplication.shared.mainMenu = bar
   }
 }

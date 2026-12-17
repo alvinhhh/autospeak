@@ -23,6 +23,7 @@ if args.first == "--simulate-render", args.count == 2 {
     mock: args.contains("--simulate-live") ? MockSuggestionBackend() : nil,
     requestPermissionsOnLaunch: args == ["--request-permissions"]
   )
+  app.delegate = controller
   if args.contains("--settings") { controller.openSettings() }
   withExtendedLifetime(controller) { app.run() }
 } else {
