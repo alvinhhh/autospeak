@@ -1,4 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#7c3aed"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">A</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
+  <defs>
+    <linearGradient id="tile" x1="16%" x2="84%" y1="2%" y2="100%">
+      <stop stop-color="#9c6eff"/>
+      <stop offset=".5" stop-color="#6645ed"/>
+      <stop offset="1" stop-color="#3321a3"/>
+    </linearGradient>
+  </defs>
+  <rect width="96" height="96" rx="22" fill="url(#tile)"/>
+  <g fill="white">
+    <rect x="15" y="21" width="66" height="49" rx="16"/>
+    <path d="M30 66 Q30 74 26 79 Q38 78 47 65Z"/>
+  </g>
+  <g fill="#5030c7">
+    <rect x="27" y="35" width="42" height="6" rx="3"/>
+    <rect x="27" y="50" width="21" height="6" rx="3"/>
+    <rect x="54" y="45" width="4" height="16" rx="2"/>
+  </g>
 </svg>

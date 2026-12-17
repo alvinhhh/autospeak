@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Shared by the local app builder and the disk image builder.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$root"
+plist="$root/scripts/packaging/Info.plist"
+version="$(plutil -extract CFBundleShortVersionString raw -o - "$plist")"
+build_number="$(plutil -extract CFBundleVersion raw -o - "$plist")"
+dist="$root/dist"
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+select_identity() {
+  local kind wanted matches count
+  kind="Apple Development"
+  if [[ "$1" == release ]]; then kind="Developer ID Application"; fi
+  wanted="${AUTOSPEAK_SIGN_IDENTITY:-}"
+  matches="$(security find-identity -v -p codesigning | awk -v kind="$kind" -v wanted="$wanted" '
+    index($0, "\"" kind ":") && (wanted == "" || $2 == wanted) {print $2}')"
+  count="$(printf '%s\n' "$matches" | awk 'NF {count++} END {print count+0}')"
+  if [[ "$count" == 0 && "$1" == development && -z "$wanted" ]]; then
+    printf 'No Apple Development identity. Using an ad hoc signature for local testing.\n' >&2
+    identity=-
+  elif [[ "$count" == 0 ]]; then
+    fail "No matching $kind signing identity. See DISTRIBUTION.md."
+  elif [[ "$count" != 1 ]]; then
+    fail "Select one $kind identity with AUTOSPEAK_SIGN_IDENTITY (certificate SHA-1)."
+  else
+    identity="$matches"
+  fi
+  stamp="--timestamp=none"
+  if [[ "$1" == release ]]; then stamp=--timestamp; fi
+}
+
+prepare_support() {
+  swiftc -swift-version 6 -parse-as-library Sources/AutospeakApp/UI/AutospeakIcon.swift \
+    scripts/packaging/PackageSupport.swift -o "$1/pack"
+}
+
+verify_app() {
+  local app="$1" mode="$2" architecture="$3" binary
+  codesign --verify --deep --strict --all-architectures '-R=identifier "com.alvin.autospeak"' "$app"
+  for binary in "$app/Contents/MacOS/AutospeakApp" "$app/Contents/MacOS/AutospeakInference" \
+                "$app/Contents/Frameworks/llama.framework/Versions/A/llama"; do
+    if [[ "$architecture" == universal ]]; then
+      xcrun lipo "$binary" -verify_arch arm64 x86_64
+    else
+      [[ "$(xcrun lipo -archs "$binary")" == "$architecture" ]] || fail "Wrong architecture for $binary"
+    fi
+    if [[ "$mode" == release ]]; then
+      local signature
+      signature="$(codesign -dvvv "$binary" 2>&1)"
+      grep -q '^Authority=Developer ID Application:' <<< "$signature" || fail "Invalid distribution signature on $binary"
+      grep -q '^Timestamp=' <<< "$signature" || fail "No secure timestamp on $binary"
+      grep -q '(runtime)' <<< "$signature" || fail "Missing hardened runtime on $binary"
+    fi
+  done
+  [[ "$(plutil -extract CFBundleVersion raw -o - "$app/Contents/Info.plist")" == "$build_number" ]] || fail "Unexpected build number"
+  [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" == "$version" ]] || fail "Unexpected app version"
+  for license in llama.cpp LiquidAI; do
+    cmp "LocalModel/Licenses/$license.txt" "$app/Contents/Resources/Licenses/$license.txt"
+  done
+  [[ -s "$app/Contents/Resources/AppIcon.icns" ]] || fail "App icon is missing"
+}
+
+build_app() {
+  local work="$1" app="$2" mode="$3" architecture="$4" arch runtime source_runtime binary
+  local contents="$app/Contents" mac="$app/Contents/MacOS" resources="$app/Contents/Resources"
+  local framework="$contents/Frameworks/llama.framework"
+  local -a slices app_bins helper_bins
+  slices=("$architecture")
+  if [[ "$architecture" == universal ]]; then slices=(x86_64 arm64); fi
+  app_bins=()
+  helper_bins=()
+  [[ ! -e "$app" && ! -L "$app" ]] || fail "Build directory already occupied."
+  for arch in "${slices[@]}"; do
+    swift build -c release --arch "$arch" --jobs 3 --product AutospeakApp -Xswiftc -Osize -Xlinker -dead_strip
+    swift build --package-path LocalModel -c release --arch "$arch" --jobs 3 --product AutospeakInference \
+      -Xswiftc -Osize -Xlinker -dead_strip -Xlinker -rpath -Xlinker '@executable_path/../Frameworks'
+    app_bins+=("$root/.build/$arch-apple-macosx/release/AutospeakApp")
+    helper_bins+=("$root/LocalModel/.build/$arch-apple-macosx/release/AutospeakInference")
+  done
+  mkdir -p "$mac" "$resources/Licenses" "$contents/Frameworks" "$work/AppIcon.iconset"
+  cp "$plist" "$contents/Info.plist"
+  printf 'APPL????' > "$contents/PkgInfo"
+  cp LocalModel/Licenses/{llama.cpp,LiquidAI}.txt "$resources/Licenses/"
+  "$work/pack" icon "$work/AppIcon.iconset"
+  iconutil -c icns "$work/AppIcon.iconset" -o "$resources/AppIcon.icns"
+  xcrun lipo -create "${app_bins[@]}" -output "$mac/AutospeakApp"
+  xcrun lipo -create "${helper_bins[@]}" -output "$mac/AutospeakInference"
+  # Only the runtime, its resources and the standard framework symlinks ship.
+  source_runtime="$(dirname "${helper_bins[0]}")/llama.framework/Versions/A"
+  runtime="$framework/Versions/A/llama"
+  mkdir -p "$framework/Versions/A"
+  ditto "$source_runtime/Resources" "$framework/Versions/A/Resources"
+  ln -s A "$framework/Versions/Current"
+  ln -s Versions/Current/llama "$framework/llama"
+  ln -s Versions/Current/Resources "$framework/Resources"
+  if [[ "$architecture" == universal ]]; then
+    cp "$source_runtime/llama" "$runtime"
+  else
+    xcrun lipo -thin "$architecture" "$source_runtime/llama" -output "$runtime"
+  fi
+  for binary in "$runtime" "$mac/AutospeakInference" "$mac/AutospeakApp"; do
+    if codesign -d "$binary" 2>/dev/null; then codesign --remove-signature "$binary"; fi
+    strip -S -x "$binary"
+    chmod 755 "$binary"
+  done
+  for binary in "$framework" "$mac/AutospeakInference" "$app"; do
+    codesign --force --options runtime "$stamp" --sign "$identity" "$binary"
+  done
+  verify_app "$app" "$mode" "$architecture"
+  printf 'Verified Autospeak %s (%s) · %s\n' "$version" "$build_number" "$architecture"
+}

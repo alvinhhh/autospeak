@@ -19,24 +19,53 @@ To include the suggestion in a screenshot, press Command–Shift–4 and drag ar
 
 In Discord and Instagram Direct, click a reply in More Details to preview it in the textbox. Press Tab to insert it. For a reply too long to fit, use its number after reading the full text in More Details. In Messages, clicking inserts the reply directly.
 
-## Settings
+## Getting started
 
-Open the text bubble in the menu bar and choose **Settings**.
+Open Autospeak from Applications and use **Setup** to allow Device Control (Accessibility) and Screen & System Audio Recording. Choose a reply model, then click **Enable Autospeak**. New installs start paused. Find the speech bubble in the menu bar or reopen the app from Finder to reach Settings.
 
-- **Inline replies** in Suggestions selects Codex or **On this Mac**. On an Apple silicon Mac, download the optional 731 MB model in Settings first. After installation, **On-Device Replies** in the menu bar also switches between them. The selected Codex model stays saved.
-- **Local context** defaults to recent and relevant messages from the selected history. It keeps the latest incoming post separate and selects up to six earlier messages for context. **Full selected history** uses the available interval up to the app limits and the model’s 32,768-token window. The newest text takes priority when space runs out. Very long histories can take over a minute.
-- **Use Codex for ⌥R** lets you ask Codex for a fresh reply while automatic replies and draft completions stay on the Mac. With **On this Mac** selected and the switch off, Option–R returns to the textbox and refreshes locally even when the Details panel is open. Opening **More Details** with Option–D, choosing **Refresh via Codex** or asking a follow-up uses Codex. Previewing a truncated reply with Tab makes no request.
-- **Codex model** lists models from the local Codex model cache. Select Codex default, choose a listed model or apply a custom model ID. Account and model availability depend on the signed-in Codex installation.
-- **Codex inline speed** is saved separately for each Codex model. Standard is the default. Fast and Ultrafast can use more of your plan allowance. Ultrafast appears only for models that advertise it. More Details and follow-up questions use Standard. Autospeak checks the completed Codex reply and the current chat before displaying it, while the CLI finishes shutting down.
-- **Instant suggestions** is on by default. Common greetings, thanks, invitations and familiar endings can appear without running a model. For a Discord GIF in an English conversation, Autospeak can suggest asking where it came from. Other messages and custom styles use the selected model. The counters distinguish instant or cached results, on-device inference and Codex requests.
+For a build to share with other Mac users, follow [Distributing Autospeak](DISTRIBUTION.md). The local test disk image is for the build Mac only.
+
+## Models
+
+Open **Settings → Models**. Pick a command-line tool, set its model and click **Apply**. A draft provider change has no effect on active chats. Autospeak remembers each tool’s model ID and optional executable path separately. Pick **Executable** to override auto-detection. **Check Sign-In** is available on demand for Codex and Claude Code.
+
+| Provider | Command | Model choice |
+| --- | --- | --- |
+| Codex | `codex` | Default, a model from the local catalog, or a custom ID |
+| [Claude Code](https://code.claude.com/docs/en/cli-reference) | `claude` | Default, an alias such as `sonnet`, or a model ID |
+| [Gemini CLI](https://geminicli.com/docs/cli/headless/) | `gemini` | Default or a model ID |
+| [GitHub Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | `copilot` | Default, `auto`, or a supported ID |
+| [Ollama](https://docs.ollama.com/cli) | `ollama` | An installed name from `ollama list` |
+| [LM Studio](https://lmstudio.ai/docs/cli/local-models/chat) | `lms` | A local identifier from `lms ls` |
+| [LLM](https://llm.datasette.io/en/stable/usage.html) | `llm` | An ID from `llm models`, including configured [plugins](https://llm.datasette.io/en/stable/plugins/directory.html) |
+
+Install, configure and sign into the chosen CLI separately. LLM plugins can expose additional providers such as Mistral and OpenRouter. Autospeak checks executable ownership and permissions. If detection fails, choose the trusted executable itself. Shell aliases and shell startup files are not used. Configure credentials through the tool’s own login or key store. Autospeak does not pass API keys from your shell environment.
+
+The selected CLI handles **More Details** and follow-ups. For inline replies choose that CLI or **On this Mac**. Download the optional 731 MB LiquidAI model in Models to use on-device replies. When local replies are primary, the **Use [provider] for ⌥R** switch controls manual refresh. If off, Option–R returns to the textbox and refreshes locally even when Details is open. Previewing a cut-off reply with Tab makes no request.
+
+**Temporary local replies** is optional. When a CLI is handling an inline request, the on-device model can offer a reply first, including a completion for a draft. The CLI can replace it only while the editor, draft and conversation still match. Tab, Option–Tab or opening the full preview keeps the selected text. If the CLI fails, an already verified local reply can stay visible. Low Power Mode and high thermal pressure suppress this extra inference. This switch neither enables preparation across chats nor reduces the cost of a CLI request already sent.
+
+**Local context** defaults to recent and relevant messages from the selected history. It keeps the latest incoming post separate and selects up to six earlier messages for context. **Full selected history** uses the available interval up to the app limits and the model’s 32,768-token window. The newest text takes priority when space runs out. Very long histories can take over a minute.
+
+**Codex inline speed** is saved separately for each Codex model. Standard is the default. Fast and Ultrafast can use more of your plan allowance. Ultrafast appears only for models that advertise it. More Details and follow-up questions use Standard. Autospeak checks the completed Codex reply and the current chat before displaying it, while the CLI finishes shutting down.
+
+Recent CLI versions with noninteractive input and the required flags are needed. Provider adapters are covered by offline command and response fixtures. Check compatibility with the CLI and account you intend to use. Autospeak passes chat text through standard input and validates structured replies before showing them. It does not automatically retry with another provider. A CLI may use cloud services, keep history or run its own local plugins and hooks. Use only trusted tools with settings appropriate for your conversations.
+
+## Suggestions and privacy
+
+- **Instant suggestions** is on by default. Common greetings, thanks, invitations and familiar endings can appear without running a model. For a Discord GIF in an English conversation, Autospeak can suggest asking where it came from. Other messages and custom styles use the selected model. The counters distinguish instant or cached results, on-device inference and CLI requests.
 - **Match my messages** uses up to 40 recent outgoing messages within the active chat’s time and character limits. It adjusts phrasing, capitalization, length, punctuation and abbreviations. A repeated emoji can follow the same expression. Local completions use a restricted vocabulary for repeated endings. The model gets a short style summary. Recognized outgoing messages stay out of the reply transcript even when this setting is off.
 - **Continue While Typing** is off by default. Turn it on in Settings or the menu bar to complete a single-line draft at the end of the text. After a pause, the model can receive the draft and the active chat. Matching prefixes and common phrases can complete locally, even partway through a new sentence. Tab adds only the ending. Moving the caret into the text or selecting text suspends completion.
-- **Suggest automatically** controls background requests. For on-device inference, the empty textbox pause defaults to zero and the typing pause to 0.15 seconds. Codex keeps its own typing pause and minimum request interval. With Instant suggestions on, Codex waits 0.15 seconds by default on a directly identified empty textbox. More Details and manual refresh can bypass the automatic interval. Request counts include cancelled and failed attempts.
-- **Prepare Recent Replies** in the menu bar or **Prepare recent replies** in Suggestions lets an automatic reply finish when you switch away. The on-device model can also start a delayed reply from messages already read in that chat. No new Codex request starts in the background. The setting is off by default. The **Prepared replies reused** counter shows how often you return to a prepared reply or resume a request.
+- **Suggest automatically** controls background requests. For on-device inference, the empty textbox pause defaults to zero and the typing pause to 0.15 seconds. The CLI keeps its own typing pause and minimum request interval. With Instant suggestions on, the CLI waits 0.15 seconds by default on a directly identified empty textbox. More Details and manual refresh can bypass the automatic interval. Request counts include cancelled and failed attempts.
+- **Prepare Recent Replies** in the menu bar or **Prepare recent replies** in Suggestions lets an automatic reply finish when you switch away. The on-device model can also start a delayed reply from messages already read in that chat. No new CLI request starts in the background. The setting is off by default. The **Prepared replies reused** counter shows how often you return to a prepared reply or resume a request.
 - **History** defaults to 24 hours and 16,000 characters. Choose Visible only or a window from one minute to seven days, change the character budget, and set how often to check for changes. Newest messages take priority. The menu shows how much context was available.
-- **Apps & Privacy** controls supported applications, additional browser hosts and excluded title or URL keywords. Use **Pause** to stop reading chat context and clear the active session.
-- Under **Apps & Privacy → Discord**, add server nicknames in **Other display names** if they differ from the name near User Settings. Autospeak uses exact display names. Two people with the same name can be mistaken for each other. Instagram uses message alignment when available. Messages uses outgoing bubble labels. Screen text and unassigned senders are excluded from the local style profile.
-- **System** shows permissions, Codex login status, the executable path and the optional Open at login setting.
+- **Apps & Privacy** controls supported applications, additional browser hosts and excluded title or URL keywords. Use **Pause Autospeak** to stop reading chat context and clear the active session.
+- Under **Apps & Privacy → Discord nicknames**, add server nicknames in **Other display names** if they differ from the name near User Settings. Autospeak uses exact display names. Two people with the same name can be mistaken for each other. Instagram uses message alignment when available. Messages uses outgoing bubble labels. Screen text and unassigned senders are excluded from the local style profile.
+- **Shortcuts** lists the active key bindings and can render example textboxes without opening real chats.
+- **Setup** shows permissions, Open at login, diagnostics and request counts for this session.
+
+A visible reply has no fixed timer. An app switch, an edit, a new message, a changed target, lost access or an expired history window can still clear it. During a brief Accessibility interruption, Autospeak hides the overlay and revokes Tab immediately. For up to one second it can restore the reply if the same empty field returns and a fresh read verifies the conversation and messages. That check does not make a new model request.
+
 
 ## What Autospeak can read
 
@@ -46,7 +75,7 @@ Autospeak looks for the active conversation and can use up to 512 loaded message
 
 Messages uses the transcript beside the editor. Discord uses the current channel and [message ID timestamps](https://docs.discord.com/developers/reference#snowflakes). Instagram uses message groups and the time labels the page exposes. Group times and clock-only labels are estimates. Visible messages without usable times can be counted from when first seen. Turn off **Include visible messages without timestamps** for a stricter cutoff. This also excludes untimed text from on-device text recognition.
 
-The active app window can be captured locally for textbox appearance and text recognition. Additional browser hosts can use screen text without verified senders. Automatic requests use text. With **Visible only** history, More Details can optionally include an image. Autospeak copies pixels from identified incoming message areas, blanks the rest and checks the result for sensitive text. It omits the image if the list is incomplete, the layout changes during capture or no eligible areas are available. Sender detection, text recognition, pattern-based redaction and private-window detection have limits. Exclude sensitive chats or pause the app before opening them.
+The active app window can be captured locally for textbox appearance and text recognition. Additional browser hosts can use screen text without verified senders. Automatic requests use text. With Codex and **Visible only** history, More Details can optionally include an image. Other providers receive text only. Autospeak copies pixels from identified incoming message areas, blanks the rest and checks the result for sensitive text. It omits the image if the list is incomplete, the layout changes during capture or no eligible areas are available. Sender detection, text recognition, pattern-based redaction and private-window detection have limits. Exclude sensitive chats or pause the app before opening them.
 
 Autospeak keeps the active history and style profile in memory. It can reuse up to eight responses for an exact chat and transcript match, for up to five minutes. Draft endings are limited to the same field for 30 seconds. Switching apps clears the active history, draft, style profile and screen images. Tab checks the target and conversation again before inserting.
 
@@ -54,19 +83,19 @@ With **Prepare Recent Replies** enabled, Autospeak keeps inline replies and mess
 
 When you return, Autospeak verifies the editor and reads the conversation again before showing a suggestion. A new message, even one that repeats the last question, gets a fresh evaluation. Sent replies suppress repeat suggestions. Autospeak can complete an exact prefix you already typed when **Continue While Typing** is on. Unverified screen text, drafts and screenshots are excluded from preparation. **Clear Memory**, **Pause**, settings changes and sleep clear prepared replies. Memory pressure releases inactive replies and the idle local model.
 
-On-device inference uses [LiquidAI LFM2.5 1.2B Instruct](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF) with a bundled llama.cpp helper. The model file lives in `~/Library/Application Support/Autospeak/Models`. Autospeak verifies its SHA-256 digest, sends requests to the helper over private pipes and clears its conversation state after each request. The helper exits after 90 seconds of inactivity. The first response after a cold start can take longer. A failed on-device request never switches to Codex automatically. Review suggestions before accepting them. Small models can misread the conversation or guess facts.
+On-device inference uses [LiquidAI LFM2.5 1.2B Instruct](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF) with a bundled llama.cpp helper. The model file lives in `~/Library/Application Support/Autospeak/Models`. Autospeak verifies its SHA-256 digest, sends requests to the helper over private pipes and clears its conversation state after each request. The helper exits after 90 seconds of inactivity. The first response after a cold start can take longer. A failed on-device request never switches to a CLI automatically. Review suggestions before accepting them. Small models can misread the conversation or guess facts.
 
-Codex requests use the signed-in Codex CLI. Request files are temporary. Clearing memory cannot retract a request already sent. Settings, including custom style text and Discord nicknames, persist on this Mac.
+Autospeak’s own request files are temporary. Clearing memory cannot retract a request already sent. Settings, including custom style text and Discord nicknames, persist on this Mac.
 
 ## Performance checks
 
 Run `./scripts/benchmark.sh --check --soak` to exercise the suggestion engine and renderer offline. Run `./scripts/benchmark.sh --idle` with the installed app running and a non-chat app in front to collect 90 seconds of macOS process counters. See [Benchmark results and methodology](Benchmarks/README.md) for workloads, measurements and the optional model test.
 
-Run `./scripts/benchmark.sh --panel` to check the nonactivating panel outside the desktop. It verifies that alternating caret captures keep the same image and reply, then checks typing and insertion in fictional editors for all three apps.
+Run `./scripts/benchmark.sh --panel --preview --check` with the local model installed to time temporary suggestions against a simulated three-second CLI. Run `./scripts/benchmark.sh --panel` to check the nonactivating panel outside the desktop. It verifies that alternating caret captures keep the same image and reply, then checks typing and insertion in fictional editors for all three apps.
 
-## Setup
+## Building locally
 
-Use macOS 14 or later and a Swift 6 toolchain. Codex features require a signed-in Codex CLI. The Apple silicon app build downloads a checksum-pinned llama.cpp framework. The model is a separate optional download. See the bundled [runtime license](LocalModel/Licenses/llama.cpp.txt) and [model license](LocalModel/Licenses/LiquidAI.txt). Build and install with the app closed.
+Use macOS 14 or later and a Swift 6 toolchain. The build downloads a checksum-pinned llama.cpp framework. The model is a separate optional download. See the bundled [runtime license](LocalModel/Licenses/llama.cpp.txt) and [model license](LocalModel/Licenses/LiquidAI.txt). Build and install with the app closed.
 
 ~~~sh
 swift test
@@ -87,4 +116,4 @@ swift build
 .build/debug/AutospeakApp --simulate-render /tmp/AutospeakVisualCheck
 ~~~
 
-The separate **--simulate-live** mode reads the active chat and uses canned replies without calling Codex. It can still insert drafts on Tab. In an empty Discord textbox with a suggestion, press Option–R and then Option–Tab once to select the emoji example. Tab should insert one copy and leave More Details closed.
+The separate **--simulate-live** mode reads the active chat and uses canned replies without calling a CLI. It can still insert drafts on Tab. In an empty Discord textbox with a suggestion, press Option–R and then Option–Tab once to select the emoji example. Tab should insert one copy and leave More Details closed.

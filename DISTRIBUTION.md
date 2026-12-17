@@ -1,0 +1,61 @@
+# Distributing Autospeak for macOS
+
+For direct downloads outside the Mac App Store, share the **notarized disk image** and its SHA-256 checksum. Files marked `LOCAL-TEST` are for development on the build Mac. They are not notarized. Keep the developer app in `dist/Autospeak.app` local, too.
+
+## What recipients need
+
+- macOS 14 or later. The default image contains Apple silicon and Intel binaries for the app, inference helper and llama.cpp. Test the app on each Mac architecture you intend to support.
+- A configured [model provider](README.md#models) for CLI replies and More Details. Each person uses their own installation and account. The optional 731 MB on-device model downloads separately through Models.
+- Permission to control the editor and read the active window. Each person grants these in Setup. The disk image contains no accounts, message history, model weights or permissions from the build Mac.
+
+## Check the build locally
+
+Use Xcode with a Swift 6 toolchain and the macOS command-line tools. The first build needs the checksum-pinned llama.cpp framework, which SwiftPM can reuse from its cache.
+
+~~~sh
+swift test --jobs 3
+swift test -c release --jobs 3 -Xswiftc -Osize
+./scripts/benchmark.sh --check --soak
+./scripts/distribute.sh --test
+~~~
+
+The last command builds the app, creates a read-only drag-to-Applications image, mounts it without opening Finder, copies the app to a temporary folder, ejects the image and runs a visual simulation from the copy. It checks executable slices, signatures, version, licenses, icon and nine sample renders. It makes no model requests. Use `--test --native` to limit the build to this Mac’s processor.
+
+To inspect light, dark and compact versions of the native windows, set `AUTOSPEAK_INTERFACE_PREVIEWS` to an empty output folder in a logged-in Mac session.
+
+~~~sh
+preview_dir="$(mktemp -d)"
+AUTOSPEAK_INTERFACE_PREVIEWS="$preview_dir" swift test --filter InterfaceTests
+open "$preview_dir"
+~~~
+
+## Set up Apple signing once
+
+1. Use an Apple Developer Program team. Have the Account Holder create a [Developer ID Application certificate](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/). Install it with its private key in the signing Mac’s Keychain. Apple Development and Developer ID Installer certificates cannot sign this release.
+2. Run `security find-identity -v -p codesigning`. If more than one Developer ID Application identity is available, set `AUTOSPEAK_SIGN_IDENTITY` to the certificate SHA-1 fingerprint printed for the intended identity.
+3. Run `xcrun notarytool store-credentials "Autospeak"` in Terminal and follow Apple’s prompts. Keep the credentials in Keychain. The build reads the profile name only. See Apple’s [notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) and [command-line workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).
+
+## Build a release
+
+Update `CFBundleShortVersionString` and increment `CFBundleVersion` in [Info.plist](scripts/packaging/Info.plist). Keep the bundle identifier and signing team stable for upgrades. Commit and push the tested source revision before publishing the corresponding image.
+
+~~~sh
+export AUTOSPEAK_NOTARY_PROFILE=Autospeak
+./scripts/distribute.sh --release
+~~~
+
+This is the **online** step. It uses the Developer ID Application identity to sign the framework, helper and app in that order, with hardened runtime and secure timestamps. It submits an archive of the app to Apple, staples and validates the accepted ticket, and repeats notarization for the signed disk image. It checks the image and the copied app with Gatekeeper. A failed check stops the release. For an invalid submission, use the identifier printed by the command with `xcrun notarytool log SUBMISSION_ID --keychain-profile Autospeak`.
+
+Only after a successful release run, take the new `dist/Autospeak-<version>-universal.dmg` and matching `.dmg.sha256`. Keep the checksum beside the image. Verify from the directory containing both files with `shasum -a 256 -c Autospeak-<version>-universal.dmg.sha256`, replacing `<version>` with the version number.
+
+## Check before sharing
+
+1. Download the candidate like a recipient would on a separate Mac or fresh macOS account. Leave Gatekeeper enabled. Verify the checksum, open the image, drag Autospeak to Applications, eject and launch from Applications.
+2. Check that Setup opens with automation paused. Verify permissions, model selection and launch at login. Review the [runtime](LocalModel/Licenses/llama.cpp.txt) and [model](LocalModel/Licenses/LiquidAI.txt) licenses for your distribution.
+3. Use a fictional conversation and an empty composer. Check Tab, Option–Tab, Escape, Backspace, app switches and an incoming message while a reply is pending. Test each CLI you intend to advertise with a test account before promising provider compatibility. Confirm the optional on-device download on a fresh installation.
+4. Quit, replace the app with the candidate and verify that an existing user’s settings survive. Keep the previous signed release for rollback. To roll back, quit Autospeak and replace the app in Applications with the earlier signed copy. Leave the user’s preferences and model directory in place.
+5. Share the verified release image and checksum over HTTPS or as release assets accessible to the intended recipients. A private repository requires repository access.
+
+## Installation note to send with the image
+
+> Open the disk image, drag Autospeak to Applications and eject the disk image. Open Autospeak from Applications. In Setup, allow both Mac permissions and choose a reply model. Select Enable Autospeak. Click the speech bubble in the menu bar for settings. Tab inserts a suggestion, Option–Tab changes it and Escape dismisses it. You decide when to send.
