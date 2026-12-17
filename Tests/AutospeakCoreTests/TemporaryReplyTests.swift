@@ -34,6 +34,8 @@ import os
     var current = composerFixture()
     var recheck: CheckedContinuation<Void, Never>?
     var holdRecheck = false
+    enum ReadGap { case empty, unavailable, denied }
+    var gaps = [ReadGap]()
     let patch = CGContext(data: nil, width: 16, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
     func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
@@ -45,6 +47,13 @@ import os
         if holdRecheck {
             holdRecheck = false
             await withCheckedContinuation { recheck = $0 }
+        }
+        if !gaps.isEmpty {
+            switch gaps.removeFirst() {
+            case .empty: return .init(transcript: "", page: .init(messages: []))
+            case .unavailable: throw AutospeakError.captureUnavailable("Transcript still loading")
+            case .denied: throw AutospeakError.privacyBlocked("Permission denied")
+            }
         }
         return .init(transcript: "", page: .init(messages: messages))
     }
@@ -278,6 +287,120 @@ final class TemporaryReplyTests: XCTestCase {
             if !changed { await c.handleKeyEvent(.escape) }
             await c.pollCaptureIfNeeded()
             XCTAssertFalse(c.needsInlineCheck)
+            XCTAssertEqual(chat.primary.calls, 1)
+        }
+    }
+
+    @MainActor func testOneMissingTranscriptReadDoesNotLoseAnExistingManualReply() async throws {
+        for field in [composerFixture(),
+                      composerFixture("com.hnc.Discord", url: "https://discord.com/channels/@me/123", placeholder: "Message #general"),
+                      composerFixture("com.google.Chrome", url: "https://www.instagram.com/direct/t/123/", placeholder: "Message...")] {
+            let chat = ActiveChat()
+            chat.current = field
+            let c = chat.coordinator(enabled: false)
+            c.config.conversation.automaticSuggestions = false
+            await c.handleFocusUpdate(field)
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            await c.handleKeyEvent(.tab(modifiers: .option))
+            let chosen = try XCTUnwrap(c.activeDisplayedToken)
+            XCTAssertEqual(chosen.text, "primary 2")
+            chat.clock.withLock { $0.addTimeInterval(620) }
+            for gap in [ActiveChat.ReadGap.empty, .unavailable] {
+                let count = chat.checks
+                chat.gaps = [gap]
+                await c.pollCaptureIfNeeded()
+                XCTAssertEqual(c.activeDisplayedToken, chosen, field.bundleIdentifier)
+                XCTAssertEqual(chat.checks, count + 2)
+                XCTAssertEqual(chat.primary.calls, 1)
+            }
+            let count = chat.checks
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.checks, count + 1)
+            await c.handleKeyEvent(.tab(modifiers: []), expectedToken: chosen)
+            XCTAssertEqual(chat.inserted, ["primary 2"])
+        }
+    }
+
+    @MainActor func testMissingTranscriptRetryIsBoundedAndCannotReviveAnOldReply() async throws {
+        for event in ["empty", "error", "changed", "answered", "denied", "lost focus"] {
+            let chat = ActiveChat()
+            let c = chat.coordinator(enabled: false)
+            c.config.conversation.automaticSuggestions = false
+            await c.handleFocusUpdate(chat.current)
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            let chosen = try XCTUnwrap(c.activeDisplayedToken)
+            chat.gaps = [.empty]
+            switch event {
+            case "empty": chat.messages = []
+            case "error": chat.gaps = [.unavailable, .unavailable]
+            case "changed": chat.messages = [.init(chat.messages[0].text, author: .other, id: "2")]
+            case "answered": chat.messages.append(.init("already answered", author: .me, id: "2"))
+            case "denied": chat.gaps = [.denied]
+            default: chat.holdRecheck = true
+            }
+            let count = chat.checks
+            let poll = Task { await c.pollCaptureIfNeeded() }
+            if event == "lost focus" {
+                try await chat.waitFor { chat.recheck != nil }
+                chat.current = composerFixture(title: "Different chat")
+                chat.recheck?.resume()
+                chat.recheck = nil
+            }
+            await poll.value
+            XCTAssertNil(c.activeDisplayedToken, event)
+            XCTAssertFalse(c.needsInlineCheck, event)
+            XCTAssertEqual(chat.checks - count, ["denied", "lost focus"].contains(event) ? 1 : 2, event)
+            await c.handleKeyEvent(.tab(modifiers: []), expectedToken: chosen)
+            XCTAssertTrue(chat.inserted.isEmpty, event)
+            XCTAssertEqual(chat.primary.calls, 1)
+        }
+    }
+
+    @MainActor func testTemporaryReplySurvivesOneMissingReadAndStillTracksMessagesDuringCLIBackoff() async throws {
+        for fails in [false, true] {
+            let chat = ActiveChat()
+            chat.primary.fails = fails
+            let c = chat.coordinator()
+            let task = await chat.start(c)
+            defer { chat.primary.finish() }
+            try await chat.waitFor { c.showingTemporaryReply && chat.primary.wait != nil }
+            let preview = try XCTUnwrap(c.activeDisplayedToken)
+            chat.gaps = [.empty]
+            await c.checkIncomingWhileGenerating()
+            XCTAssertEqual(c.activeDisplayedToken, preview)
+            XCTAssertTrue(c.isGenerating)
+            chat.gaps = fails ? [] : [.unavailable]
+            chat.primary.finish()
+            await task.value
+            XCTAssertEqual(c.activeGhostText, fails ? "preview" : "primary")
+            chat.messages.append(.init("just answered", author: .me, id: "2"))
+            await c.pollCaptureIfNeeded()
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertEqual(chat.primary.calls, 1)
+            XCTAssertEqual(chat.local.calls, 1)
+        }
+    }
+
+    @MainActor func testUnverifiablePreviewIsDisarmedWhileTheCLIIsPending() async throws {
+        for denied in [false, true] {
+            let chat = ActiveChat()
+            let c = chat.coordinator()
+            let task = await chat.start(c)
+            defer { chat.primary.finish() }
+            try await chat.waitFor { c.showingTemporaryReply && chat.primary.wait != nil }
+            let token = try XCTUnwrap(c.activeDisplayedToken)
+            let checks = chat.checks
+            chat.gaps = denied ? [.denied] : [.empty, .unavailable]
+            await c.checkIncomingWhileGenerating()
+            XCTAssertEqual(chat.checks - checks, denied ? 1 : 2)
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertFalse(c.showingTemporaryReply)
+            XCTAssertEqual(c.isGenerating, !denied)
+            await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
+            XCTAssertTrue(chat.inserted.isEmpty)
+            chat.primary.finish()
+            await task.value
+            XCTAssertEqual(c.activeGhostText, denied ? nil : "primary")
             XCTAssertEqual(chat.primary.calls, 1)
         }
     }

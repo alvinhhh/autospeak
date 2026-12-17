@@ -64,7 +64,7 @@ Recent CLI versions with noninteractive input and the required flags are needed.
 - **Shortcuts** lists the active key bindings and can render example textboxes without opening real chats.
 - **Setup** shows permissions, Open at login, diagnostics and request counts for this session.
 
-A visible reply has no fixed timer. An app switch, an edit, a new message, a changed target, lost access or an expired history window can still clear it. During a brief Accessibility interruption, Autospeak hides the overlay and revokes Tab immediately. For up to one second it can restore the reply if the same empty field returns and a fresh read verifies the conversation and messages. That check does not make a new model request.
+A visible reply has no fixed timer. An edit, a new message, switching chats, lost access or an expired history window can still clear it. If an app briefly reports an empty message list in the same verified editor, Autospeak checks it once more before dropping the reply. If the editor itself loses focus, Autospeak hides the overlay and disables Tab immediately. For up to one second it can restore the reply if the same empty field returns and a fresh read verifies the conversation and messages. These checks do not make a new model request.
 
 
 ## What Autospeak can read

@@ -551,12 +551,36 @@ import Foundation
             return
         }
         nextDraftRead = .distantPast
-        if now < automaticRetryDate && !config.conversation.instantSuggestions, interruptedReply == nil,
+        if !isGhostVisible, now < automaticRetryDate && !config.conversation.instantSuggestions, interruptedReply == nil,
            activeSnapshot.map({ prepared.mayRestore(chat: conversationID(for: $0)) }) != true { return }
         // Once the first read has prepared the overlay, subsequent checks
         // only need to publish a changed result, including during typing.
         let quiet = isGhostVisible || contextSummary != nil
         await runOperation(.ambientGhost, force: false, quietCheck: quiet)
+    }
+
+    /// Some editors briefly detach the list of messages during layout without
+    /// moving focus. A single empty read would otherwise permanently remove a
+    /// manually requested reply. Read the list once more only for the same
+    /// verified editor. A changed post, including a sent reply, never waits.
+    private func recheckInlineText(for snapshot: FocusedComposerSnapshot, generation: UInt64) async throws -> CapturedWindowContext {
+        let missing: Result<CapturedWindowContext, AutospeakError>
+        do {
+            let fresh = try await capturer.recheckText(for: snapshot)
+            guard fresh.page?.messages.isEmpty == true else { return fresh }
+            missing = .success(fresh)
+        } catch let error as AutospeakError {
+            guard case .captureUnavailable = error else { throw error }
+            missing = .failure(error)
+        }
+        guard !Task.isCancelled, generation == detector.generationID, bundleGenerationID == generation,
+              isGhostVisible, !isDetailsOpen, let ticket = ticket(for: snapshot, restoringEditor: true),
+              matchesLiveFocus(snapshot, requireInlineTarget: true) else { return try missing.get() }
+        try await Task.sleep(for: .milliseconds(45))
+        guard generation == detector.generationID, bundleGenerationID == generation, isGhostVisible,
+              !isDetailsOpen, clock() < ticket.expires, matchesLiveFocus(snapshot, requireInlineTarget: true)
+        else { return try missing.get() }
+        return try await capturer.recheckText(for: snapshot)
     }
 
     /// AX change notifications are hints. Only a verified change to the in-window
@@ -570,9 +594,17 @@ import Foundation
         let generation = currentGenerationID
         let previous = fingerprint(snapshot)
         if await samePage(as: generation) { return }
+        guard generation == currentGenerationID, isGenerating, !isCapturing, !Task.isCancelled else { return }
+        let fresh: CapturedWindowContext
+        do {
+            fresh = try await recheckInlineText(for: snapshot, generation: generation)
+        } catch {
+            guard generation == currentGenerationID, isGenerating, !isCapturing, !Task.isCancelled else { return }
+            if case AutospeakError.privacyBlocked = error { clearMemory() }
+            else if showingTemporaryReply { revokeCurrentBundle() }
+            return
+        }
         guard generation == currentGenerationID, isGenerating, !isCapturing, !Task.isCancelled,
-              let fresh = try? await capturer.recheckText(for: snapshot),
-              generation == currentGenerationID, isGenerating, !isCapturing, !Task.isCancelled,
               matchesLiveFocus(snapshot, requireInlineTarget: true),
               ingest(fresh, for: snapshot) != previous else { return }
         invalidate()
@@ -756,7 +788,7 @@ import Foundation
             } else {
                 try Task.checkCancellation()
                 let capture = try await (needsImage ? capturer.captureContext(for: snapshot, includePNGData: png)
-                                                    : capturer.recheckText(for: snapshot))
+                                                    : recheckInlineText(for: snapshot, generation: generation))
                 guard generation == detector.generationID, !Task.isCancelled else { return }
                 guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
                     clearMemory()
@@ -975,7 +1007,7 @@ import Foundation
                     clearMemory()
                     return
                 }
-                fresh = try await capturer.recheckText(for: snapshot)
+                fresh = try await recheckInlineText(for: snapshot, generation: generation)
             }
             guard generation == detector.generationID, !Task.isCancelled else { return }
             guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
