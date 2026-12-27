@@ -1,0 +1,283 @@
+import AppKit
+import AutospeakCore
+import Combine
+
+enum MacPermission: String, CaseIterable {
+  case screen = "Privacy_ScreenCapture"
+  case accessibility = "Privacy_Accessibility"
+
+  var name: String {
+    switch self {
+    case .screen: "Screen & System Audio Recording"
+    case .accessibility:
+      if #available(macOS 27, *) { "Device Control and Data Access" }
+      else { "Accessibility" }
+    }
+  }
+
+  var settingsURL: URL {
+    URL(string: "x-apple.systempreferences:com.apple.preference.security?" + rawValue)!
+  }
+
+  var actionName: String {
+    switch self {
+    case .screen: "Allow Screen Access"
+    case .accessibility:
+      if #available(macOS 27, *) { "Allow Device Control" }
+      else { "Allow Accessibility" }
+    }
+  }
+
+  func granted(in access: SystemAccess) -> Bool {
+    self == .screen ? access.recording : access.accessibility
+  }
+}
+
+extension SystemAccess {
+  var missing: MacPermission? { MacPermission.allCases.first { !$0.granted(in: self) } }
+}
+
+struct SetupExample {
+  private static let suggestions = ["yeah, what time?", "how about 10?", "i’m free after lunch"]
+  private(set) var index = 0
+  private(set) var accepted = false
+  var text: String { Self.suggestions[index] }
+  mutating func accept() { accepted = true }
+  mutating func next() {
+    if !accepted { index = (index + 1) % Self.suggestions.count }
+    accepted = false
+  }
+}
+
+/// Only the introductory step is remembered. After a system restart the OS
+/// grants, installed models and saved preferences remain authoritative.
+struct SetupLaunch {
+  static let startedKey = "AutospeakSetupStarted"
+  let needsSetup: Bool
+  let skipWelcome: Bool
+
+  init(saved: Bool, corrupted: Bool, started: Bool, simulated: Bool) {
+    needsSetup = !simulated && (!saved || corrupted)
+    skipWelcome = needsSetup && started
+  }
+}
+
+@MainActor final class SetupGuide: ObservableObject {
+  enum Stage: Int, CaseIterable {
+    case welcome, screen, accessibility, model, apps
+    init(_ permission: MacPermission) {
+      self = permission == .screen ? .screen : .accessibility
+    }
+    var permission: MacPermission? {
+      switch self {
+      case .screen: .screen
+      case .accessibility: .accessibility
+      default: nil
+      }
+    }
+  }
+
+  enum Purpose { case firstRun, edit, repair }
+  let purpose: Purpose
+  let original: AutospeakConfig
+  let session: SettingsSession
+  let appURL: URL?
+  let onStart: () -> Void
+  let onFinish: (AutospeakConfig) -> Void
+  let onClose: () -> Void
+  let onRecheck: () -> Void
+
+  @Published private(set) var stage: Stage
+  @Published private(set) var requested = Set<MacPermission>()
+  @Published var example = SetupExample()
+  @Published var local: Bool
+  @Published var cli: CLISelection
+  @Published var apps: Set<SupportedChatApp>
+  @Published var automatic: Bool
+  @Published private(set) var found: [ReplyProvider: URL]?
+  @Published private(set) var needsRestart = false
+  @Published private(set) var openFailed = false
+  private var completed = false
+  private var lookupVersion = 0
+  private var choseProvider = false
+  private let resolve: @Sendable (ReplyProvider, String?) -> URL?
+  private let openURL: (URL) -> Bool
+  private var restore: Stage = .model
+
+  init(config: AutospeakConfig, session: SettingsSession, purpose: Purpose,
+       skipWelcome: Bool = false, appURL: URL? = Bundle.main.bundleURL,
+       resolve: @escaping @Sendable (ReplyProvider, String?) -> URL? = { $0.executable(custom: $1) },
+       openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+       onStart: @escaping () -> Void = {}, onRecheck: @escaping () -> Void = {},
+       onFinish: @escaping (AutospeakConfig) -> Void = { _ in }, onClose: @escaping () -> Void = {}) {
+    self.purpose = purpose
+    self.original = config
+    self.session = session
+    self.appURL = appURL?.isFileURL == true && appURL?.pathExtension == "app" ? appURL : nil
+    self.resolve = resolve
+    self.openURL = openURL
+    self.onStart = onStart
+    self.onRecheck = onRecheck
+    self.onFinish = onFinish
+    self.onClose = onClose
+    cli = CLISelection(config, models: session.models)
+    local = purpose == .firstRun ? session.local != .unsupported : config.usesLocalModel
+    apps = config.enabledApps
+    automatic = config.conversation.automaticSuggestions
+    if purpose == .repair {
+      stage = session.access.missing.map(Stage.init) ?? .apps
+      restore = .apps
+    } else {
+      stage = skipWelcome ? (session.access.missing.map(Stage.init) ?? .model) : .welcome
+    }
+  }
+
+  var canContinue: Bool {
+    guard !completed else { return false }
+    if stage == .welcome || stage.permission != nil { return true }
+    guard session.access.ready else { return false }
+    if purpose == .repair { return true }
+    guard local ? session.local == .ready : (found?[cli.provider] != nil && cli.valid) else { return false }
+    return stage != .apps || !apps.isEmpty
+  }
+
+  var proposal: AutospeakConfig { applying(to: original) }
+
+  /// Preserve changes made with the menu bar while this window was open,
+  /// especially an explicit pause or a switch to on-device replies.
+  func applying(to current: AutospeakConfig) -> AutospeakConfig {
+    if purpose == .repair { return current }
+    var config = current
+    let editedCLI = !local && cli != CLISelection(original, models: session.models)
+    if purpose == .firstRun || local != original.usesLocalModel || editedCLI {
+      if !local { config = cli.applying(to: current) }
+      if config.usesLocalModel != local {
+        config.usesLocalModel = local
+        if local { config.refreshWithCodex = false }
+      }
+    }
+    config.enabledApps = apps
+    if config.conversation.automaticSuggestions != automatic {
+      config.conversation.automaticSuggestions = automatic
+    }
+    if purpose == .firstRun { config.isEnabled = true }
+    return config
+  }
+
+  func selectProvider(_ provider: ReplyProvider) {
+    choseProvider = true
+    guard cli.provider != provider else { return }
+    var config = original
+    config.provider = provider
+    cli = CLISelection(config, models: session.models)
+    found = nil
+  }
+
+  func chooseLocal(_ value: Bool) {
+    local = value
+    suggestInstalledProvider()
+  }
+
+  private func suggestInstalledProvider() {
+    guard purpose == .firstRun, !local, !choseProvider, let found, found[cli.provider] == nil,
+          let provider = ReplyProvider.allCases.first(where: { found[$0] != nil }) else { return }
+    var config = original
+    config.provider = provider
+    cli = CLISelection(config, models: session.models)
+  }
+
+  /// Inspect files only. Never run a provider or a sign-in command during setup.
+  func detectProviders() async {
+    lookupVersion &+= 1
+    let version = lookupVersion
+    let config = cli.applying(to: original)
+    let resolve = self.resolve
+    let result = await Task.detached(priority: .userInitiated) {
+      var result = [ReplyProvider: URL]()
+      for provider in ReplyProvider.allCases {
+        var target = config
+        target.provider = provider
+        result[provider] = resolve(provider, target.providerExecutable)
+      }
+      return result
+    }.value
+    guard version == lookupVersion, !Task.isCancelled, cli.provider == config.provider,
+          cli.customPath == config.providerExecutable else { return }
+    found = result
+    suggestInstalledProvider()
+  }
+
+  func setExecutable(_ path: String) {
+    choseProvider = true
+    found = nil
+    cli.path = path
+  }
+
+  func updateAccess(_ access: SystemAccess) {
+    if session.access != access { session.access = access }
+    guard stage != .welcome, !completed else { return }
+    if let missing = access.missing {
+      let next = Stage(missing)
+      guard stage != next else { return }
+      if stage.permission == nil { restore = stage }
+      stage = next
+    } else if stage.permission != nil {
+      stage = restore
+    } else { return }
+    needsRestart = false
+    openFailed = false
+  }
+
+  func recheck() {
+    let last = stage
+    onRecheck()
+    if last == stage, stage.permission != nil { needsRestart = true }
+  }
+
+  func back() {
+    guard !completed, purpose != .repair else { return }
+    if stage == .apps { stage = .model }
+    else { stage = .welcome }
+    restore = .model
+  }
+
+  func advance() {
+    guard !completed else { return }
+    if stage == .welcome {
+      if purpose == .firstRun { onStart() }
+      stage = session.access.missing.map(Stage.init) ?? .model
+      return
+    }
+    let last = stage
+    onRecheck()
+    guard last == stage else { return }
+    if stage == .apps && purpose != .repair {
+      if local && session.local != .ready {
+        stage = .model
+        return
+      }
+      if !local && resolve(cli.provider, cli.customPath) != found?[cli.provider] {
+        found = nil
+        stage = .model
+        return
+      }
+    }
+    guard canContinue else { return }
+    if let permission = stage.permission {
+      if requested.insert(permission).inserted {
+        if permission == .screen { session.requestRecording() } else { session.requestAccessibility() }
+      } else {
+        openFailed = !openURL(permission.settingsURL)
+      }
+      return
+    }
+    if stage == .model {
+      if !local { choseProvider = true }
+      stage = .apps
+      return
+    }
+    guard stage == .apps else { return }
+    completed = true
+    onFinish(proposal)
+  }
+}

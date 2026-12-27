@@ -1,10 +1,8 @@
 import AutospeakCore
 import SwiftUI
 
-private struct ReplyExample: View {
-  private let replies = ["yeah, what time?", "how about 10?", "i’m free after lunch"]
-  @State private var index = 0
-  @State private var accepted = false
+struct ReplyExample: View {
+  @Binding var sample: SetupExample
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
@@ -13,18 +11,22 @@ private struct ReplyExample: View {
           .padding(.horizontal, 14).padding(.vertical, 8)
           .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
         Spacer()
-        Text("Preview").font(.callout).foregroundStyle(Color.autospeakSecondary)
+        if sample.accepted {
+          Label("Inserted", systemImage: "checkmark.circle.fill").font(.callout).foregroundStyle(Color.autospeak)
+        } else {
+          Text("Example").font(.callout).foregroundStyle(Color.autospeakSecondary)
+        }
       }
       HStack(spacing: 8) {
         Image(systemName: "plus.circle").foregroundStyle(Color.autospeakSecondary).font(.system(size: 16))
           .accessibilityHidden(true)
         HStack(spacing: 1) {
-          if !accepted { Rectangle().fill(Color.autospeak).frame(width: 2, height: 17) }
-          Text(replies[index]).foregroundStyle(accepted ? .primary : .secondary)
-          if accepted { Rectangle().fill(Color.autospeak).frame(width: 2, height: 17) }
+          if !sample.accepted { Rectangle().fill(Color.autospeak).frame(width: 2, height: 17) }
+          Text(sample.text).foregroundStyle(sample.accepted ? Color.primary : .autospeakSecondary)
+          if sample.accepted { Rectangle().fill(Color.autospeak).frame(width: 2, height: 17) }
         }
-        if !accepted {
-          Button { accepted = true } label: {
+        if !sample.accepted {
+          Button { sample.accept() } label: {
             KeyLabel(key: "⇥ Tab")
           }
           .accessibilityLabel("Accept example reply").help("Accept example reply")
@@ -32,15 +34,14 @@ private struct ReplyExample: View {
         }
         Spacer()
         Button {
-          if !accepted { index = (index + 1) % replies.count }
-          accepted = false
+          sample.next()
         } label: {
-          Image(systemName: accepted ? "arrow.uturn.backward" : "arrow.right.circle")
+          Image(systemName: sample.accepted ? "arrow.uturn.backward" : "arrow.right.circle")
             .font(.system(size: 16))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(accepted ? "Reset preview" : "Next example reply")
-        .help(accepted ? "Reset preview" : "Next example reply")
+        .accessibilityLabel(sample.accepted ? "Reset preview" : "Next example reply")
+        .help(sample.accepted ? "Reset preview" : "Next example reply")
       }
       .padding(.horizontal, 13).frame(height: 41)
       .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 13))
@@ -77,12 +78,13 @@ struct SuggestionSettings: View {
   @ObservedObject var c: AutospeakCoordinator
   @ObservedObject var session: SettingsSession
   @State private var timing = false
+  @State private var sample = SetupExample()
   private let pauses: [TimeInterval] = [0.15, 0.4, 0.8, 1.2, 2, 3]
   private var automatic: Bool { c.config.conversation.automaticSuggestions }
   private var custom: Bool { c.config.personaStyle == .custom }
 
   var body: some View {
-    ReplyExample()
+    ReplyExample(sample: $sample)
     SettingsCard {
       SettingSwitch("Suggest automatically", automatic ? nil : "Press ⌥R in a chat to request a suggestion.",
                     value: $c.config.conversation.automaticSuggestions)

@@ -38,6 +38,25 @@ struct CLISelection: Equatable {
   }
 }
 
+struct ModelProgress: View {
+  @ObservedObject var session: SettingsSession
+  var body: some View {
+    HStack(spacing: 10) {
+      if case .downloading(let percent) = session.downloadProgress {
+        ProgressView(value: Double(percent), total: 100)
+          .progressViewStyle(.linear)
+          .frame(minWidth: 60, maxWidth: 120)
+          .accessibilityLabel("Downloading model")
+        Text("\(percent)%").monospacedDigit().accessibilityHidden(true)
+      } else {
+        ProgressView().controlSize(.small)
+        Text("Verifying…")
+      }
+      Button("Cancel") { session.downloadTask?.cancel() }.accessibilityLabel("Cancel model transfer")
+    }
+  }
+}
+
 struct ModelSettings: View {
   @ObservedObject var c: AutospeakCoordinator
   @ObservedObject var session: SettingsSession
@@ -244,23 +263,22 @@ struct ModelSettings: View {
   private var device: some View {
     SettingsCard("On-device model") {
       SettingRow("LiquidAI \(LocalModel.name)", session.local == .unsupported ? "Requires the bundled on-device helper." : nil) {
-        switch session.local {
-        case .unsupported: EmptyView()
-        case .ready:
-          Label("Installed", systemImage: "checkmark.circle").foregroundStyle(Color.autospeakSecondary)
-        case .missing:
-          if let download = session.downloadTask {
-            HStack {
-              ProgressView().controlSize(.small).accessibilityLabel("Downloading model")
-              Button("Cancel") { download.cancel() }
-            }
-          } else {
-            Button("Download 731 MB") { session.downloadModel() }
+        if session.downloadTask != nil {
+          ModelProgress(session: session)
+        } else {
+          switch session.local {
+          case .unsupported: EmptyView()
+          case .ready:
+            Label(session.modelVerified ? "Verified" : "Installed", systemImage: "checkmark.circle")
+              .foregroundStyle(Color.autospeakSecondary)
+            Button("Verify") { session.checkModel() }
+          case .missing:
+            Button(session.needsRepair ? "Repair · 731 MB" : "Download 731 MB") { session.downloadModel() }
           }
         }
       }
-      if session.downloadFailed && session.local == .missing {
-        SettingsHint("Download failed. Check your connection and available space.").padding(.bottom, 12)
+      if let issue = session.downloadIssue, session.local == .missing {
+        SettingsHint(issue).padding(.bottom, 12)
       }
       if canUseLocal && (c.config.usesLocalModel || c.config.temporaryLocalReplies) {
         Divider()
@@ -280,7 +298,7 @@ struct ModelSettings: View {
 
   var body: some View {
     routing
-    providerSettings
+    providerSettings.task { await session.loadCatalog(ifUnchangedFrom: c.config) }
     device
     SettingsHint("The selected CLI receives chat text and may use a cloud account. Its settings, plugins and usage limits apply.")
   }

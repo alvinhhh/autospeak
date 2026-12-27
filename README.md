@@ -21,7 +21,14 @@ In Discord and Instagram Direct, click a reply in More Details to preview it in 
 
 ## Getting started
 
-Open Autospeak from Applications and use **Setup** to allow Device Control (Accessibility) and Screen & System Audio Recording. Choose a reply model, then click **Enable Autospeak**. New installs start paused. Find the speech bubble in the menu bar or reopen the app from Finder to reach Settings.
+Open Autospeak from **Applications**. A new installation starts paused.
+
+1. Try **Tab** or **Option–Tab** on the example reply. The example needs no chat, permission or model.
+2. Allow **Screen & System Audio Recording** to read the chat and position suggestions. Autospeak doesn’t capture audio. Allow **Device Control and Data Access** (called **Accessibility** on earlier systems) to identify the editor and insert accepted text. Autospeak skips permissions already granted. If it’s missing from a list, drag the app icon from setup into that list. If macOS asks you to quit and reopen, setup resumes with the next missing permission.
+3. Choose **On this Mac** for local replies or an installed **Command-line tool**. Detection only checks executables. Sign in to your chosen tool separately. A local download starts only when you select **Download 731 MB**.
+4. Choose apps, review where replies are generated and click **Enable Autospeak**. Turn off **Suggest automatically** to request replies with Option–R.
+
+**Set Up Later** leaves new installations paused. Click the speech bubble in the menu bar or reopen Autospeak from Finder to continue. After setup, **Settings → Setup → Run Setup** opens the guide again. Changing permissions doesn’t change the model or unpause the app. You can verify the on-device model under **Settings → Models** and repair a damaged download there.
 
 For a build to share with other Mac users, follow [Distributing Autospeak](DISTRIBUTION.md). The local test disk image is for the build Mac only.
 

@@ -5,7 +5,7 @@ For direct downloads outside the Mac App Store, share the **notarized disk image
 ## What recipients need
 
 - macOS 14 or later. The default image contains Apple silicon and Intel binaries for the app, inference helper and llama.cpp. Test the app on each Mac architecture you intend to support.
-- A configured [model provider](README.md#models) for CLI replies and More Details. Each person uses their own installation and account. The optional 731 MB on-device model downloads separately through Models.
+- A configured [model provider](README.md#models) for CLI replies and More Details. Each person uses their own installation and account. The optional 731 MB on-device model downloads separately in setup or Settings → Models.
 - Permission to control the editor and read the active window. Each person grants these in Setup. The disk image contains no accounts, message history, model weights or permissions from the build Mac.
 
 ## Check the build locally
@@ -51,7 +51,7 @@ Only after a successful release run, take the new `dist/Autospeak-<version>-univ
 ## Check before sharing
 
 1. Download the candidate like a recipient would on a separate Mac or fresh macOS account. Leave Gatekeeper enabled. Verify the checksum, open the image, drag Autospeak to Applications, eject and launch from Applications.
-2. Check that Setup opens with automation paused. Verify permissions, model selection and launch at login. Review the [runtime](LocalModel/Licenses/llama.cpp.txt) and [model](LocalModel/Licenses/LiquidAI.txt) licenses for your distribution.
+2. Check that setup opens paused. Try the example with Tab and Option–Tab, quit after granting screen access, and reopen. Check recovery when the other permission is denied. Select a model, confirm the app list, then enable suggestions. Verify the menu bar shortcut and test open at login in Settings → Setup. Review the [runtime](LocalModel/Licenses/llama.cpp.txt) and [model](LocalModel/Licenses/LiquidAI.txt) licenses for your distribution.
 3. Use a fictional conversation and an empty composer. Check Tab, Option–Tab, Escape, Backspace, app switches and an incoming message while a reply is pending. Test each CLI you intend to advertise with a test account before promising provider compatibility. Confirm the optional on-device download on a fresh installation.
 4. Quit, replace the app with the candidate and verify that an existing user’s settings survive. Keep the previous signed release for rollback. To roll back, quit Autospeak and replace the app in Applications with the earlier signed copy. Leave the user’s preferences and model directory in place.
 5. Share the verified release image and checksum over HTTPS or as release assets accessible to the intended recipients. A private repository requires repository access.

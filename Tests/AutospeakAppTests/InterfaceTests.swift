@@ -1,5 +1,6 @@
 import AppKit
 import AutospeakCore
+import SwiftUI
 import XCTest
 @testable import AutospeakApp
 
@@ -103,6 +104,58 @@ final class InterfaceTests: XCTestCase {
 
         }
 
+        let initial = AutospeakConfig(isEnabled: false)
+        let permissions = SettingsSession(config: initial, page: .setup,
+            access: .init(accessibility: false, recording: false), local: .missing, models: [])
+        let guide = SetupGuide(config: initial, session: permissions, purpose: .firstRun,
+            appURL: URL(filePath: "/Applications/Autospeak.app"),
+            resolve: { provider, _ in [.codex, .claude].contains(provider) ? URL(filePath: "/fixture/" + provider.command) : nil },
+            openURL: { _ in false })
+        let assistant = SetupWindow.make(guide)
+        defer { assistant.close() }
+        try await render(assistant, "setup-welcome")
+        guide.example.accept()
+        try await render(assistant, "setup-practice", appearance: .darkAqua)
+        guide.advance()
+        try await render(assistant, "setup-screen")
+        guide.advance()
+        guide.recheck()
+        try await render(assistant, "setup-recovery", appearance: .darkAqua)
+        guide.updateAccess(.init(accessibility: false, recording: true))
+        try await render(assistant, "setup-accessibility", appearance: .darkAqua)
+        guide.updateAccess(.init(accessibility: true, recording: true))
+        try await render(assistant, "setup-model")
+        permissions.downloadProgress = .downloading(64)
+        permissions.downloadTask = Task { }
+        try await render(assistant, "setup-download", appearance: .darkAqua)
+        permissions.downloadProgress = nil
+        permissions.downloadTask = nil
+        permissions.downloadIssue = "Download failed. Check your connection and try again."
+        try await render(assistant, "setup-retry")
+        permissions.downloadIssue = nil
+        guide.local = false
+        try await render(assistant, "setup-cli", appearance: .darkAqua)
+        guide.selectProvider(.llm)
+        try await render(assistant, "setup-missing")
+        guide.local = true
+        permissions.local = .ready
+        guide.advance()
+        XCTAssertEqual(guide.stage, .apps)
+        try await render(assistant, "setup-apps")
+        assistant.setContentSize(SetupWindow.minimum)
+        guide.automatic = false
+        try await render(assistant, "setup-compact", appearance: .darkAqua)
+        XCTAssertEqual(assistant.contentMinSize, SetupWindow.minimum)
+        XCTAssertEqual(guide.original, initial)
+        XCTAssertNil(permissions.loginTask)
+        XCTAssertNil(permissions.downloadTask)
+        let tip = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 278, height: 162),
+                           styleMask: [.borderless], backing: .buffered, defer: false)
+        tip.isReleasedWhenClosed = false
+        tip.host(FirstRunTip(automatic: true, close: {}, settings: {})
+            .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(nsColor: .windowBackgroundColor)), minimum: .zero)
+        try await render(tip, "setup-complete")
+        tip.close()
         let fixture = InterfaceFixture()
         var config = AutospeakConfig()
         config.temporaryLocalReplies = true

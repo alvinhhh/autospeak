@@ -22,19 +22,17 @@ struct SetupSettings: View {
     })
   }
 
-  private func permission(_ name: String, note: String, granted: Bool, pane: String,
-                          request: @escaping () -> Void) -> some View {
-    SettingRow(name, granted ? nil : note) {
+  private func permission(_ permission: MacPermission, note: String, request: @escaping () -> Void) -> some View {
+    let granted = permission.granted(in: session.access)
+    return SettingRow(permission.name, granted ? nil : note) {
       if granted {
         Label("Allowed", systemImage: "checkmark.circle").foregroundStyle(Color.autospeakSecondary)
       } else {
         Button("Open Settings") {
           request()
-          if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane) {
-            NSWorkspace.shared.open(url)
-          }
+          NSWorkspace.shared.open(permission.settingsURL)
         }
-        .accessibilityLabel("Open \(name) settings")
+        .accessibilityLabel("Open \(permission.name) settings")
       }
     }
   }
@@ -54,13 +52,15 @@ struct SetupSettings: View {
 
   var body: some View {
     SettingsCard("Mac permissions") {
-      permission("Device Control and Data Access",
-                 note: "Allow Accessibility to identify the textbox and insert replies you accept.",
-                 granted: session.access.accessibility, pane: "Privacy_Accessibility", request: session.requestAccessibility)
+      permission(.screen, note: "Read the chat and match its textbox. Autospeak doesn’t capture audio.",
+                 request: session.requestRecording)
       Divider()
-      permission("Screen & System Audio Recording",
-                 note: "Allow screen access to read the chat and match its textbox. Autospeak doesn’t record audio.",
-                 granted: session.access.recording, pane: "Privacy_ScreenCapture", request: session.requestRecording)
+      permission(.accessibility, note: "Identify the textbox and insert replies you accept.",
+                 request: session.requestAccessibility)
+      Divider()
+      SettingRow("Setup assistant") {
+        Button("Run Setup…", action: session.setup)
+      }
     }
     if !ready {
       SettingsHint("Enable Autospeak in both lists. If macOS asks you to quit and reopen the app, do so to finish setup.")

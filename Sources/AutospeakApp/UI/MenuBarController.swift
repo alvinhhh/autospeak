@@ -2,14 +2,12 @@ import AutospeakCore
 import Combine
 import SwiftUI
 
-private enum ConfigStore {
+enum ConfigStore {
   static let key = "AutospeakConfig"
 
-  static func load() -> (config: AutospeakConfig, corruptedSavedData: Bool) {
-    guard let data = UserDefaults.standard.data(forKey: key) else {
-      return (AutospeakConfig(), false)
-    }
-    if let decoded = try? JSONDecoder().decode(AutospeakConfig.self, from: data) {
+  static func load(_ defaults: UserDefaults = .standard) -> (config: AutospeakConfig, corruptedSavedData: Bool) {
+    guard let value = defaults.object(forKey: key) else { return (AutospeakConfig(), false) }
+    if let data = value as? Data, let decoded = try? JSONDecoder().decode(AutospeakConfig.self, from: data) {
       return (decoded, false)
     }
     return (AutospeakConfig(isEnabled: false, attachScreenshotForDetails: false), true)
@@ -50,7 +48,11 @@ struct DraftPresentationTiming {
   let tracker: AccessibilityTracker
   private let cliBackend: CLIBackend?
   private let localBackend: LocalSuggestionBackend?
-  private let corruptedConfigOnLaunch: Bool
+  private var corruptedConfigOnLaunch: Bool
+  private var needsSetup: Bool
+  private var setupWindow: SetupWindow?
+  private var guide: SetupGuide?
+  private var firstRunTip: NSPopover?
   private var memoryPressure: DispatchSourceMemoryPressure?
   private var suspendedUntil: Set<Notification.Name> = []
   private static let suspensionEvents: [Notification.Name: Notification.Name] = [
@@ -122,8 +124,12 @@ struct DraftPresentationTiming {
   init(mock: MockSuggestionBackend? = nil, requestPermissionsOnLaunch: Bool = false) {
     Task.detached(priority: .utility) { CodexBackend.reapStaleTempDirectories() }
     var loaded = ConfigStore.load()
-    let firstRun = mock == nil && UserDefaults.standard.object(forKey: ConfigStore.key) == nil
-    if firstRun { loaded.config.isEnabled = false }
+    let launch = SetupLaunch(saved: UserDefaults.standard.object(forKey: ConfigStore.key) != nil,
+                             corrupted: loaded.corruptedSavedData,
+                             started: UserDefaults.standard.bool(forKey: SetupLaunch.startedKey),
+                             simulated: mock != nil)
+    needsSetup = launch.needsSetup
+    if needsSetup { loaded.config.isEnabled = false }
     corruptedConfigOnLaunch = loaded.corruptedSavedData
 
     var activeConfigBox = loaded.config
@@ -268,8 +274,10 @@ struct DraftPresentationTiming {
         capture.requestScreenRecordingPermission()
       }
     }
-    if firstRun || corruptedConfigOnLaunch || !AXIsProcessTrusted() || !capture.hasScreenRecordingPermission() {
-      openSetup()
+    if needsSetup {
+      presentGuide(.firstRun, skipWelcome: launch.skipWelcome)
+    } else if permissionState.contains(false) {
+      if mock == nil { presentGuide(.repair) } else { presentSettings(.setup) }
     }
   }
 
@@ -361,11 +369,12 @@ struct DraftPresentationTiming {
     timer?.invalidate()
     timer = nil
     guard suspendedUntil.isEmpty else { return }
-    let waitingOnPermission = permissionState.contains(false)
+    let waitingOnPermission = permissionState.contains(false) && (guide != nil || settings != nil || c.config.isEnabled)
     guard waitingOnPermission || (tracking && latest != nil) else { return }
     let canPoll = latest?.canSuggestInline == true && !c.isBusy && !c.isDetailsOpen &&
       c.needsInlineCheck
-    let delay = canPoll ? min(1.5, max(0.01, nextPoll.timeIntervalSinceNow)) : 1.5
+    let delay = canPoll ? min(1.5, max(0.01, nextPoll.timeIntervalSinceNow))
+      : (guide?.stage.permission != nil ? 0.6 : 1.5)
     timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated { self?.tick() }
     }
@@ -393,9 +402,10 @@ struct DraftPresentationTiming {
     }
     if permissionState != [ax, sc] {
       permissionState = [ax, sc]
-      session?.access = SystemAccess(accessibility: ax, recording: sc)
-      RuntimeDiagnostics.record("DeviceControl", ax ? "Device Control granted" : "Enable Device Control (Accessibility) in System Settings.", issue: !ax)
-      RuntimeDiagnostics.record("ScreenRecording", sc ? "Screen Recording granted" : "Enable Screen & System Audio Recording in System Settings.", issue: !sc)
+      let access = SystemAccess(accessibility: ax, recording: sc)
+      if let guide { guide.updateAccess(access) } else { session?.access = access }
+      RuntimeDiagnostics.record("DeviceControl", ax ? "Device Control granted" : "Enable Device Control (Accessibility) in System Settings.")
+      RuntimeDiagnostics.record("ScreenRecording", sc ? "Screen Recording granted" : "Enable Screen & System Audio Recording in System Settings.")
     }
     c.setPermissionsRequired(accessibility: ax, screenRecording: sc)
     guard shouldTrack, let snapshot = latest else {
@@ -484,7 +494,7 @@ struct DraftPresentationTiming {
     let status: String
     if corruptedConfigOnLaunch && !c.config.isEnabled {
       status = "Settings reset · Review setup"
-    } else if permissionState.contains(false) {
+    } else if needsSetup || permissionState.contains(false) {
       status = "Setup needed"
     } else if c.showingTemporaryReply {
       status = "Local reply · Waiting for \(c.config.provider.title)"
@@ -501,6 +511,12 @@ struct DraftPresentationTiming {
       }
     }
     label(cliBackend == nil ? "Simulation · " + status : status)
+    if needsSetup {
+      action("Set Up Autospeak…", #selector(openSetup), "slider.horizontal.3", key: ",")
+      menu.addItem(.separator())
+      action("Quit Autospeak", #selector(quit), key: "q")
+      return
+    }
     if let summary = c.contextSummary {
       label(summary.label + (c.personalMessageCount > 0 ? " · \(c.personalMessageCount) style samples" : ""))
     }
@@ -544,6 +560,7 @@ struct DraftPresentationTiming {
   }
 
   @objc func toggle() {
+    if needsSetup { openSetup(); return }
     c.config.isEnabled.toggle()
   }
 
@@ -592,7 +609,13 @@ struct DraftPresentationTiming {
   }
 
   @objc func openSettings() { presentSettings() }
-  @objc private func openSetup() { presentSettings(.setup) }
+  @objc private func openSetup() {
+    if needsSetup {
+      presentGuide(.firstRun, skipWelcome: UserDefaults.standard.bool(forKey: SetupLaunch.startedKey))
+    } else {
+      presentGuide(permissionState.contains(false) ? .repair : .edit)
+    }
+  }
   @objc private func openModels() { presentSettings(.models) }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -600,36 +623,110 @@ struct DraftPresentationTiming {
     return false
   }
 
-  private func presentSettings(_ destination: SettingsPage? = nil) {
+  func applicationDidBecomeActive(_ notification: Notification) {
+    if guide != nil || settings != nil { tick() }
+  }
+
+  private func settingsSession(_ destination: SettingsPage? = nil) -> SettingsSession {
     let access = SystemAccess(accessibility: AXIsProcessTrusted(), recording: capture.hasScreenRecordingPermission())
     if let session {
       session.access = access
       if let destination { session.page = destination }
-      if session.downloadTask == nil { session.local = .current }
-    } else {
-      let state = SettingsSession(
-        config: c.config, page: destination ?? (access.ready ? .suggestions : .setup),
-        access: access, local: .current, models: CodexModel.available(),
-        requestAccessibility: { [weak self] in self?.tracker.requestAccessibilityPermissionIfNeeded() },
-        requestRecording: { [weak self] in self?.capture.requestScreenRecordingPermission() },
-        demo: { [weak self] in self?.demo() }, clear: { [weak self] in self?.clear() })
-      session = state
-      SettingsWindow.installCommands(target: self)
+      session.refreshLocalStatus()
+      return session
     }
-    if settings == nil, let session {
+    let state = SettingsSession(
+      config: c.config, page: destination ?? (access.ready ? .suggestions : .setup),
+      access: access, local: .current, models: nil,
+      requestAccessibility: { [weak self] in self?.tracker.requestAccessibilityPermissionIfNeeded() },
+      requestRecording: { [weak self] in self?.capture.requestScreenRecordingPermission() },
+      demo: { [weak self] in self?.demo() }, clear: { [weak self] in self?.clear() },
+      setup: { [weak self] in self?.presentGuide(.edit) })
+    session = state
+    SettingsWindow.installCommands(target: self)
+    return state
+  }
+
+  private func presentGuide(_ purpose: SetupGuide.Purpose, skipWelcome: Bool = false) {
+    if setupWindow == nil {
+      settings?.orderOut(nil)
+      let state = settingsSession()
+      let guide = SetupGuide(config: c.config, session: state, purpose: purpose, skipWelcome: skipWelcome,
+        onStart: { UserDefaults.standard.set(true, forKey: SetupLaunch.startedKey) },
+        onRecheck: { [weak self] in
+          self?.tick()
+          if self?.guide?.stage == .apps { self?.session?.refreshLocalStatus() }
+        },
+        onFinish: { [weak self] proposal in
+          guard let self else { return }
+          if purpose != .repair {
+            let config = self.guide?.applying(to: self.c.config) ?? proposal
+            self.needsSetup = false
+            self.corruptedConfigOnLaunch = false
+            if config != self.c.config {
+              self.c.config = config
+              state.selection = CLISelection(config, models: state.models)
+              state.resetCheck()
+            }
+            UserDefaults.standard.removeObject(forKey: SetupLaunch.startedKey)
+          }
+          self.setupWindow?.close()
+          if purpose == .firstRun { self.showFirstRunTip() }
+        }, onClose: { [weak self] in self?.setupWindow?.close() })
+      self.guide = guide
+      let window = SetupWindow.make(guide)
+      window.delegate = self
+      setupWindow = window
+      tick()
+    }
+    NSApp.activate()
+    setupWindow?.makeKeyAndOrderFront(nil)
+  }
+
+  private func showFirstRunTip() {
+    guard let button = item.button, button.window?.isVisible == true else { return }
+    let popover = NSPopover()
+    popover.behavior = .transient
+    popover.contentViewController = NSHostingController(rootView: FirstRunTip(
+      automatic: c.config.conversation.automaticSuggestions,
+      close: { [weak popover] in popover?.close() },
+      settings: { [weak self, weak popover] in popover?.close(); self?.openSettings() }))
+    firstRunTip = popover
+    NotificationCenter.default.publisher(for: NSPopover.didCloseNotification, object: popover)
+      .first().sink { [weak self] _ in self?.firstRunTip = nil }.store(in: &subscriptions)
+    popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+  }
+
+  private func presentSettings(_ destination: SettingsPage? = nil) {
+    if setupWindow != nil || needsSetup {
+      openSetup()
+      return
+    }
+    let session = settingsSession(destination)
+    if settings == nil {
       settings = SettingsWindow.make(c, session: session)
       settings?.delegate = self
     }
+    tick()
     NSApp.activate()
     settings?.makeKeyAndOrderFront(nil)
   }
 
   func windowWillClose(_ notification: Notification) {
-    guard let window = notification.object as? NSWindow, settings === window else { return }
+    guard let window = notification.object as? NSWindow else { return }
+    if window === setupWindow {
+      setupWindow = nil
+      guide = nil
+      settings?.makeKeyAndOrderFront(nil)
+      scheduleTick()
+      return
+    }
+    guard settings === window else { return }
     // A closed SwiftUI tree would keep observing each chat update. Keep
     // settings edits and any active model download in the smaller session.
     settings = nil
     session?.resetCheck()
+    scheduleTick()
   }
 
   @objc func quit() {

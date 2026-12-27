@@ -44,9 +44,14 @@ enum LocalAvailability {
   @Published var access: SystemAccess
   @Published var local: LocalAvailability
   @Published var downloadTask: Task<Void, Never>?
-  @Published var downloadFailed = false
+  @Published var downloadProgress: LocalModel.DownloadProgress?
+  @Published var downloadIssue: String?
+  @Published private(set) var modelVerified = false
+  @Published private(set) var needsRepair = false
+  private var transferNumber = 0
   @Published var selection: CLISelection
   @Published var models: [CodexModel]
+  private var catalogLoaded: Bool
   @Published var check = LoginCheck.unchecked
   @Published var customWindow = false
   var loginTask: Task<Void, Never>?
@@ -62,33 +67,100 @@ enum LocalAvailability {
   let requestRecording: () -> Void
   let demo: () -> Void
   let clear: () -> Void
+  let setup: () -> Void
 
   init(config: AutospeakConfig, page: SettingsPage, access: SystemAccess, local: LocalAvailability,
-       models: [CodexModel], requestAccessibility: @escaping () -> Void = {},
+       models: [CodexModel]?, requestAccessibility: @escaping () -> Void = {},
        requestRecording: @escaping () -> Void = {}, demo: @escaping () -> Void = {},
-       clear: @escaping () -> Void = {}) {
+       clear: @escaping () -> Void = {}, setup: @escaping () -> Void = {}) {
     self.page = page
     self.access = access
     self.local = local
-    self.models = models
-    selection = CLISelection(config, models: models)
+    self.models = models ?? []
+    catalogLoaded = models != nil
+    selection = CLISelection(config, models: models ?? [])
     self.requestAccessibility = requestAccessibility
     self.requestRecording = requestRecording
     self.demo = demo
     self.clear = clear
+    self.setup = setup
   }
 
-  func downloadModel() {
-    guard local == .missing, downloadTask == nil else { return }
-    downloadFailed = false
+  /// First run and permission repair need no model catalog. Load it off the
+  /// main thread only when Models opens, without overwriting a staged edit.
+  func loadCatalog(ifUnchangedFrom config: AutospeakConfig) async {
+    guard !catalogLoaded else { return }
+    let result = await Task.detached(priority: .userInitiated) { CodexModel.available() }.value
+    guard !Task.isCancelled, !catalogLoaded else { return }
+    let untouched = selection == CLISelection(config, models: models)
+    models = result
+    catalogLoaded = true
+    if untouched { selection = CLISelection(config, models: models) }
+  }
+
+  func refreshLocalStatus() {
+    guard downloadTask == nil else { return }
+    let status = LocalAvailability.current
+    if status != .ready { modelVerified = false }
+    local = status == .ready && needsRepair ? .missing : status
+  }
+
+  func checkModel(check: @escaping @Sendable () async throws -> Void = { try await LocalModel.checkInstallation() }) {
+    guard local == .ready, downloadTask == nil else { return }
+    modelVerified = false
+    downloadProgress = .verifying
     downloadTask = Task { [weak self] in
-      defer { self?.downloadTask = nil }
+      defer { self?.downloadTask = nil; self?.downloadProgress = nil }
       do {
-        try await LocalModel.download()
-        self?.local = .current
+        try await check()
+        if !Task.isCancelled { self?.modelVerified = true }
       } catch {
-        self?.local = .current
-        self?.downloadFailed = !Task.isCancelled && self?.local != .ready
+        if Task.isCancelled { return }
+        self?.needsRepair = true
+        self?.local = .missing
+        self?.downloadIssue = "The model file couldn’t be verified. Download it again to repair it."
+      }
+    }
+  }
+
+  typealias Download = @Sendable (@escaping @Sendable (LocalModel.DownloadProgress) -> Void) async throws -> Void
+  func downloadModel(install: @escaping Download = { try await LocalModel.download(report: $0) }) {
+    guard local == .missing, downloadTask == nil else { return }
+    transferNumber &+= 1
+    let transfer = transferNumber
+    downloadIssue = nil
+    downloadProgress = .downloading(0)
+    let report: @Sendable (LocalModel.DownloadProgress) -> Void = { [weak self] progress in
+      Task { @MainActor [weak self] in
+        guard let self, self.transferNumber == transfer, self.downloadTask != nil,
+              case .downloading(let previous) = self.downloadProgress else { return }
+        if case .downloading(let percent) = progress, percent <= previous { return }
+        self.downloadProgress = progress
+      }
+    }
+    downloadTask = Task { [weak self] in
+      defer {
+        self?.transferNumber &+= 1
+        self?.downloadTask = nil
+        self?.downloadProgress = nil
+      }
+      do {
+        try await install(report)
+        self?.modelVerified = true
+        self?.needsRepair = false
+        self?.local = .ready
+      } catch {
+        guard !Task.isCancelled else { return }
+        switch error {
+        case CocoaError.fileWriteOutOfSpace:
+          self?.downloadIssue = "Free up at least 731 MB of disk space and try again."
+        case CocoaError.fileWriteNoPermission:
+          self?.downloadIssue = "Check write access to Autospeak’s Models folder in Application Support."
+        case URLError.cannotDecodeContentData:
+          self?.downloadIssue = "The download didn’t match the expected model. Try again."
+        default:
+          self?.downloadIssue = "Download failed. Check your connection and try again."
+        }
       }
     }
   }
@@ -106,7 +178,11 @@ enum LocalAvailability {
       let ok = await CLIBackend.checkSignIn(config)
       guard !Task.isCancelled, let self else { return }
       check = ok ? .signedIn : .unavailable
-      if config.provider == .codex { models = CodexModel.available() }
+      if config.provider == .codex {
+        catalogLoaded = false
+        await loadCatalog(ifUnchangedFrom: config)
+        guard !Task.isCancelled else { return }
+      }
       loginTask = nil
     }
   }

@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os
 
 public enum LocalModel {
     public static let name = "LFM2.5 1.2B"
@@ -30,30 +31,64 @@ public enum LocalModel {
             st.st_uid == getuid() && st.st_mode & 0o022 == 0 && st.st_size == size
     }
 
-    /// The model is optional. A download is initiated only by the button in Settings.
-    public static func download() async throws {
+    public enum DownloadProgress: Equatable, Sendable {
+        case downloading(Int), verifying
+    }
+
+    /// Nothing is fetched until the user chooses Download in setup or Settings.
+    public static func download(report: @escaping @Sendable (DownloadProgress) -> Void = { _ in }) async throws {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.timeoutIntervalForResource = 900
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel() }
-        let (url, response) = try await session.download(from: source)
-        defer { try? FileManager.default.removeItem(at: url) }
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              http.url?.scheme == "https" else { throw URLError(.badServerResponse) }
-        try verify(url, bytes: size, digest: digest)
+        try await download(from: source, to: modelURL, bytes: size, digest: digest, config: config, report: report)
+    }
+
+    public static func checkInstallation() async throws {
+        guard installed else { throw URLError(.cannotOpenFile) }
+        try verify(modelURL, bytes: size, digest: digest)
+    }
+
+    static func download(from source: URL, to destination: URL, bytes: Int, digest: String,
+                         config: URLSessionConfiguration, report: @escaping @Sendable (DownloadProgress) -> Void) async throws {
         try Task.checkCancellation()
-        let fm = FileManager.default
-        for path in [modelDirectory.deletingLastPathComponent(), modelDirectory] {
+        guard source.scheme == "https", bytes > 0 else { throw URLError(.badURL) }
+        let directory = destination.deletingLastPathComponent()
+        for path in [directory.deletingLastPathComponent(), directory] {
             if mkdir(path.path, 0o700) != 0 && errno != EEXIST { throw CocoaError(.fileWriteUnknown) }
             var st = stat()
             guard lstat(path.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR,
                   st.st_uid == getuid(), st.st_mode & 0o022 == 0 else { throw CocoaError(.fileWriteNoPermission) }
         }
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        try fm.moveItem(at: url, to: modelURL)
+        try checkDestination(destination)
+        // Publish only a complete, verified file. A cancelled or failed retry
+        // must leave any previously installed model untouched.
+        let fm = FileManager.default
+        let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                 appropriateFor: directory, create: true)
+        defer { try? fm.removeItem(at: staging) }
+        let temporary = staging.appendingPathComponent(filename)
+        report(.downloading(0))
+        try await ModelTransfer.fetch(source, config: config, to: temporary, bytes: bytes, report: report)
+        try Task.checkCancellation()
+        report(.verifying)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+        try verify(temporary, bytes: bytes, digest: digest)
+        try Task.checkCancellation()
+        try checkDestination(destination)
+        guard rename(temporary.path, destination.path) == 0 else {
+            throw CocoaError(errno == ENOSPC ? .fileWriteOutOfSpace : .fileWriteUnknown)
+        }
+    }
+
+    private static func checkDestination(_ destination: URL) throws {
+        var st = stat()
+        if lstat(destination.path, &st) == 0 {
+            guard st.st_mode & S_IFMT == S_IFREG, st.st_uid == getuid(), st.st_nlink == 1 else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        } else if errno != ENOENT { throw CocoaError(.fileWriteNoPermission) }
     }
 
     static func verify(_ url: URL, bytes: Int, digest: String) throws {
@@ -79,11 +114,77 @@ public enum LocalModel {
     }
 }
 
+/// Coalesce networking callbacks to at most one UI update per percent.
+private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
+    let bytes: Int64
+    let file: URL
+    let completion: CheckedContinuation<Void, Error>
+    let report: @Sendable (LocalModel.DownloadProgress) -> Void
+    let latest = OSAllocatedUnfairLock(initialState: 0)
+    let outcome = OSAllocatedUnfairLock<Result<Void, Error>>(initialState: .failure(URLError(.badServerResponse)))
+
+    init(bytes: Int, file: URL, completion: CheckedContinuation<Void, Error>,
+         report: @escaping @Sendable (LocalModel.DownloadProgress) -> Void) {
+        self.bytes = Int64(bytes)
+        self.file = file
+        self.completion = completion
+        self.report = report
+    }
+
+    /// The async download convenience method can bypass didWriteData. Create
+    /// a delegate-backed task so cancellation and progress refer to one transfer.
+    static func fetch(_ source: URL, config: URLSessionConfiguration, to file: URL, bytes: Int,
+                      report: @escaping @Sendable (LocalModel.DownloadProgress) -> Void) async throws {
+        let running = OSAllocatedUnfairLock<URLSessionDownloadTask?>(initialState: nil)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { completion in
+                let delegate = ModelTransfer(bytes: bytes, file: file, completion: completion, report: report)
+                let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+                let task = session.downloadTask(with: source)
+                running.withLock { $0 = task }
+                if Task.isCancelled { task.cancel() } else { task.resume() }
+                session.finishTasksAndInvalidate()
+            }
+        } onCancel: {
+            running.withLock { $0 }?.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(request.url?.scheme == "https" ? request : nil)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData: Int64,
+                    totalBytesWritten written: Int64, totalBytesExpectedToWrite expected: Int64) {
+        guard written <= bytes, expected <= bytes else { downloadTask.cancel(); return }
+        let percent = Int(100 * written / bytes)
+        if latest.withLock({ old in
+            guard percent > old else { return false }
+            old = percent
+            return true
+        }) { report(.downloading(percent)) }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard let http = downloadTask.response as? HTTPURLResponse, http.statusCode == 200,
+              http.url?.scheme == "https" else { return }
+        let result = Result { try FileManager.default.moveItem(at: location, to: file) }
+        outcome.withLock { $0 = result }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error { completion.resume(throwing: error) }
+        else { completion.resume(with: outcome.withLock { $0 }) }
+    }
+}
+
 enum LocalModelFailure: Error, LocalizedError {
     case unavailable, inference, timeout
     var errorDescription: String? {
         switch self {
-        case .unavailable: "On-device model unavailable. Check Suggestions in Settings."
+        case .unavailable: "On-device model unavailable. Check Models in Settings."
         case .inference: "Couldn’t run the on-device model. Check the model in Settings."
         case .timeout: "On-device reply timed out. Try a shorter history."
         }
