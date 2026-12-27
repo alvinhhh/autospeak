@@ -1282,14 +1282,18 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertNotNil(coordinator.activeDisplayedToken)
     }
 
-    @MainActor func testDiscordEmojiReadbackKeepsDetailsClosedBeforeOrAfterFocusNotification() async throws {
-        for notified in [true, false] {
+    @MainActor func testFormattedReadbackKeepsDetailsClosedBeforeOrAfterFocusNotification() async throws {
+        for (app, url, expectedApp) in [
+            ("com.hnc.Discord", "https://discord.com/channels/1/2", SupportedChatApp.discord),
+            ("com.google.Chrome", "https://www.instagram.com/direct/t/42/", .instagram),
+            ("com.apple.MobileSMS", nil, .messages)
+        ] as [(String, String?, SupportedChatApp)] {
+          for notified in [true, false] {
             let chat = ChatFixture(), edit = FormattedEditor()
             chat.modelReply = "that was wild 😭"
             chat.page = .init(messages: [.init("the dog stole my sandwich", author: .other)])
             let c = AutospeakCoordinator(config: .init(debounceSeconds: 0), backend: chat, capturer: chat, inserter: chat)
             let token = UUID()
-            let app = "com.hnc.Discord", url = "https://discord.com/channels/1/2"
             let empty = composerFixture(app, focusToken: token, url: url)
             let filled = composerFixture(app, focusToken: token, url: url, empty: false)
             var live = empty
@@ -1307,14 +1311,15 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
             XCTAssertNil(c.activeGhostText)
             XCTAssertNil(c.lastErrorMessage)
             XCTAssertEqual(c.pendingManualCopyReply, reply.text)
-            XCTAssertEqual(c.status, .watching(.discord))
+            XCTAssertEqual(c.status, .watching(expectedApp))
             let duplicate = await c.acceptDisplayedSuggestion(reply, via: edit)
             XCTAssertFalse(duplicate)
             XCTAssertEqual(edit.edits, [reply.text])
             XCTAssertTrue(chat.inserts.isEmpty)
             XCTAssertEqual(chat.requests.count, 1)
-            await c.handleFocusUpdate(composerFixture(app, url: "https://discord.com/channels/1/3"))
+            await c.handleFocusUpdate(composerFixture(app, title: "Another chat", url: url))
             XCTAssertNil(c.pendingManualCopyReply)
+          }
         }
     }
 

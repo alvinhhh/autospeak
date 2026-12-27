@@ -25,6 +25,42 @@ import AutospeakCore
 }
 
 final class KeyboardInterceptorTests: XCTestCase {
+  @MainActor func testHoldingShortcutDoesNotRepeatRefreshOrChangeTheSelectedReply() async throws {
+    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
+    let field = FocusedComposerSnapshot(
+      bundleIdentifier: "com.apple.MobileSMS", appName: "Messages", windowTitle: "Chat",
+      windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650),
+      inputFrameAX: CGRect(x: 100, y: 400, width: 620, height: 40),
+      axRole: "AXTextArea", isSecureField: false, isEmpty: true,
+      placeholderValue: "iMessage", processID: 47)
+    let editor = TestComposer()
+    let c = AutospeakCoordinator(backend: MockSuggestionBackend(), capturer: editor, inserter: editor)
+    await c.handleFocusUpdate(field)
+    await c.handleKeyEvent(.keyR(modifiers: .option))
+    let token = try XCTUnwrap(c.activeDisplayedToken)
+    var deliveries = [InterceptedKeyDelivery]()
+    let state = TapState { deliveries.append($0) }
+    let proxy = try XCTUnwrap(OpaquePointer(bitPattern: 1))
+    func press(_ code: CGKeyCode, flags: CGEventFlags, repeated: Bool, pid: Int64 = 47) throws -> Bool {
+      let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
+      event.flags = flags
+      event.setIntegerValueField(.eventTargetUnixProcessID, value: pid)
+      event.setIntegerValueField(.keyboardEventAutorepeat, value: repeated ? 1 : 0)
+      return handleKeyboardEvent(proxy, .keyDown, event, Unmanaged.passUnretained(state).toOpaque()) == nil
+    }
+    state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
+                 activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+    for code: CGKeyCode in [2, 15, 48] {
+      XCTAssertFalse(try press(code, flags: .maskAlternate, repeated: true, pid: 48))
+      XCTAssertTrue(try press(code, flags: .maskAlternate, repeated: true))
+    }
+    XCTAssertTrue(try press(48, flags: [], repeated: true))
+    XCTAssertTrue(try press(48, flags: [], repeated: false))
+    try await Task.sleep(for: .milliseconds(25))
+    XCTAssertEqual(deliveries.map(\.event), [.tab(modifiers: [])])
+    XCTAssertEqual(deliveries.first?.expectedToken, token)
+    XCTAssertTrue(editor.inserts.isEmpty)
+  }
   @MainActor func testReturnObservesOnlyTheActiveDraftAndAlwaysPassesThrough() async throws {
     try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     let field = FocusedComposerSnapshot(
@@ -269,6 +305,29 @@ final class KeyboardInterceptorTests: XCTestCase {
     XCTAssertNil(cancelled.waitForText())
   }
 
+  @MainActor func testNativeReadbackWaitsForTheEditWithoutWritingTwice() async {
+    for status: AXError in [.success, .cannotComplete, .failure, .invalidUIElement, .apiDisabled] {
+      XCTAssertFalse(TextInsertionService.allowsFallback(after: status))
+    }
+    for status: AXError in [.attributeUnsupported, .notImplemented, .illegalArgument] {
+      XCTAssertTrue(TextInsertionService.allowsFallback(after: status))
+    }
+    let expected = "I can be there at 8"
+    var delayed = ["I can", "I can\n", expected]
+    let verified = await TextInsertionService.checkEdit(expected: expected, draft: "I can", key: nil,
+      allowNewline: false, delays: [.zero, .zero, .zero]) { delayed.removeFirst() }
+    XCTAssertEqual(verified, .verified)
+    XCTAssertTrue(delayed.isEmpty)
+    let changed = await TextInsertionService.checkEdit(expected: expected, draft: nil, key: nil, delays: [.zero]) {
+      "I’m typing my own answer"
+    }
+    XCTAssertEqual(changed, .editorChanged)
+    let pending = await TextInsertionService.checkEdit(expected: expected, draft: "I can", key: nil, delays: [.zero]) {
+      "I can"
+    }
+    XCTAssertEqual(pending, .failed)
+  }
+
   @MainActor func testDiscordReadbackDistinguishesReformattedEmojiFromAnEmptyEditor() async throws {
     let gate = AcceptedKeyText(processID: 42)
     let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true))
@@ -291,7 +350,7 @@ final class KeyboardInterceptorTests: XCTestCase {
       (["", empty, "\u{200b}\n"], .failed, 3)
     ] {
       var reads = 0
-      let result = await TextInsertionService.checkDiscordEdit(
+      let result = await TextInsertionService.checkEdit(
         expected: expected, draft: nil, key: gate, delays: [.zero, .zero, .zero]
       ) {
         defer { reads += 1 }
@@ -300,12 +359,12 @@ final class KeyboardInterceptorTests: XCTestCase {
       XCTAssertEqual(result, expectedResult)
       XCTAssertEqual(reads, checks)
     }
-    let unchanged = await TextInsertionService.checkDiscordEdit(
+    let unchanged = await TextInsertionService.checkEdit(
       expected: expected, draft: "that", key: gate, delays: [.zero, .zero]
     ) { "that\n" }
     XCTAssertEqual(unchanged, .failed)
     var checks = 0
-    let lost = await TextInsertionService.checkDiscordEdit(
+    let lost = await TextInsertionService.checkEdit(
       expected: expected, draft: nil, key: gate, delays: [.zero, .zero]
     ) {
       checks += 1
@@ -323,7 +382,7 @@ final class KeyboardInterceptorTests: XCTestCase {
       XCTAssertTrue(gate.authorize("sample", processID: 42))
       XCTAssertFalse(gate.applyIfApproved(to: event) { code != 48 })
       XCTAssertFalse(gate.wasApplied)
-      let result = await TextInsertionService.checkDiscordEdit(
+      let result = await TextInsertionService.checkEdit(
         expected: "sample", draft: nil, key: gate, delays: [.zero]
       ) {
         XCTFail("Readback must wait for the accepting event")

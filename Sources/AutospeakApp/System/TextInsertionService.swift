@@ -8,12 +8,10 @@ import Carbon
 final class TextInsertionService: TextInserting {
   private weak var tracker: AccessibilityTracker?
   private let acceptedKey: AcceptedKeyText?
-  private let editor: SupportedChatApp?
   private var isInserting = false
 
-  init(tracker: AccessibilityTracker, acceptedKey: AcceptedKeyText? = nil, editor: SupportedChatApp? = nil) {
+  init(tracker: AccessibilityTracker, acceptedKey: AcceptedKeyText? = nil) {
     self.acceptedKey = acceptedKey
-    self.editor = editor
     self.tracker = tracker
   }
 
@@ -43,8 +41,17 @@ final class TextInsertionService: TextInserting {
       ? [kAXSelectedTextAttribute]
       : [kAXValueAttribute, kAXSelectedTextAttribute]
     for key in strategies {
-      if key != strategies.first {
-        guard let verified = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: true),
+      if strategies.count > 1 {
+        if key == strategies.first {
+          var writable = DarwinBoolean(false)
+          if AXUIElementIsAttributeSettable(field, key as CFString, &writable) == .success && !writable.boolValue {
+            continue
+          }
+        }
+        // AX calls can take long enough for focus to move. Verify the field
+        // after the query, before reading its contents and writing.
+        guard !IsSecureEventInputEnabled(),
+              let verified = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: true),
               CFEqual(verified, field) else { return .failed }
       }
       let selection = AccessibilityTracker.selection(field)
@@ -59,37 +66,37 @@ final class TextInsertionService: TextInserting {
         guard snapshot.axRole == "AXTextArea", key == kAXSelectedTextAttribute,
               let selection, selection.length == 0,
               acceptedKey.authorize(clean, processID: snapshot.processID) else { return .failed }
-        if editor == .discord {
-          let result = await Self.checkDiscordEdit(expected: expected, draft: snapshot.draft, key: acceptedKey) {
-            guard let live = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: false),
-                  CFEqual(live, field) else { return nil }
-            return AccessibilityTracker.attr(live, "AXValue") as? String ?? ""
-          }
-          switch result {
-          case .verified: RuntimeDiagnostics.record("Insertion", "Draft insertion verified")
-          case .editorChanged: RuntimeDiagnostics.record("Insertion", "Discord changed the draft after the approved key")
-          case .failed: RuntimeDiagnostics.record("Insertion", "Discord did not confirm the edit", issue: true)
-          }
-          return result
-        }
       } else {
         let insertion = key == kAXSelectedTextAttribute ? clean : expected
-        guard AXUIElementSetAttributeValue(field, key as CFString, insertion as CFString) == .success else { continue }
+        let status = AXUIElementSetAttributeValue(field, key as CFString, insertion as CFString)
+        // A timed-out write can still reach the editor. Only an explicit
+        // rejection of the attribute permits trying the other strategy.
+        if Self.allowsFallback(after: status) { continue }
+        guard status == .success || status == .cannotComplete else { break }
       }
-      do { try await Task.sleep(for: .milliseconds(100)) } catch { return .failed }
-      guard let live = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: false),
-            CFEqual(live, field) else { return .failed }
-      let value = AccessibilityTracker.attr(field, "AXValue") as? String
-      if value == expected || (snapshot.axRole == "AXTextArea" && value == expected + "\n") {
-        if key == kAXValueAttribute, snapshot.draft != nil {
+      let result = await Self.checkEdit(expected: expected, draft: snapshot.draft, key: acceptedKey,
+                                        allowNewline: snapshot.axRole == "AXTextArea") {
+        guard let live = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: false),
+              CFEqual(live, field) else { return nil }
+        return AccessibilityTracker.attr(live, "AXValue") as? String ?? ""
+      }
+      switch result {
+      case .verified:
+        if key == kAXValueAttribute, let draft = snapshot.draft,
+           let after = AccessibilityTracker.selection(field), after.length == 0,
+           after.location == draft.utf16.count {
           var end = CFRange(location: expected.utf16.count, length: 0)
           if let range = AXValueCreate(.cfRange, &end) {
             AXUIElementSetAttributeValue(field, "AXSelectedTextRange" as CFString, range)
           }
         }
         RuntimeDiagnostics.record("Insertion", "Draft insertion verified")
-        return .verified
+      case .editorChanged:
+        RuntimeDiagnostics.record("Insertion", "The editor changed after the approved edit")
+      case .failed:
+        RuntimeDiagnostics.record("Insertion", "The composer did not confirm insertion. Use Copy in Details.", issue: true)
       }
+      return result
     }
 
     RuntimeDiagnostics.record("Insertion", "The composer did not confirm insertion. Use Copy in Details.", issue: true)
@@ -98,20 +105,23 @@ final class TextInsertionService: TextInserting {
     return .failed
   }
 
-  /// Discord replaces emoji with images. For example, AX exposes 😭 as
-  /// several lines containing ":sob:" and zero-width Slate placeholders.
-  /// A changed editor is evidence of an edit, not an exact text match.
-  /// Only retry the read. The original key is the sole write.
-  static func checkDiscordEdit(
-    expected: String, draft: String?, key: AcceptedKeyText,
-    delays: [Duration] = [.milliseconds(50), .milliseconds(80), .milliseconds(120), .milliseconds(180)],
+  static func allowsFallback(after status: AXError) -> Bool {
+    status == .attributeUnsupported || status == .notImplemented || status == .illegalArgument
+  }
+
+  /// Rich editors can represent emoji with image labels and zero-width
+  /// placeholders. Keep a changed value distinct from an exact match. Retry
+  /// only the read, and stop immediately if the verified element goes away.
+  static func checkEdit(
+    expected: String, draft: String?, key: AcceptedKeyText?, allowNewline: Bool = true,
+    delays: [Duration] = [.milliseconds(30), .milliseconds(60), .milliseconds(120), .milliseconds(220)],
     read: () -> String?
   ) async -> InsertionResult {
     for delay in delays {
       do { try await Task.sleep(for: delay) } catch { return .failed }
-      guard key.wasApplied else { continue }
+      guard key?.wasApplied != false else { continue }
       guard let value = read() else { return .failed }
-      if value == expected || value == expected + "\n" { return .verified }
+      if value == expected || (allowNewline && value == expected + "\n") { return .verified }
       if value == draft || value == (draft ?? "") + "\n" { continue }
       if value.contains(where: { !$0.isWhitespace && $0 != "\u{feff}" && $0 != "\u{200b}" }) {
         return .editorChanged

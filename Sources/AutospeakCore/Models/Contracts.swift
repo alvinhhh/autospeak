@@ -740,8 +740,8 @@ public extension WindowContextCapturing {
 
 public enum InsertionResult: Sendable, Equatable {
     case verified
-    /// The original key carried the approved text and the same editor changed,
-    /// but its formatted value cannot be compared verbatim.
+    /// The same editor changed after an approved write, but its formatted
+    /// value could not be confirmed verbatim.
     case editorChanged
     case failed
 }

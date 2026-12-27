@@ -88,6 +88,92 @@ import os
 }
 
 final class TemporaryReplyTests: XCTestCase {
+    @MainActor func testFocusingTemporaryReplyChecksTheChatBeforeArmingTab() async throws {
+        for changed in [false, true] {
+            let chat = ActiveChat()
+            let token = UUID()
+            func editor(focused: Bool) -> FocusedComposerSnapshot {
+                FocusedComposerSnapshot(focusToken: token, bundleIdentifier: "com.apple.MobileSMS",
+                    appName: "Messages", windowTitle: "Friends",
+                    windowFrameAX: CGRect(x: 0, y: 0, width: 800, height: 600),
+                    inputFrameAX: CGRect(x: 200, y: 520, width: 580, height: 48),
+                    axRole: "AXTextArea", isSecureField: false, isEmpty: true,
+                    hasKeyboardFocus: focused, placeholderValue: "iMessage", processID: 42)
+            }
+            chat.current = editor(focused: false)
+            let c = chat.coordinator()
+            let pending = await chat.start(c)
+            defer { chat.primary.finish() }
+            try await chat.waitFor { c.showingTemporaryReply && chat.primary.wait != nil }
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertEqual(c.activeGhostText, "preview")
+            chat.current = editor(focused: true)
+            XCTAssertTrue(c.canKeepPreview(whenFocusing: chat.current))
+            chat.holdRecheck = true
+            var focused = false
+            let transition = Task {
+                await c.handleFocusUpdate(chat.current)
+                focused = true
+            }
+            try await chat.waitFor { focused || chat.recheck != nil }
+            XCTAssertNotNil(chat.recheck)
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertTrue(c.currentDisplayedTokens.isEmpty)
+            if changed { chat.messages.append(.init("never mind", author: .other, id: "2")) }
+            chat.holdRecheck = false
+            chat.recheck?.resume()
+            await transition.value
+            XCTAssertEqual(c.activeDisplayedToken?.text, changed ? nil : "preview")
+            chat.primary.finish()
+            await pending.value
+            XCTAssertEqual(c.activeDisplayedToken?.text, changed ? nil : "primary")
+            XCTAssertEqual(chat.primary.calls, 1)
+            XCTAssertEqual(chat.local.calls, 1)
+            XCTAssertTrue(chat.inserted.isEmpty)
+        }
+    }
+
+    @MainActor func testEscapeDuringPageCheckDoesNotReopenTheSameReply() async throws {
+        let chat = ActiveChat()
+        let c = chat.coordinator(enabled: false)
+        await c.handleFocusUpdate(chat.current)
+        await c.pollCaptureIfNeeded()
+        XCTAssertNotNil(c.activeGhostText)
+        chat.holdRecheck = true
+        let checking = Task { await c.pollCaptureIfNeeded() }
+        try await chat.waitFor { chat.recheck != nil }
+        XCTAssertTrue(c.isCheckingPage)
+        await c.handleKeyEvent(.escape)
+        chat.recheck?.resume()
+        await checking.value
+        for _ in 0..<5 {
+            await c.pollCaptureIfNeeded()
+            XCTAssertNil(c.activeGhostText)
+        }
+        XCTAssertEqual(chat.primary.calls, 1)
+        chat.messages.append(.init("I also like jazz", author: .other, id: "2"))
+        await c.pollCaptureIfNeeded(incomingHint: true)
+        XCTAssertNotNil(c.activeGhostText)
+        XCTAssertEqual(chat.primary.calls, 2)
+        XCTAssertTrue(chat.inserted.isEmpty)
+    }
+
+    @MainActor func testEscapeWhileModelIsPendingStaysQuietUntilManualRefreshOrNewMessage() async throws {
+        let chat = ActiveChat()
+        let c = chat.coordinator(enabled: false)
+        let pending = await chat.start(c)
+        try await chat.waitFor { chat.primary.wait != nil }
+        await c.handleKeyEvent(.escape)
+        chat.primary.finish()
+        await pending.value
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.primary.calls, 1)
+        XCTAssertNil(c.activeGhostText)
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(chat.primary.calls, 2)
+        XCTAssertEqual(c.activeGhostText, "primary")
+    }
+
     @MainActor func testProvisionalIsInteractiveAndReplacedExactlyOnceOnCurrentPage() async throws {
         for force in [false, true] {
             let chat = ActiveChat()

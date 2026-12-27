@@ -87,7 +87,7 @@ struct DraftPresentationTiming {
       }
     }
     let edit = delivery.acceptedKey.map {
-      TextInsertionService(tracker: self.tracker, acceptedKey: $0, editor: self.c.activeApp)
+      TextInsertionService(tracker: self.tracker, acceptedKey: $0)
     }
     await self.c.handleKeyEvent(
       delivery.event,
@@ -245,7 +245,8 @@ struct DraftPresentationTiming {
         }
         if snapshot.hasKeyboardFocus { self.keyboard.start() } else { self.keyboard.stop() }
         await self.c.handleFocusUpdate(snapshot)
-        guard !keepPreview, !Task.isCancelled, snapshot.canSuggestInline, self.latest == snapshot else { return }
+        guard !Task.isCancelled, snapshot.canSuggestInline, self.latest == snapshot,
+              !keepPreview || (!self.c.isBusy && !self.c.isGhostVisible) else { return }
         let prewarm = firstVisit && self.c.shouldPrewarmLocalModel
         if prewarm { self.localBackend?.prewarm() }
         // AX notifications are coalesced. The coordinator applies the selected typing pause.
@@ -371,7 +372,7 @@ struct DraftPresentationTiming {
     guard suspendedUntil.isEmpty else { return }
     let waitingOnPermission = permissionState.contains(false) && (guide != nil || settings != nil || c.config.isEnabled)
     guard waitingOnPermission || (tracking && latest != nil) else { return }
-    let canPoll = latest?.canSuggestInline == true && !c.isBusy && !c.isDetailsOpen &&
+    let canPoll = latest?.canSuggestInline == true && (!c.isBusy || c.showingTemporaryReply && !c.isCheckingPage) && !c.isDetailsOpen &&
       c.needsInlineCheck
     let delay = canPoll ? min(1.5, max(0.01, nextPoll.timeIntervalSinceNow))
       : (guide?.stage.permission != nil ? 0.6 : 1.5)
@@ -419,7 +420,13 @@ struct DraftPresentationTiming {
     if snapshot.hasKeyboardFocus { keyboard.start() }
     if c.showingTemporaryReply, !c.isCheckingPage, Date() >= nextPoll {
       nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
-      Task { [weak self] in await self?.c.checkIncomingWhileGenerating() }
+      Task { [weak self] in
+        guard let self, self.latest == snapshot else { return }
+        await self.c.checkIncomingWhileGenerating()
+        if self.latest == snapshot, !self.c.isBusy, !self.c.isGhostVisible {
+          await self.poll(incomingHint: true)
+        }
+      }
     } else if Date() >= nextPoll && !c.isBusy && !c.isDetailsOpen {
       Task { [weak self] in await self?.poll() }
     }

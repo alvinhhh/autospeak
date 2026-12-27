@@ -157,7 +157,7 @@ import Foundation
     // observe the clear, keep that exact incoming turn quiet even on a slow sync.
     private var pendingSend: (incoming: String?, confirmBy: Date?)?
     private var isInserting = false
-    private var checkingIncoming = false
+    private var checkingIncoming: (generation: UInt64, focused: Bool)?
     private var consecutiveFailures = 0
     private var retryBackendAt = Date.distantPast
     private var retryLocalAt = Date.distantPast
@@ -410,9 +410,24 @@ import Foundation
         if old == snapshot && activeApp == app { return }
         if snapshot.focusesPreview(old), !isDetailsOpen, !isCapturing, isGenerating || awaitingDebounce {
             // Focusing the selected, empty chat doesn't change the model input.
-            // Require a fresh page check in the newly focused field before display.
+            // Disarm an already visible local reply until the new focus and
+            // transcript have been checked. Leave the primary request running.
+            let verifyPreview = showingTemporaryReply && isGhostVisible
+            if verifyPreview { verifyingKnownPage = true }
             activeSnapshot = snapshot
             verifyCurrentPage = nil
+            if verifyPreview {
+                let generation = currentGenerationID
+                let verified = await verifyPendingReply()
+                guard generation == currentGenerationID, verifyingKnownPage else { return }
+                verifyingKnownPage = false
+                guard verified, !Task.isCancelled else {
+                    revokeCurrentBundle()
+                    updateStatus()
+                    return
+                }
+                objectWillChange.send()
+            }
             return
         }
         if canKeepPreview(whenFocusing: snapshot) {
@@ -586,31 +601,43 @@ import Foundation
     /// AX change notifications are hints. Only a verified change to the in-window
     /// transcript can cancel an in-flight model request.
     public func checkIncomingWhileGenerating() async {
-        guard isGenerating, !isCapturing, !isDetailsOpen, !checkingIncoming,
+        _ = await verifyPendingReply()
+    }
+
+    private func verifyPendingReply() async -> Bool {
+        guard isGenerating, !isCapturing, !isDetailsOpen,
               let snapshot = activeSnapshot, config.conversation.automaticSuggestions || showingTemporaryReply,
-              matchesLiveFocus(snapshot, requireInlineTarget: true) else { return }
-        checkingIncoming = true
-        defer { checkingIncoming = false }
+              matchesLiveFocus(snapshot, requireInlineTarget: true) else { return false }
         let generation = currentGenerationID
+        let focused = snapshot.hasKeyboardFocus
+        if let checkingIncoming, checkingIncoming == (generation, focused) { return false }
+        checkingIncoming = (generation, focused)
+        defer {
+            if let check = checkingIncoming, check == (generation, focused) { checkingIncoming = nil }
+        }
+        func stillPending() -> Bool {
+            generation == currentGenerationID && snapshot.matchesComposer(activeSnapshot)
+                && isGenerating && !isCapturing && !Task.isCancelled
+        }
+        if await samePage(as: generation) { return stillPending() }
+        guard stillPending() else { return false }
         let previous = fingerprint(snapshot)
-        if await samePage(as: generation) { return }
-        guard generation == currentGenerationID, isGenerating, !isCapturing, !Task.isCancelled else { return }
         let fresh: CapturedWindowContext
         do {
             fresh = try await recheckInlineText(for: snapshot, generation: generation)
         } catch {
-            guard generation == currentGenerationID, isGenerating, !isCapturing, !Task.isCancelled else { return }
+            guard stillPending() else { return false }
             if case AutospeakError.privacyBlocked = error { clearMemory() }
             else if showingTemporaryReply { revokeCurrentBundle() }
-            return
+            return false
         }
-        guard generation == currentGenerationID, isGenerating, !isCapturing, !Task.isCancelled,
-              matchesLiveFocus(snapshot, requireInlineTarget: true),
-              ingest(fresh, for: snapshot) != previous else { return }
+        guard stillPending(), matchesLiveFocus(snapshot, requireInlineTarget: true) else { return false }
+        if ingest(fresh, for: snapshot) == previous { return true }
         invalidate()
         revokeCurrentBundle()
         detector.restartDebounce()
         RuntimeDiagnostics.record("Coordinator", "New message superseded the pending reply")
+        return false
     }
 
     public var canReuseTypingCandidates: Bool {
@@ -1263,11 +1290,11 @@ import Foundation
         // Preserve the exact displayed text if this editor does not confirm the edit.
         isGhostVisible = false
         let result = await edit.insertAndCheck(text, into: snapshot)
-        if result == .editorChanged, activeApp == .discord, usesEditorInput {
+        if result == .editorChanged, let app = activeApp {
             guard let current = activeSnapshot, current.matchesFocusTarget(snapshot, allowInputReflow: true) else { return false }
             if let focusRevalidator {
                 guard let live = focusRevalidator(), !live.isEmpty,
-                      case .allow(.discord) = privacy.evaluate(snapshot: live, config: config),
+                      case .allow(let currentApp) = privacy.evaluate(snapshot: live, config: config), currentApp == app,
                       live.matchesFocusTarget(snapshot, allowInputReflow: true) else { return false }
                 // Readback can beat the editor's value-change notification.
                 // Bind recovery to the edited field so that notification doesn't clear it.
@@ -1300,6 +1327,12 @@ import Foundation
     }
 
     public func keyAction(for event: KeyboardStateMachine.KeyEvent, isGhostTruncated: Bool = false) -> KeyboardStateMachine.KeyAction {
+        // Page checks suppress acceptance tokens, but Escape must still apply
+        // to the reply the user sees, including one currently being replaced.
+        if event == .escape, activeApp != nil, !isInserting,
+           isGhostVisible || isGenerating || awaitingDebounce {
+            return .dismissGhostAndPassThrough
+        }
         var machine = KeyboardStateMachine()
         machine.isAllowedContext = activeApp != nil
         machine.canInsertInline = activeSnapshot?.canSuggestInline == true && activeSnapshot?.hasKeyboardFocus == true
@@ -1405,8 +1438,10 @@ import Foundation
             }
         case .dismissGhostAndPassThrough:
             if event == .escape {
-                if let field = activeSnapshot { prepared.observe(chat: conversationID(for: field), revision: nil) }
-                dismissedFingerprint = bundleTranscriptFingerprint
+                if let field = activeSnapshot {
+                    prepared.observe(chat: conversationID(for: field), revision: nil)
+                    dismissedFingerprint = bundleTranscriptFingerprint ?? fingerprint(field)
+                }
                 typingCandidates = nil
             }
             dismiss()

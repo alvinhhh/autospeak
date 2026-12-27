@@ -12,7 +12,7 @@ To include the suggestion in a screenshot, press Command–Shift–4 and drag ar
 | --- | --- |
 | Tab | Insert the visible suggestion. If it is cut off, preview it in More Details. |
 | Option–Tab | Cycle through suggestions. |
-| Escape | Dismiss the suggestion for the current text. |
+| Escape | Dismiss the suggestion for the current text, including while Autospeak is checking the chat or preparing a reply. |
 | Option–R | Request a fresh suggestion. On-device refresh puts new alternatives first when available. |
 | Option–D | Open or close More Details to see alternatives, explain a term or steer a reply. |
 | 1–5 | With More Details open and the chat textbox focused, insert the corresponding reply. |
@@ -114,7 +114,9 @@ The installer uses an available Apple Development signing identity. An ad hoc si
 
 If no suggestion appears, check the status in the menu bar. Focus the message textbox, verify the app is enabled and check the history interval. Option–R makes a manual request.
 
-Discord can turn emoji into images, so the draft may look right even when its text no longer matches exactly. After a Tab edit changes that textbox, Autospeak leaves the draft visible. If needed, choose **Copy Last Suggestion** in the menu bar before editing or switching chats. If the textbox stays empty, Autospeak checks again before offering **Copy Reply** in More Details. It never repeats the keystroke.
+After an edit, Autospeak reads the textbox back a few times, because an app can apply the text late. It writes a second way only when the app explicitly rejects the first, never after a timeout or other unclear result.
+
+Messages, Discord and Instagram Direct can reformat text. For example, Discord can turn emoji into images, so the draft may look right even when its text no longer matches exactly. If the same textbox changes but does not match, Autospeak leaves the draft visible. If needed, choose **Copy Last Suggestion** in the menu bar before editing or switching chats. If the edit cannot be confirmed at all, More Details offers **Copy Reply**. Check the textbox before pasting.
 
 For a local visual check, run the following commands with an empty output directory.
 

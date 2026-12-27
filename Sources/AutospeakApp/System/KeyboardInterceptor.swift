@@ -84,7 +84,7 @@ final class TapState: Sendable {
     let machine = m
     let pid = enabled ? (c.activeSnapshot?.processID ?? 0) : 0
     let expectedBundle = c.activeSnapshot?.bundleIdentifier
-    let isBusy = c.isBusy
+    let isBusy = c.isBusy || c.awaitingDebounce
     let draftOrigin = c.draftOrigin
     let usesEditorInput = c.usesEditorInput
     locked.withLock { snap in
@@ -258,6 +258,7 @@ func handleKeyboardEvent(
     var token: DisplayedSuggestionToken?
     var editorPID: Int32?
     var sendOrigin: AutospeakCoordinator.SendOrigin?
+    var ignoreRepeat = false
   }
   // Never call NSRunningApplication or AX inside the event tap.
   let outcome: Decision? =
@@ -265,7 +266,7 @@ func handleKeyboardEvent(
       guard snap.machine.isAllowedContext, snap.expectedPID > 0 else { return nil }
       if snap.pointerCheck != nil, case .tab = key { return nil }
       let isFrontmost = snap.frontmostPID == snap.expectedPID
-      guard KeyboardStateMachine.matchesDestination(
+      guard isFrontmost, KeyboardStateMachine.matchesDestination(
         target: target,
         expected: snap.expectedPID,
         active: target == 0 && type == .keyDown && isFrontmost
@@ -273,6 +274,17 @@ func handleKeyboardEvent(
       let truncatedBefore = snap.machine.isGhostTruncated
       let sendOrigin = key == .returnOrEnter && !isRepeat ? snap.draftOrigin : nil
       let hadActiveWork = snap.machine.isGhostVisible || snap.isBusy
+      if isRepeat {
+        // Match without changing the selected row. A held refresh key must
+        // neither spend another request nor type an Option character.
+        var probe = snap.machine
+        switch probe.handle(key) {
+        case .consumeAndAcceptSuggestion, .consumeAndPreviewTruncated, .consumeAndCycleSuggestion,
+             .consumeAndToggleDetails, .consumeAndRefresh:
+          return Decision(action: .passThrough, truncated: false, ignoreRepeat: true)
+        case .passThrough, .dismissGhostAndPassThrough: break
+        }
+      }
       let action = snap.machine.handle(key)
       switch action {
       case .consumeAndAcceptSuggestion(let index, let text):
@@ -280,11 +292,6 @@ func handleKeyboardEvent(
           return nil
         }
         let matchedToken = snap.tokens[index]
-        if snap.usesEditorInput {
-          guard isFrontmost, !isRepeat else {
-            return nil
-          }
-        }
         snap.tokens = []
         return Decision(action: action, truncated: truncatedBefore, token: matchedToken,
                         editorPID: snap.usesEditorInput ? snap.expectedPID : nil)
@@ -315,6 +322,7 @@ func handleKeyboardEvent(
     }
 
   guard let outcome else { return original }
+  if outcome.ignoreRepeat { return nil }
   let acceptedKey = outcome.editorPID.map { AcceptedKeyText(processID: $0) }
   let delivery = InterceptedKeyDelivery(
     event: key,
