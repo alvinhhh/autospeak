@@ -13,11 +13,15 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   verify:
+    if: github.ref == 'refs/heads/main'
+    # GitHub restricts unpublished releases to callers with push access. Use
+    # that credential only for asset retrieval and never persist it in Git.
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -33,10 +37,6 @@ jobs:
     env:
       EXPECTED: ${{ inputs.sha256 }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
       - name: Download the release assets
         env:
           RELEASE_ID: ${{ inputs.release_id }}
@@ -45,22 +45,29 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RELEASE_ID" =~ ^[0-9]+$ && "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
-          version=$(plutil -extract CFBundleShortVersionString raw -o - scripts/packaging/Info.plist)
-          name="Autospeak-$version-universal.dmg"
           release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
-          [[ "$(jq -r .tag_name <<<"$release")" == "v$version" ]]
+          tag=$(jq -er '.tag_name' <<<"$release")
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          name="Autospeak-${tag#v}-universal.dmg"
+          draft=$(jq -r .draft <<<"$release")
+          echo "Checking $tag (draft=$draft)"
+          if [[ "$draft" == false ]]; then unset GH_TOKEN; fi
           mkdir "$RUNNER_TEMP/download"
           for file in "$name" "$name.sha256"; do
-            if [[ "$(jq -r .draft <<<"$release")" == true ]]; then
+            if [[ "$draft" == true ]]; then
               id=$(jq -er --arg name "$file" '.assets[] | select(.name == $name) | .id' <<<"$release")
               [[ "$id" =~ ^[0-9]+$ ]]
               gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/download/$file"
             else
               curl -q --fail --silent --show-error --location --proto '=https' --retry 3 \
-                "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/$file" -o "$RUNNER_TEMP/download/$file"
+                "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$file" -o "$RUNNER_TEMP/download/$file"
             fi
           done
           echo "IMAGE=$RUNNER_TEMP/download/$name" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Verify checksum, notarization, installation and native inference runtime
         env:
@@ -68,6 +75,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          [[ -z "${GH_TOKEN:-}" && -z "${GITHUB_TOKEN:-}" ]]
           sw_vers
           uname -m
           [[ "$(uname -m)" == "$ARCH" ]]
