@@ -31,8 +31,10 @@ import Darwin
     }
 
     @MainActor static func main() async {
-        if CommandLine.arguments.contains("--fresh-install") {
+        let fresh = CommandLine.arguments.contains("--fresh-install")
+        if fresh {
             guard ProcessInfo.processInfo.environment["RUNNER_ENVIRONMENT"] == "github-hosted",
+                  ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
                   CommandLine.arguments.dropFirst() == ["/Applications/Autospeak.app", "--fresh-install"],
                   !LocalModel.installed else { exit(2) }
             do {
@@ -147,6 +149,9 @@ import Darwin
                 await coordinator.handleFocusUpdate(empty)
                 await coordinator.pollCaptureIfNeeded(incomingHint: true)
                 model.append(millis(start))
+                if fresh {
+                    print("\(client.displayName) • \(n) messages • \(Int(millis(start))) ms")
+                }
                 let original = coordinator.activeGhostText
                 if coordinator.activeDisplayedToken != nil { shown += 1 }
                 if let error = coordinator.lastErrorMessage {

@@ -13,7 +13,7 @@ on:
         required: true
         type: string
       check_model:
-        description: Download and test the optional model on one Mac per architecture (731 MB each)
+        description: Download and test the optional model on all three Macs (731 MB each)
         type: boolean
         default: false
 
@@ -37,7 +37,7 @@ jobs:
           - os: macos-26
             arch: arm64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       EXPECTED: ${{ inputs.sha256 }}
     steps:
@@ -85,18 +85,24 @@ jobs:
           [[ "$(uname -m)" == "$ARCH" ]]
           ./scripts/verify-release.sh "$IMAGE" "$EXPECTED"
 
-      - name: Install for all users and open Setup as the regular runner
+      - name: Open the disk image copy, install for all users and launch Setup
+        id: install
         shell: bash
         run: |
           set -euo pipefail
           [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]
           app=/Applications/Autospeak.app
           [[ ! -e "$app" && ! -L "$app" ]]
-          swiftc -parse-as-library scripts/packaging/FirstLaunch.swift -o "$RUNNER_TEMP/launch"
+          swift build -c release --target AutospeakCore --jobs 3 -Xswiftc -Osize
+          bin=$(swift build -c release --show-bin-path)
+          swiftc -parse-as-library -swift-version 6 -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
+            scripts/packaging/FirstLaunch.swift -o "$RUNNER_TEMP/launch"
           mountpoint="$RUNNER_TEMP/installer"
           mkdir "$mountpoint"
           hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$IMAGE"
           trap 'hdiutil detach -quiet "$mountpoint"' EXIT
+          guide=0
+          "$RUNNER_TEMP/launch" installer || guide=$?
           sudo -n ditto "$mountpoint/Autospeak.app" "$app"
           sudo -n chown -Rh root:wheel "$app"
           hdiutil detach -quiet "$mountpoint"
@@ -109,28 +115,62 @@ jobs:
             readlink "$link"
           done
           codesign --verify --deep --strict --all-architectures "$app"
-          "$app/Contents/MacOS/AutospeakInference" --check-runtime </dev/null
-          if ! "$RUNNER_TEMP/launch"; then
-            # Keep diagnostics restricted to the tested process. Avoid dumping
-            # other applications, paths, environment variables or window titles.
-            ps -o pid,etime,state,pcpu,rss -p "$(pgrep -x AutospeakApp | head -1)" || true
-            for report in "$HOME/Library/Logs/DiagnosticReports"/AutospeakApp*.ips; do
-              [[ -f "$report" ]] || continue
-              tail -n +2 "$report" | jq '{exception: .exception.type, signal: .exception.signal,
-                termination: .termination.namespace, frames: [.threads[] | select(.triggered) |
-                .frames[:8][] | .symbol]}' || true
-            done
-            exit 1
-          fi
+          time "$app/Contents/MacOS/AutospeakInference" --check-runtime </dev/null
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+          "$RUNNER_TEMP/launch" installed
+          exit "$guide"
+
+      - name: Replace the installed copy and verify settings survive
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]
+          app=/Applications/Autospeak.app
+          mountpoint="$RUNNER_TEMP/installer"
+          "$RUNNER_TEMP/launch" seed
+          hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$IMAGE"
+          trap 'hdiutil detach -quiet "$mountpoint"' EXIT
+          [[ ! -L "$app" && "$(stat -f %u "$app")" == 0 ]]
+          diff -qr --no-dereference "$mountpoint/Autospeak.app" "$app"
+          sudo -n mv "$app" "$RUNNER_TEMP/original"
+          sudo -n ditto "$mountpoint/Autospeak.app" "$app"
+          sudo -n chown -Rh root:wheel "$app"
+          hdiutil detach -quiet "$mountpoint"
+          trap - EXIT
+          codesign --verify --deep --strict --all-architectures "$app"
+          "$RUNNER_TEMP/launch" replaced
 
       - name: Install the optional model and replay fictional conversations
-        if: inputs.check_model && matrix.os != 'macos-26'
+        if: inputs.check_model && !cancelled() && steps.install.outputs.verified == 'true'
         shell: bash
         run: |
           set -euo pipefail
           [[ -z "${GH_TOKEN:-}" && -z "${GITHUB_TOKEN:-}" ]]
-          swift build -c release --target AutospeakCore --jobs 3 -Xswiftc -Osize
           bin=$(swift build -c release --show-bin-path)
           swiftc -parse-as-library -swift-version 6 -O -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
             Benchmarks/WorkerUsage.swift Benchmarks/Local.swift -o "$RUNNER_TEMP/local-check"
           "$RUNNER_TEMP/local-check" /Applications/Autospeak.app --fresh-install
+
+      - name: Diagnose launch or runtime failures
+        if: failure() && steps.install.outcome != 'skipped'
+        shell: bash
+        run: |
+          set -eu
+          [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]
+          system_profiler SPDisplaysDataType | grep -Ei 'Chipset Model|Metal Support|Resolution' || true
+          sysctl -n hw.ncpu hw.memsize
+          # Limit crash diagnostics to this app and its bundled helper.
+          for folder in "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports; do
+            for report in "$folder"/Autospeak{App,Inference}*.ips; do
+              [[ -f "$report" ]] || continue
+              tail -n +2 "$report" | jq '{process: .procName, exception: .exception.type,
+                signal: .exception.signal, termination: .termination.namespace, code: .termination.code,
+                frames: [.threads[] | select(.triggered) | .frames[:24][] | .symbol]}' || true
+            done
+          done
+          /usr/bin/log show --last 12m --style compact --predicate \
+            '(process == "AutospeakApp" OR process == "AutospeakInference") AND (messageType == error OR messageType == fault)' \
+            | cut -c1-300 | tail -40
+          /usr/bin/log show --last 12m --style compact --predicate \
+            '(process == "runningboardd" OR process == "ReportCrash") AND eventMessage CONTAINS "com.alvin.autospeak"' \
+            | grep -Ei 'exit|termination|signal|crash|watchdog' | cut -c1-300 | tail -15

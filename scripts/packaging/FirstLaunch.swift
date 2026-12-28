@@ -1,31 +1,71 @@
 import AppKit
+import AutospeakCore
 
 // Run on a fresh, disposable Mac. Inspect only the windows of the process we launch.
 @main struct FirstLaunch {
   static let bundleID = "com.alvin.autospeak"
+  enum Phase: String { case installer, installed, seed, replaced }
+
+  static var fixture: AutospeakConfig {
+    var settings = AutospeakConfig(isEnabled: false, enabledApps: [.messages], debounceSeconds: 0.75)
+    settings.conversation.automaticSuggestions = false
+    settings.conversation.historyMinutes = 37
+    settings.usesLocalModel = true
+    return settings
+  }
+
+  static func verifyProfile(_ phase: Phase) throws {
+    let saved = UserDefaults.standard.persistentDomain(forName: bundleID)
+    guard saved?["AutospeakSetupStarted"] == nil, saved?["AutospeakSetupRequested"] == nil else {
+      throw Failure("Setup advanced without input")
+    }
+    if phase == .replaced {
+      guard let data = saved?["AutospeakConfig"] as? Data,
+            try JSONDecoder().decode(AutospeakConfig.self, from: data) == fixture else {
+        throw Failure("The saved settings changed during reinstallation")
+      }
+    } else if saved?["AutospeakConfig"] != nil {
+      throw Failure("Expected a fresh profile")
+    }
+  }
 
   @MainActor
   static func main() async {
     do { try await checkLaunch() }
     catch {
-      FileHandle.standardError.write(Data("First launch failed: \(error.localizedDescription)\n".utf8))
+      FileHandle.standardError.write(Data("Installation check failed: \(error.localizedDescription)\n".utf8))
       exit(1)
     }
   }
 
   @MainActor
   static func checkLaunch() async throws {
-    let url = URL(fileURLWithPath: "/Applications/Autospeak.app", isDirectory: true)
-    let workspace = NSWorkspace.shared
-    guard ProcessInfo.processInfo.environment["RUNNER_ENVIRONMENT"] == "github-hosted",
-          NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty,
-          UserDefaults.standard.persistentDomain(forName: bundleID)?["AutospeakConfig"] == nil else {
-      throw Failure("A fresh hosted Mac is required")
+    let env = ProcessInfo.processInfo.environment
+    guard env["RUNNER_ENVIRONMENT"] == "github-hosted", env["GITHUB_ACTIONS"] == "true",
+          let temporary = env["RUNNER_TEMP"], CommandLine.arguments.count == 2,
+          let phase = Phase(rawValue: CommandLine.arguments[1]),
+          NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty else {
+      throw Failure("A fresh hosted Mac and an installation phase are required")
     }
+    try verifyProfile(phase)
+    if phase == .seed {
+      guard let defaults = UserDefaults(suiteName: bundleID) else { throw Failure("Cannot open test preferences") }
+      defaults.set(try JSONEncoder().encode(fixture), forKey: "AutospeakConfig")
+      guard defaults.synchronize() else { throw Failure("Cannot save test preferences") }
+      try verifyProfile(.replaced)
+      print("Saved a paused profile with custom app, model and history settings.")
+      return
+    }
+
+    let installer = phase == .installer
+    let title = installer ? "Install Autospeak" : "Set Up Autospeak"
+    let folder = installer ? temporary + "/installer" : "/Applications"
+    let url = URL(fileURLWithPath: folder, isDirectory: true).appendingPathComponent("Autospeak.app")
+    let workspace = NSWorkspace.shared
     let clock = ContinuousClock()
     let start = clock.now
     let app = try await workspace.openApplication(at: url, configuration: .init())
-    guard app.bundleIdentifier == bundleID, app.bundleURL?.path == url.path else {
+    guard app.bundleIdentifier == bundleID, app.bundleURL?.resolvingSymlinksInPath().path == url.resolvingSymlinksInPath().path else {
       throw Failure("Launch Services opened the wrong app")
     }
     defer { if !app.isTerminated { app.terminate() } }
@@ -34,28 +74,33 @@ import AppKit
     let deadline = clock.now + .seconds(90)
     var previous = ""
     while clock.now < deadline {
-      guard !app.isTerminated else { throw Failure("Autospeak exited before showing Setup") }
+      guard !app.isTerminated else {
+        throw Failure("Autospeak exited after \(start.duration(to: clock.now)) before showing \(title)")
+      }
       let windows = appWindows(pid: app.processIdentifier)
       let state = "launched=\(app.isFinishedLaunching) hidden=\(app.isHidden) windows=\(windows.map(\.description))"
       if state != previous {
         print("After \(start.duration(to: clock.now)): \(state)")
         previous = state
       }
-      if windows.contains(where: \.isSetup) {
+      if windows.contains(where: { $0.matches(title) }) {
         try await Task.sleep(for: .seconds(1))
-        guard !app.isTerminated, appWindows(pid: app.processIdentifier).contains(where: \.isSetup) else {
-          throw Failure("Setup closed unexpectedly")
+        guard !app.isTerminated, app.activationPolicy == (installer ? .regular : .accessory),
+              appWindows(pid: app.processIdentifier).contains(where: { $0.matches(title) }) else {
+          throw Failure("Expected a stable window with the correct activation policy")
         }
-        let saved = UserDefaults.standard.persistentDomain(forName: bundleID)
-        guard saved?["AutospeakConfig"] == nil, saved?["AutospeakSetupStarted"] == nil else {
-          throw Failure("Setup changed the profile without input")
-        }
-        print("Launch Services opened the installed app and displayed the first-run window.")
+        try verifyProfile(phase)
+        guard app.terminate() else { throw Failure("Could not quit the tested copy") }
+        let quitDeadline = clock.now + .seconds(15)
+        while !app.isTerminated && clock.now < quitDeadline { try await Task.sleep(for: .milliseconds(100)) }
+        guard app.isTerminated else { throw Failure("The tested copy did not quit") }
+        try verifyProfile(phase)
+        print("Launch Services displayed \(title) and preserved the \(phase.rawValue) profile.")
         return
       }
       try await Task.sleep(for: .milliseconds(250))
     }
-    throw Failure("Setup did not become visible. Last state: \(previous)")
+    throw Failure("\(title) did not become visible. Last state: \(previous)")
   }
 
   struct Window {
@@ -65,13 +110,13 @@ import AppKit
 
     var description: String {
       var label = "redacted"
-      if let title, !title.isEmpty { label = title == "Set Up Autospeak" ? "setup" : "other" }
+      if let title, !title.isEmpty { label = ["Set Up Autospeak", "Install Autospeak"].contains(title) ? title : "other" }
       return "\(width)x\(height) visible=\(visible) title=\(label)"
     }
-    var isSetup: Bool {
+    func matches(_ expectedTitle: String) -> Bool {
       guard visible else { return false }
       // Window titles may be redacted without Screen Recording access.
-      if let title, !title.isEmpty { return title == "Set Up Autospeak" }
+      if let title, !title.isEmpty { return title == expectedTitle }
       return (462...580).contains(width) && (460...630).contains(height)
     }
   }
