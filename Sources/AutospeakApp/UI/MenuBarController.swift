@@ -52,6 +52,7 @@ struct DraftPresentationTiming {
   private var needsSetup: Bool
   private var setupWindow: SetupWindow?
   private var guide: SetupGuide?
+  private let setupRelaunch = SetupRelaunch()
   private var firstRunTip: NSPopover?
   private var memoryPressure: DispatchSourceMemoryPressure?
   private var suspendedUntil: Set<Notification.Name> = []
@@ -706,11 +707,13 @@ struct DraftPresentationTiming {
   }
 
   private func relaunch(_ app: URL) async -> Bool {
-    let options = NSWorkspace.OpenConfiguration()
-    options.createsNewApplicationInstance = true
-    guard (try? await NSWorkspace.shared.openApplication(at: app, configuration: options)) != nil else { return false }
-    quit()
-    return true
+    await setupRelaunch.run { [weak self] in
+      let options = NSWorkspace.OpenConfiguration()
+      options.createsNewApplicationInstance = true
+      guard (try? await NSWorkspace.shared.openApplication(at: app, configuration: options)) != nil else { return false }
+      self?.quit()
+      return true
+    }
   }
 
   private func showFirstRunTip() {

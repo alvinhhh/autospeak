@@ -174,6 +174,51 @@ import XCTest
     XCTAssertEqual(inPlace.quits, 0)
   }
 
+  func testMovingAnIsolatedAppBackRequiresACompleteCurrentCopy() {
+    let path = "/Applications/Autospeak.app"
+    for source in [URL(filePath: path), nil] {
+      let finder = Finder()
+      finder.installed[path] = .app(current)
+      let setup = guide(.translocated(original: source), finder)
+      XCTAssertEqual(setup.status, .moveOutAndBack)
+      setup.showInFinder()
+      XCTAssertEqual(finder.actions, ["reveal " + path])
+      finder.installed[path] = .missing
+      finder.missing = [path]
+      setup.refresh()
+      XCTAssertEqual(setup.status, .moveBack)
+      finder.missing = []
+      finder.installed[path] = .unrecognized
+      for _ in 0..<6 { setup.refresh() }
+      XCTAssertEqual(setup.status, .nameTaken)
+      finder.installed[path] = .app(older)
+      setup.refresh()
+      XCTAssertNotEqual(setup.status, .installed)
+      finder.installed[path] = .app(current)
+      setup.refresh()
+      XCTAssertEqual(setup.status, .installed)
+    }
+  }
+
+  func testUnknownSourceLeavesIndependentInstallationsAlone() {
+    let path = "/Users/test/Applications/Autospeak.app"
+    for state in ["newer", "running", "just copied"] {
+      let finder = Finder()
+      if state == "running" { finder.copies = [42] }
+      if state != "just copied" {
+        finder.installed[path] = .app(state == "newer" ? .init(short: "0.8", build: "15") : current)
+      }
+      let setup = guide(.translocated(original: nil), finder)
+      if state == "just copied" {
+        XCTAssertEqual(setup.status, .install)
+        finder.installed[path] = .app(current)
+        setup.refresh()
+      }
+      XCTAssertEqual(setup.status, .installed, state)
+      XCTAssertEqual(setup.folder, personal)
+    }
+  }
+
   func testReadsReplacedAndDamagedAppsFromDisk() throws {
     let files = FileManager.default
     let root = files.temporaryDirectory.appending(path: "install-test-" + UUID().uuidString, directoryHint: .isDirectory)
@@ -248,7 +293,12 @@ import XCTest
       $0.copies = [7]
     }
     try await render("install-name-taken", .diskImage(image)) { $0.installed[app] = .unrecognized }
-    try await render("install-in-place", .translocated(original: URL(filePath: app)), compact: true)
+    try await render("install-in-place", .translocated(original: URL(filePath: app)), compact: true) {
+      $0.installed[app] = .app(self.current)
+    }
+    try await render("install-isolated", .translocated(original: nil), dark: true) {
+      $0.installed[app] = .app(self.current)
+    }
     try await render("install-done", .diskImage(image)) { $0.installed[app] = .app(self.current) }
     try await render("install-open", .diskImage(image), dark: true) {
       $0.installed[app] = .app(self.current)

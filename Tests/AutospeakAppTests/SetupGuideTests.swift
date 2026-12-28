@@ -229,6 +229,46 @@ import XCTest
     XCTAssertFalse(source.canRestart)
   }
 
+  func testReopenedSetupJoinsRelaunchAndCanRetryAfterFailure() async throws {
+    let app = URL(filePath: "/Users/test/Tools/Autospeak.app", directoryHint: .isDirectory)
+    let launch = SetupRelaunch()
+    var requested = 0
+    var opened = [URL]()
+    var pending: CheckedContinuation<Bool, Never>?
+    func openSetup() -> SetupGuide {
+      let access = SystemAccess(accessibility: true, recording: false)
+      let setup = SetupGuide(config: .init(isEnabled: false), session: makeSession(access), purpose: .firstRun,
+                             skipWelcome: true, appURL: app, openURL: { _ in true }, relaunch: { url in
+        requested += 1
+        return await launch.run {
+          opened.append(url)
+          if opened.count > 1 { return true }
+          return await withCheckedContinuation { pending = $0 }
+        }
+      })
+      setup.advance()
+      setup.recheck()
+      setup.restart()
+      return setup
+    }
+    let first = openSetup()
+    for _ in 0..<100 where pending == nil { await Task.yield() }
+    let second = openSetup()
+    for _ in 0..<100 where requested != 2 { await Task.yield() }
+    XCTAssertEqual(requested, 2)
+    XCTAssertEqual(opened, [app])
+    try XCTUnwrap(pending).resume(returning: false)
+    for _ in 0..<100 where first.restarting || second.restarting { await Task.yield() }
+    XCTAssertTrue(first.restartFailed && second.restartFailed)
+    second.restart()
+    for _ in 0..<100 where second.restarting { await Task.yield() }
+    XCTAssertFalse(second.restartFailed || second.restarting)
+    let third = openSetup()
+    for _ in 0..<100 where third.restarting { await Task.yield() }
+    XCTAssertFalse(third.restartFailed || third.restarting)
+    XCTAssertEqual(opened, [app, app])
+  }
+
   func testRepairAndVoluntarySetupRespectExistingProfile() async {
     var config = AutospeakConfig(isEnabled: false, enabledApps: [.instagram, .genericBrowserChat])
     config.provider = .claude

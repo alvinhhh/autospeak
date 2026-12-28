@@ -18,7 +18,7 @@ struct InstallView: View {
     case .install, .moveBack: "Move Autospeak to Applications"
     case .nameTaken: "Check the existing app"
     case .update: "Update Autospeak"
-    case .moveOutAndBack: "Move Autospeak once"
+    case .moveOutAndBack: "Move Autospeak in Finder"
     case .movedElsewhere: "Autospeak has moved"
     case .installed: guide.otherCopyOpen ? "Autospeak is already open" : "Autospeak is installed"
     }
@@ -95,7 +95,8 @@ struct InstallView: View {
   private var locations: some View {
     VStack(alignment: .leading, spacing: 11) {
       if guide.status != .installed && guide.status != .moveBack {
-        row("Autospeak", guide.copy.source.map { path($0.deletingLastPathComponent()) } ?? "Downloaded app") { AutospeakIcon() }
+        let source = guide.status == .moveOutAndBack ? guide.destination : guide.copy.source
+        row("Autospeak", source.map { path($0.deletingLastPathComponent()) } ?? "Downloaded app") { AutospeakIcon() }
       }
       if ![.installed, .moveBack, .moveOutAndBack].contains(guide.status) {
         Image(systemName: "arrow.down").font(.system(size: 16, weight: .medium))

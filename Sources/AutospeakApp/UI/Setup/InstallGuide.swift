@@ -134,6 +134,7 @@ enum InstalledCopy: Equatable {
   private let system: System
   private let onQuit: () -> Void
   private let openAtLaunch: Set<pid_t>
+  private var isolatedFolder: URL?
   private var leftFolder = false
   private var unreadable = 0
   private var checked = false
@@ -174,14 +175,27 @@ enum InstalledCopy: Equatable {
   private func locate() -> (folder: URL, status: Status) {
     let source = copy.source
     let sourceExists = source.map(system.exists) ?? true
-    let home = candidates.first { Self.app(in: $0).standardizedFileURL.path == source?.standardizedFileURL.path }
     let found = candidates.map { ($0, system.read(Self.app(in: $0))) }
+    if !checked {
+      isolatedFolder = candidates.first { Self.app(in: $0).standardizedFileURL.path == source?.standardizedFileURL.path }
+      // macOS may not report the original path. Only an identical build
+      // already present at launch could be the isolated copy. Never ask
+      // someone to move a running app or a copy just installed in Finder.
+      if source == nil, openAtLaunch.isEmpty {
+        isolatedFolder = found.first { $0.1 == .app(version) }?.0
+      }
+    }
+    let home = isolatedFolder
     for case (let folder, .app(let installed)) in found where folder != home && !installed.isOlder(than: version) {
       return (folder, .installed)
     }
-    if let home {
-      if !sourceExists { leftFolder = true }
-      return (home, !sourceExists ? .moveBack : leftFolder ? .installed : .moveOutAndBack)
+    if let home, let item = found.first(where: { $0.0 == home })?.1 {
+      if !sourceExists || item == .missing {
+        leftFolder = true
+        return (home, .moveBack)
+      }
+      guard case .app(let installed) = item, !installed.isOlder(than: version) else { return (home, .nameTaken) }
+      return (home, leftFolder || installed != version ? .installed : .moveOutAndBack)
     }
     if !sourceExists { return (candidates[0], .movedElsewhere) }
     for case (let folder, .app(let installed)) in found { return (folder, .update(installed)) }

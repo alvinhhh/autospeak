@@ -63,6 +63,21 @@ struct SetupLaunch {
   }
 }
 
+/// A setup window can close while macOS is still launching the new copy.
+/// Join that launch across windows and allow a retry only on failure.
+@MainActor final class SetupRelaunch {
+  private var pending: Task<Bool, Never>?
+
+  func run(_ open: @escaping @MainActor () async -> Bool) async -> Bool {
+    if let pending { return await pending.value }
+    let task = Task { await open() }
+    pending = task
+    let success = await task.value
+    if !success { pending = nil }
+    return success
+  }
+}
+
 @MainActor final class SetupGuide: ObservableObject {
   enum Stage: Int, CaseIterable {
     case welcome, screen, accessibility, model, apps
