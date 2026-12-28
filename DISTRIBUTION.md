@@ -64,6 +64,8 @@ It checks the signed image and the copied app, including their notarization tick
 
 In GitHub Actions, run **Verify macOS release** with the numeric release ID and the same trusted digest. Use a checkout matching the app version. Run it from main. GitHub requires push access to read a draft, so the manual job requests that permission. Its download step uses the job token for draft files and anonymous HTTPS for published files. Checkout does not persist credentials. The application runs in a separate step without the token in its environment. Each disposable Mac installs the verified copy in Applications under a different owner and checks that Launch Services opens the first-run window. This check never signs, submits or publishes an image.
 
+Select **Download and test the optional model** to check the full on-device path on Intel and Apple silicon. Each of those two Macs downloads 731 MB, verifies the model and uses the installed helper to replay fictional chats. The test checks replies, draft completions, reuse of cached results and silence after sending. It fails on any attempted cloud fallback. Leave this option off to verify the installer without downloading weights.
+
 ## Check before sharing
 
 1. Download the candidate like a recipient would on a separate Mac or fresh macOS account. Leave Gatekeeper enabled. Verify the checksum, open the image, drag Autospeak to Applications, eject and launch from Applications.

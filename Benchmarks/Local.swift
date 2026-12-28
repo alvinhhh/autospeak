@@ -31,6 +31,20 @@ import Darwin
     }
 
     @MainActor static func main() async {
+        if CommandLine.arguments.contains("--fresh-install") {
+            guard ProcessInfo.processInfo.environment["RUNNER_ENVIRONMENT"] == "github-hosted",
+                  CommandLine.arguments.dropFirst() == ["/Applications/Autospeak.app", "--fresh-install"],
+                  !LocalModel.installed else { exit(2) }
+            do {
+                try await LocalModel.download()
+                try await LocalModel.checkInstallation()
+                print("Downloaded and verified the optional model.")
+            } catch {
+                let cause = error as NSError
+                FileHandle.standardError.write(Data("Model installation failed (\(cause.domain) \(cause.code)).\n".utf8))
+                exit(1)
+            }
+        }
         guard CommandLine.arguments.count >= 2, let app = Bundle(path: CommandLine.arguments[1]), LocalModel.installed else {
             FileHandle.standardError.write(Data("Build the app and install the on-device model in Settings first.\n".utf8))
             exit(2)
