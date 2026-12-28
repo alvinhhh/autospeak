@@ -1,6 +1,6 @@
 # <img src="https://cdn.jsdelivr.net/gh/alvinhhh/autospeak@c9fcd6feebd410a01e9e338f7ede137a53b55fd9/assets/icon.png" width="36" height="36" align="top" alt=""> Autospeak
 
-[**Download for Mac**](https://github.com/alvinhhh/autospeak/releases/download/v0.7.0/Autospeak-0.7.0-universal.dmg) · [v0.7.0](https://github.com/alvinhhh/autospeak/releases/tag/v0.7.0) · macOS 14+ · Apple silicon and Intel
+[**Download for Mac**](https://github.com/alvinhhh/autospeak/releases/download/v0.7.1/Autospeak-0.7.1-universal.dmg) · [v0.7.1](https://github.com/alvinhhh/autospeak/releases/tag/v0.7.1) · macOS 14+ · Apple silicon and Intel
 
 Autospeak suggests replies and [completes drafts](docs/guide.md#writing-and-timing) in Discord, Messages, and Instagram Direct (web).
 
@@ -13,9 +13,11 @@ Autospeak suggests replies and [completes drafts](docs/guide.md#writing-and-timi
 
 ## Setup
 
-1. Drag **Autospeak** from the disk image to **Applications** and open it.
-2. Grant [macOS permissions](docs/privacy.md#mac-permissions) to read the chat window and insert text.
+1. Drag **Autospeak** from the disk image to **Applications**. Eject the disk image and open Autospeak from Applications.
+2. Grant [macOS permissions](docs/privacy.md#mac-permissions) to read the chat window and insert text. If a switch is on and setup still asks, [repair access](docs/guide.md#setup-still-asks-for-permission).
 3. Choose a model, select your chat apps, and click **Enable Autospeak**.
+
+To update, quit Autospeak, replace the copy in Applications, and reopen it. Your settings and downloaded models stay in place.
 
 ## Models
 
