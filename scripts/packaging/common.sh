@@ -108,7 +108,7 @@ verify_app() {
   [[ -s "$app/Contents/Resources/AppIcon.icns" ]] || fail "App icon is missing"
 }
 
-build_app() {
+build_app() (
   local work="$1" app="$2" mode="$3" architecture="$4" arch runtime source_runtime binary
   local contents="$app/Contents" mac="$app/Contents/MacOS" resources="$app/Contents/Resources"
   local framework="$contents/Frameworks/llama.framework"
@@ -125,6 +125,9 @@ build_app() {
     app_bins+=("$root/.build/$arch-apple-macosx/release/AutospeakApp")
     helper_bins+=("$root/LocalModel/.build/$arch-apple-macosx/release/AutospeakInference")
   done
+  # The app must work for accounts other than the one that built it.
+  # Keep this mask local to the bundle, leaving private logs and receipts alone.
+  umask 022
   mkdir -p "$mac" "$resources/Licenses" "$contents/Frameworks" "$work/AppIcon.iconset"
   cp "$plist" "$contents/Info.plist"
   printf 'APPL????' > "$contents/PkgInfo"
@@ -152,9 +155,79 @@ build_app() {
     strip -S -x "$binary"
     chmod 755 "$binary"
   done
+  # Copies can inherit restrictive modes from a private checkout or build cache.
+  find "$app" -type d -exec chmod 755 {} +
+  find "$app" -type f ! -perm -100 -exec chmod 644 {} +
   for binary in "$framework" "$mac/AutospeakInference" "$app"; do
     codesign --force --options runtime "$stamp" --sign "$identity" "$binary"
   done
   verify_app "$app" "$mode" "$architecture"
+  verify_bundle_permissions "$app"
   printf 'Verified Autospeak %s (%s) · %s\n' "$version" "$build_number" "$architecture"
+)
+
+verify_bundle_permissions() {
+  local app="$1" bad executable
+  bad="$(find "$app" \( -type d ! -perm 755 \) -o \( -type f ! -perm 644 ! -perm 755 \))"
+  [[ -z "$bad" ]] || fail "Unexpected bundle permissions: $bad"
+  for executable in "$app/Contents/MacOS/AutospeakApp" "$app/Contents/MacOS/AutospeakInference" \
+                    "$app/Contents/Frameworks/llama.framework/Versions/A/llama"; do
+    [[ "$(stat -f %Lp "$executable")" == 755 ]] || fail "Cannot execute $executable from another account."
+  done
 }
+
+# Validate both a newly built image and one retrieved by a recipient. Keep the
+# temporary mount independent of the build directory until it is detached.
+verify_image() (
+  local image="$1" mode="$2" architecture="$3" original="$4"
+  local work mountpoint mounted copied
+  work="$(mktemp -d)"
+  mkdir "$work/mounted"
+  mountpoint="$work/mounted"
+  mounted=false
+  cleanup() {
+    if [[ "$mounted" == true ]] && ! hdiutil detach -quiet "$mountpoint"; then
+      printf 'Unmount the test image at %s before cleaning up %s.\n' "$mountpoint" "$work" >&2
+      return
+    fi
+    rm -rf "$work"
+  }
+  trap cleanup EXIT
+  if [[ "$mode" == release ]]; then
+    xcrun stapler validate "$image"
+    codesign --verify --strict "$image"
+    spctl --assess --type open --context context:primary-signature --verbose=2 "$image"
+  fi
+  hdiutil verify -quiet "$image"
+  hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$image"
+  mounted=true
+  [[ "$(readlink "$mountpoint/Applications")" == /Applications && -s "$mountpoint/Read Me.txt" ]] || fail "Invalid disk image layout."
+  [[ "$(stat -f %Lp "$mountpoint/Read Me.txt")" = 644 ]] || fail "Installation instructions must be readable by all users."
+  [[ "$("$mountpoint/Autospeak.app/Contents/MacOS/AutospeakApp" --check-install-location)" == move ]] \
+    || fail "The mounted app would skip the installation guide."
+  mkdir "$work/copied"
+  copied="$work/copied/Autospeak.app"
+  (umask 022; ditto "$mountpoint/Autospeak.app" "$copied")
+  hdiutil detach -quiet "$mountpoint"
+  mounted=false
+  if [[ -n "$original" ]]; then
+    diff -qr --no-dereference "$original" "$copied" || fail "The installed files differ from the signed bundle."
+  fi
+  verify_app "$copied" "$mode" "$architecture"
+  verify_bundle_permissions "$copied"
+  [[ "$("$copied/Contents/MacOS/AutospeakApp" --check-install-location)" == ready ]] \
+    || fail "The copied app would still ask to be installed."
+  if [[ "$mode" == release ]]; then
+    xcrun stapler validate "$copied"
+    spctl --assess --type execute --verbose=2 "$copied"
+    syspolicy_check distribution "$copied"
+  fi
+  # Check the isolated copy after detaching the disk image, with no development
+  # library paths available. A successful run needs neither a model nor a login.
+  env -i PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work/" \
+    "$copied/Contents/MacOS/AutospeakInference" --check-runtime </dev/null \
+    || fail "Could not start the on-device runtime in the copied app."
+  "$copied/Contents/MacOS/AutospeakApp" --simulate-render "$work/simulation" >"$work/render.json"
+  [[ "$(find "$work/simulation" -name '*.png' -type f | wc -l | tr -d ' ')" == 9 ]] || fail "Incomplete visual simulation."
+  printf 'Verified disk image, copied app, on-device runtime and offline simulation.\n'
+)

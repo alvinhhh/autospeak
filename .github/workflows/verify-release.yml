@@ -1,0 +1,95 @@
+name: Verify macOS release
+run-name: Verify release ${{ inputs.release_id }} on macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: Numeric GitHub release ID, including drafts
+        required: true
+        type: string
+      sha256:
+        description: SHA-256 of the final stapled DMG from the signing Mac
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            arch: x86_64
+          - os: macos-15
+            arch: arm64
+          - os: macos-26
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      EXPECTED: ${{ inputs.sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Download the release assets
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ && "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          version=$(plutil -extract CFBundleShortVersionString raw -o - scripts/packaging/Info.plist)
+          name="Autospeak-$version-universal.dmg"
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+          [[ "$(jq -r .tag_name <<<"$release")" == "v$version" ]]
+          mkdir "$RUNNER_TEMP/download"
+          for file in "$name" "$name.sha256"; do
+            if [[ "$(jq -r .draft <<<"$release")" == true ]]; then
+              id=$(jq -er --arg name "$file" '.assets[] | select(.name == $name) | .id' <<<"$release")
+              [[ "$id" =~ ^[0-9]+$ ]]
+              gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/download/$file"
+            else
+              curl -q --fail --silent --show-error --location --proto '=https' --retry 3 \
+                "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/$file" -o "$RUNNER_TEMP/download/$file"
+            fi
+          done
+          echo "IMAGE=$RUNNER_TEMP/download/$name" >> "$GITHUB_ENV"
+
+      - name: Verify checksum, notarization, installation and native inference runtime
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          [[ "$(uname -m)" == "$ARCH" ]]
+          ./scripts/verify-release.sh "$IMAGE" "$EXPECTED"
+
+      - name: Install for all users and open Setup as the regular runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]
+          app=/Applications/Autospeak.app
+          [[ ! -e "$app" && ! -L "$app" ]]
+          swiftc -parse-as-library scripts/packaging/FirstLaunch.swift -o "$RUNNER_TEMP/launch"
+          mountpoint="$RUNNER_TEMP/installer"
+          mkdir "$mountpoint"
+          hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$IMAGE"
+          trap 'hdiutil detach -quiet "$mountpoint"' EXIT
+          sudo -n ditto "$mountpoint/Autospeak.app" "$app"
+          sudo -n chown -Rh root:wheel "$app"
+          hdiutil detach -quiet "$mountpoint"
+          trap - EXIT
+          [[ "$(stat -f %u "$app")" != "$(id -u)" ]]
+          codesign --verify --deep --strict --all-architectures "$app"
+          "$app/Contents/MacOS/AutospeakInference" --check-runtime </dev/null
+          "$RUNNER_TEMP/launch"

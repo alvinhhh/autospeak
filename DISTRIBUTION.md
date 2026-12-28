@@ -52,6 +52,18 @@ This is the **online** step. It uses the Developer ID Application identity to si
 
 Only after a successful release run, take the new `dist/Autospeak-<version>-universal.dmg` and matching `.dmg.sha256`. Keep the checksum beside the image. Verify from the directory containing both files with `shasum -a 256 -c Autospeak-<version>-universal.dmg.sha256`, replacing `<version>` with the version number.
 
+## Verify the release files
+
+Use the SHA-256 recorded on the signing Mac after stapling. Keep both downloaded files in the same directory. The verifier checks the digest and the checksum file before mounting the image.
+
+~~~sh
+./scripts/verify-release.sh "$HOME/Downloads/Autospeak-0.7.0-universal.dmg" "$EXPECTED_SHA256"
+~~~
+
+It checks the signed image and the copied app, including their notarization tickets, shared file permissions, CPU architectures, install locations, local runtime and sample renders. It leaves installed apps untouched.
+
+In GitHub Actions, run **Verify macOS release** with the numeric release ID and the same trusted digest. Use a checkout matching the app version. The workflow downloads the files from a draft with read access, or from a published release over HTTPS without authentication. Each disposable Mac installs the verified copy in Applications under a different owner and checks that Launch Services opens the first-run window. This check never signs, submits or publishes an image.
+
 ## Check before sharing
 
 1. Download the candidate like a recipient would on a separate Mac or fresh macOS account. Leave Gatekeeper enabled. Verify the checksum, open the image, drag Autospeak to Applications, eject and launch from Applications.

@@ -24,16 +24,7 @@ name="Autospeak-$version-$architecture$suffix.dmg"
 work="$(mktemp -d "$dist/.autospeak-image.XXXXXXXX")"
 image="$work/$name"
 layout="$work/layout"
-mountpoint="$work/mounted"
-mounted=false
-cleanup() {
-  if [[ "$mounted" == true ]] && ! hdiutil detach -quiet "$mountpoint"; then
-    printf 'Unmount the test image at %s before cleaning up %s.\n' "$mountpoint" "$work" >&2
-    return
-  fi
-  rm -rf "$work"
-}
-trap cleanup EXIT
+trap 'rm -rf "$work"' EXIT
 
 # The release path is deliberately separate from a local test. No account
 # credentials or signing secrets belong in app resources or this script.
@@ -47,7 +38,7 @@ notarize() {
 }
 
 prepare_support "$work"
-mkdir "$layout" "$mountpoint"
+mkdir -m 755 "$layout"
 app="$layout/Autospeak.app"
 build_app "$work" "$app" "$mode" "$architecture"
 ln -s /Applications "$layout/Applications"
@@ -80,44 +71,15 @@ Focus a chat textbox. Tab inserts a suggestion, Option-Tab cycles replies,
 Escape dismisses, Option-R refreshes and Option-D opens Details.
 Autospeak never presses Send.
 TXT
+chmod 644 "$layout/Read Me.txt"
 # Compress the installer once. Finder copies a normal, uncompressed app.
 hdiutil create -quiet -volname "$volume" -srcfolder "$layout" -format ULMO -fs HFS+ "$image"
 if [[ "$mode" == release ]]; then
   codesign --force --timestamp --sign "$identity" "$image"
   notarize "$image"
   xcrun stapler staple "$image"
-  xcrun stapler validate "$image"
-  codesign --verify --strict "$image"
-  spctl --assess --type open --context context:primary-signature --verbose=2 "$image"
 fi
-hdiutil verify -quiet "$image"
-hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$image"
-mounted=true
-[[ "$(readlink "$mountpoint/Applications")" == /Applications && -s "$mountpoint/Read Me.txt" ]] || fail "Invalid disk image layout."
-[[ "$("$mountpoint/Autospeak.app/Contents/MacOS/AutospeakApp" --check-install-location)" == move ]] \
-  || fail "The mounted app would skip the installation guide."
-mkdir "$work/copied"
-copied="$work/copied/Autospeak.app"
-ditto "$mountpoint/Autospeak.app" "$copied"
-hdiutil detach -quiet "$mountpoint"
-mounted=false
-diff -qr --no-dereference "$app" "$copied" || fail "The installed files differ from the signed bundle."
-verify_app "$copied" "$mode" "$architecture"
-[[ "$("$copied/Contents/MacOS/AutospeakApp" --check-install-location)" == ready ]] \
-  || fail "The copied app would still ask to be installed."
-if [[ "$mode" == release ]]; then
-  xcrun stapler validate "$copied"
-  spctl --assess --type execute --verbose=2 "$copied"
-  syspolicy_check distribution "$copied"
-fi
-# Check the isolated copy after detaching the disk image, with no development
-# library paths available. A successful run needs neither a model nor a login.
-env -i PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work/" \
-  "$copied/Contents/MacOS/AutospeakInference" --check-runtime </dev/null \
-  || fail "Could not start the on-device runtime in the copied app."
-"$copied/Contents/MacOS/AutospeakApp" --simulate-render "$work/simulation" >"$work/render.json"
-[[ "$(find "$work/simulation" -name '*.png' -type f | wc -l | tr -d ' ')" == 9 ]] || fail "Incomplete visual simulation."
-printf 'Verified disk image, copied app, on-device runtime and offline simulation.\n'
+verify_image "$image" "$mode" "$architecture" "$app"
 (cd "$work" && shasum -a 256 "$name" > "$name.sha256")
 mv -f "$image" "$dist/$name"
 mv -f "$work/$name.sha256" "$dist/$name.sha256"
