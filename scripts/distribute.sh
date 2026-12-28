@@ -42,6 +42,7 @@ mkdir -m 755 "$layout"
 app="$layout/Autospeak.app"
 build_app "$work" "$app" "$mode" "$architecture"
 ln -s /Applications "$layout/Applications"
+chmod -h 755 "$layout/Applications"
 if [[ "$mode" == release ]]; then
   # Staple both the app and its container for installation without network access.
   ditto -c -k --keepParent "$app" "$work/Autospeak.zip"

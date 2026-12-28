@@ -60,7 +60,7 @@ Use the SHA-256 recorded on the signing Mac after stapling. Keep both downloaded
 ./scripts/verify-release.sh "$HOME/Downloads/Autospeak-0.7.0-universal.dmg" "$EXPECTED_SHA256"
 ~~~
 
-It checks the signed image and the copied app, including their notarization tickets, shared file permissions, CPU architectures, install locations, local runtime and sample renders. It leaves installed apps untouched.
+It checks the signed image and the copied app, including their notarization tickets, shared file permissions, CPU architectures, install locations, local runtime and sample renders. On macOS, the framework symlinks and the Applications shortcut must also be readable by other users. The verifier checks the links themselves and leaves installed apps untouched.
 
 In GitHub Actions, run **Verify macOS release** with the numeric release ID and the same trusted digest. Use a checkout matching the app version. Run it from main. GitHub requires push access to read a draft, so the manual job requests that permission. Its download step uses the job token for draft files and anonymous HTTPS for published files. Checkout does not persist credentials. The application runs in a separate step without the token in its environment. Each disposable Mac installs the verified copy in Applications under a different owner and checks that Launch Services opens the first-run window. This check never signs, submits or publishes an image.
 

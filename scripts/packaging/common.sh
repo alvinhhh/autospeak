@@ -158,6 +158,8 @@ build_app() (
   # Copies can inherit restrictive modes from a private checkout or build cache.
   find "$app" -type d -exec chmod 755 {} +
   find "$app" -type f ! -perm -100 -exec chmod 644 {} +
+  # macOS checks read permission on the link itself during code verification.
+  find "$app" -type l -exec chmod -h 755 {} +
   for binary in "$framework" "$mac/AutospeakInference" "$app"; do
     codesign --force --options runtime "$stamp" --sign "$identity" "$binary"
   done
@@ -168,7 +170,8 @@ build_app() (
 
 verify_bundle_permissions() {
   local app="$1" bad executable
-  bad="$(find "$app" \( -type d ! -perm 755 \) -o \( -type f ! -perm 644 ! -perm 755 \))"
+  bad="$(find "$app" \( -type d ! -perm 755 \) -o \( -type f ! -perm 644 ! -perm 755 \) \
+    -o \( -type l ! -perm -555 \))"
   [[ -z "$bad" ]] || fail "Unexpected bundle permissions: $bad"
   for executable in "$app/Contents/MacOS/AutospeakApp" "$app/Contents/MacOS/AutospeakInference" \
                     "$app/Contents/Frameworks/llama.framework/Versions/A/llama"; do
@@ -202,7 +205,9 @@ verify_image() (
   hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$image"
   mounted=true
   [[ "$(readlink "$mountpoint/Applications")" == /Applications && -s "$mountpoint/Read Me.txt" ]] || fail "Invalid disk image layout."
+  [[ -z "$(find "$mountpoint/Applications" -type l ! -perm -555)" ]] || fail "The Applications link is private."
   [[ "$(stat -f %Lp "$mountpoint/Read Me.txt")" = 644 ]] || fail "Installation instructions must be readable by all users."
+  verify_bundle_permissions "$mountpoint/Autospeak.app"
   [[ "$("$mountpoint/Autospeak.app/Contents/MacOS/AutospeakApp" --check-install-location)" == move ]] \
     || fail "The mounted app would skip the installation guide."
   mkdir "$work/copied"
