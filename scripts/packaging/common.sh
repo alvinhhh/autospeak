@@ -42,13 +42,16 @@ prepare_support() {
 # Change only the staged executables, leaving SwiftPM's own products runnable.
 remove_build_rpaths() {
   local binary="$1" paths path
+  local -a edits=()
   paths="$(xcrun otool -arch all -l "$binary" |
     sed -nE 's/^ +path (.*) \(offset [0-9]+\)$/\1/p' | sort -u)"
   while IFS= read -r path; do
     case "$path" in
-      @loader_path|/*/usr/lib/swift*/macosx) xcrun install_name_tool -delete_rpath "$path" "$binary" ;;
+      @loader_path|/*/usr/lib/swift*/macosx) edits+=(-delete_rpath "$path") ;;
     esac
   done <<< "$paths"
+  # Rewrite the load commands in one pass, before stripping and signing.
+  if (( ${#edits[@]} )); then xcrun install_name_tool "${edits[@]}" "$binary"; fi
 }
 
 verify_slice() {
@@ -161,7 +164,13 @@ build_app() (
   # macOS checks read permission on the link itself during code verification.
   find "$app" -type l -exec chmod -h 755 {} +
   for binary in "$framework" "$mac/AutospeakInference" "$app"; do
-    codesign --force --options runtime "$stamp" --sign "$identity" "$binary"
+    if [[ "$mode" == development && "$identity" == - && "$binary" == "$mac/AutospeakInference" ]]; then
+      # Ad hoc builds have no Team ID for the helper's framework dependency.
+      # Use SwiftPM's local signing mode for this executable only.
+      codesign --force --timestamp=none --sign - "$binary"
+    else
+      codesign --force --options runtime "$stamp" --sign "$identity" "$binary"
+    fi
   done
   verify_app "$app" "$mode" "$architecture"
   verify_bundle_permissions "$app"

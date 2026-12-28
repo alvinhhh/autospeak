@@ -1,6 +1,6 @@
+import AppKit
 import Darwin
 import Foundation
-import SwiftUI
 
 @main @MainActor
 private struct PackageSupport {
@@ -31,13 +31,19 @@ private struct PackageSupport {
         for points in [16, 32, 128, 256, 512] {
             for scale in [1, 2] {
                 let size = CGFloat(points * scale)
-                let image = AutospeakIcon(pixels: Int(size))
-                    .frame(width: size * 0.82, height: size * 0.82)
-                    .shadow(color: .black.opacity(0.22), radius: size * 0.025, y: size * 0.022)
-                    .frame(width: size, height: size)
-                let renderer = ImageRenderer(content: image)
-                renderer.scale = 1
-                guard let cg = renderer.cgImage, cg.width == Int(size), cg.height == Int(size),
+                // Building a disk image should work without a Metal display.
+                guard let tile = AutospeakIcon.artwork(pixels: Int(size)),
+                      let space = CGColorSpace(name: CGColorSpace.sRGB),
+                      let canvas = CGContext(data: nil, width: Int(size), height: Int(size), bitsPerComponent: 8,
+                                             bytesPerRow: 0, space: space,
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                    throw Failure("Could not create the app icon canvas.")
+                }
+                canvas.interpolationQuality = .high
+                canvas.setShadow(offset: CGSize(width: 0, height: -size * 0.022), blur: size * 0.025,
+                                 color: CGColor(gray: 0, alpha: 0.22))
+                canvas.draw(tile, in: CGRect(x: size * 0.09, y: size * 0.09, width: size * 0.82, height: size * 0.82))
+                guard let cg = canvas.makeImage(),
                       let data = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else {
                     throw Failure("Could not render the app icon.")
                 }

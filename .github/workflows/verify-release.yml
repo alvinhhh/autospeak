@@ -84,6 +84,13 @@ jobs:
           sw_vers
           uname -m
           [[ "$(uname -m)" == "$ARCH" ]]
+          # Prefer the same Mach-O tools as the distribution build. macOS 15
+          # defaults to an older install_name_tool on the hosted images.
+          if [[ -d /Applications/Xcode_26.3.app/Contents/Developer ]]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
           if [[ -n "$EXPECTED" ]]; then
             ./scripts/verify-release.sh "$IMAGE" "$EXPECTED"
           else

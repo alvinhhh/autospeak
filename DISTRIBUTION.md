@@ -10,7 +10,7 @@ For direct downloads outside the Mac App Store, share the **notarized disk image
 
 ## Check the build locally
 
-Use Xcode with a Swift 6 toolchain and the macOS command-line tools. The first build needs the checksum-pinned llama.cpp framework, which SwiftPM can reuse from its cache.
+Use Xcode with a Swift 6 toolchain and the macOS command-line tools. The initial release uses Xcode 26.3. If an older `install_name_tool` rejects the helper’s `__LINKEDIT` layout, select Xcode 26.3 in Xcode → Settings → Locations. The first build needs the checksum-pinned llama.cpp framework, which SwiftPM can reuse from its cache.
 
 ~~~sh
 swift test --jobs 3
@@ -22,6 +22,8 @@ swift test -c release --jobs 3 -Xswiftc -Osize
 The last command builds a read-only, LZMA-compressed disk image, mounts it without opening Finder, copies the app to a temporary folder and ejects the image. It compares the copied files and symbolic links with the signed app and verifies the signatures, version, licenses and icon. For each CPU architecture, it checks the minimum macOS version, linked libraries and search paths. It rejects bundled model weights and development files.
 
 The app must offer the installation guide on the mounted image and clear that step after copying. The copy must load its own inference framework, initialize a sampler and produce nine sample renders. The check runs on the build Mac’s processor without downloading weights, reading chats or contacting a provider. Test on both Apple silicon and Intel before advertising support for both. Use `--test --native` for a single-architecture build.
+
+Without a development certificate, local tests use ad hoc signatures. Only the ad hoc inference helper runs without the hardened runtime because it has no signing team to validate the bundled framework against. Release builds require Developer ID, the hardened runtime and a secure timestamp for the application, helper and framework.
 
 If the local model is installed, build a matching development app with `./scripts/bundle-app.sh` and run `./scripts/benchmark.sh --full-offline --soak` to check the packaged helper and the offscreen editor layouts.
 
@@ -77,7 +79,3 @@ Select **Download and test the optional model** to check the full on-device path
 5. Share the verified release image and checksum over HTTPS or as release assets accessible to the intended recipients. A private repository requires repository access.
 
 Also try opening the app directly from the disk image. **Show in Finder** should reveal the source and destination before any permission request. The guide should update after copying and close when the installed app opens. Check **Quit & Reopen** if macOS requires a restart after a permission change.
-
-## Installation note to send with the image
-
-> Open the disk image, drag Autospeak to Applications and eject the disk image. Open Autospeak from Applications. In Setup, allow both Mac permissions and choose a reply model. Select Enable Autospeak. Click the speech bubble in the menu bar for settings. Tab inserts a suggestion, Option–Tab changes it and Escape dismisses it. You decide when to send.

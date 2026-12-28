@@ -267,16 +267,18 @@ import XCTest
     func testWorkerAcceptsProgressOnlyBeforeACompleteReply() throws {
         let script = #"""
         read -r line
-        printf '\026'
-        sleep 0.12
-        printf '\026'
-        sleep 0.12
+        for step in 1 2 3 4 5; do
+            printf '\026'
+            sleep 0.30
+        done
         printf '\026\026["ready"]\n'
         read -r line
         printf '["no\026t valid"]\n'
         """#
+        // The whole request exceeds the timeout. Each individual gap is
+        // shorter even on a loaded machine starting a new sleep process.
         let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
-                                          arguments: ["-c", script], timeout: .milliseconds(210))
+                                          arguments: ["-c", script], timeout: .milliseconds(1100))
         XCTAssertEqual(try worker.exchange(Data("[]\n".utf8)), ["ready"])
         XCTAssertThrowsError(try worker.exchange(Data("[]\n".utf8)))
     }

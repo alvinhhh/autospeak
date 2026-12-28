@@ -4,13 +4,9 @@ import SwiftUI
 /// once per process, and at the requested output size when building the app.
 struct AutospeakIcon: View {
   private static let tile = artwork(pixels: 192)
-  private let image: CGImage?
-
-  init() { image = Self.tile }
-  init(pixels: Int) { image = Self.artwork(pixels: pixels) }
 
   var body: some View {
-    if let image {
+    if let image = Self.tile {
       Image(decorative: image, scale: 1).resizable().interpolation(.high)
     } else {
       Image(systemName: "text.bubble.fill").resizable().scaledToFit()

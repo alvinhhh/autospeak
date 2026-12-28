@@ -370,7 +370,16 @@ final class PreparedRepliesTests: XCTestCase {
             c.leaveForAnotherApp()
             if mode == "clear" { c.clearMemory() }
             if mode == "lowPowerAfterLeaving" { c.allowsLocalPreparation = { false } }
-            try await Task.sleep(for: .milliseconds(120))
+            // The background task can start its own delay after this test
+            // suspends. Wait for the request rather than racing its timer.
+            if mode == "local" {
+                let until = ContinuousClock.now + .seconds(3)
+                while chat.requests.isEmpty && ContinuousClock.now < until {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+            } else {
+                try await Task.sleep(for: .milliseconds(120))
+            }
             XCTAssertNil(c.activeSnapshot)
             XCTAssertNil(c.currentBundle)
             XCTAssertEqual(c.requestCount, 0)

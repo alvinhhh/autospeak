@@ -51,6 +51,7 @@ private func checkedFile(_ path: String, digest: String) throws -> UnsafeMutable
 private final class Engine {
     private let model: OpaquePointer
     private let vocab: OpaquePointer
+    private let useMetal: Bool
     private var context: OpaquePointer?
     private let count = 3
     private let maxNewTokens = 28
@@ -98,6 +99,7 @@ private final class Engine {
               let vocab = llama_model_get_vocab(model) else { throw Failure.model }
         self.model = model
         self.vocab = vocab
+        self.useMetal = useMetal
     }
 
     deinit {
@@ -221,9 +223,10 @@ private final class Engine {
                 lastProgress = .now
             }
         }
-        // Bound how long a change of chat or draft has to wait on a large
-        // history. A normal short request can still run in a single batch.
-        let batchSize = input.count > 512 ? 128 : 512
+        // A full prompt on a CPU can exceed the inactivity timeout before
+        // the first decode returns. Check cancellation and report completed
+        // work between smaller batches. Keep the short Metal path in one pass.
+        let batchSize = useMetal ? (input.count > 512 ? 128 : 512) : 16
         for start in stride(from: 0, to: input.count, by: batchSize) {
             if interrupted() { return [] }
             llama_batch_ext_clear(batch)
