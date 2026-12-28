@@ -2,6 +2,8 @@
 
 # Autospeak
 
+[**Download Autospeak for macOS**](https://github.com/alvinhhh/autospeak/releases/latest) · macOS 14 or later · Apple silicon and Intel
+
 Autospeak is a macOS menu bar app for inline reply suggestions in Discord, Messages and Instagram Direct in a browser. Open a conversation and focus the textbox. Suggestions appear in place of the placeholder. Start typing to change direction, or press Tab to accept. Autospeak never presses Send.
 
 An outlined **⇥ Tab** appears after a complete suggestion when the textbox has keyboard focus and shortcuts are available. In a narrow textbox the label shrinks to **⇥** or disappears to leave room for the reply. Clicks go through to the editor.
@@ -21,7 +23,7 @@ In Discord and Instagram Direct, click a reply in More Details to preview it in 
 
 ## Getting started
 
-Drag Autospeak to **Applications** and open it there. If you opened the disk image’s copy, select **Show in Finder** to see both locations. A new installation starts paused.
+Open the downloaded `.dmg`, drag **Autospeak** to **Applications**, then eject the disk image. Open Autospeak from Applications. If you opened the disk image’s copy, select **Show in Finder** to see both locations. A new installation starts paused.
 
 1. Try **Tab** or **Option–Tab** on the example reply. The example needs no chat, permission or model.
 2. Allow **Screen & System Audio Recording** to read the chat and position suggestions. Autospeak doesn’t capture audio. Allow **Device Control and Data Access** (called **Accessibility** on earlier systems) to identify the editor and insert accepted text. Autospeak skips permissions already granted. If it’s missing from a list, drag the app icon from setup into that list. If macOS asks you to quit and reopen, setup resumes with the next missing permission.
@@ -30,7 +32,7 @@ Drag Autospeak to **Applications** and open it there. If you opened the disk ima
 
 **Set Up Later** leaves new installations paused. Click the speech bubble in the menu bar or reopen Autospeak from Finder to continue. After setup, **Settings → Setup → Run Setup** opens the guide again. Changing permissions doesn’t change the model or unpause the app. You can verify the on-device model under **Settings → Models** and repair a damaged download there.
 
-For a build to share with other Mac users, follow [Distributing Autospeak](DISTRIBUTION.md). The local test disk image is for the build Mac only.
+To update, quit Autospeak from the menu bar, replace the copy in Applications and reopen it. Saved settings and the optional model stay in place. For build and signing instructions, see [Distributing Autospeak](DISTRIBUTION.md).
 
 ## Models
 

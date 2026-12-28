@@ -1,19 +1,17 @@
 name: Verify macOS release
-run-name: Verify release ${{ inputs.release_id }} on macOS
+run-name: Verify ${{ inputs.release_id || 'source build' }} on macOS
 
 on:
   workflow_dispatch:
     inputs:
       release_id:
-        description: Numeric GitHub release ID, including drafts
-        required: true
+        description: Numeric release ID, including drafts. Leave both fields blank to build from source.
         type: string
       sha256:
-        description: SHA-256 of the final stapled DMG from the signing Mac
-        required: true
+        description: SHA-256 of the final stapled DMG, required with a release ID
         type: string
       check_model:
-        description: Download and test the optional model on all three Macs (731 MB each)
+        description: Download and test the optional model on each Mac (731 MB each)
         type: boolean
         default: false
 
@@ -32,16 +30,19 @@ jobs:
         include:
           - os: macos-15-intel
             arch: x86_64
+          - os: macos-26-intel
+            arch: x86_64
           - os: macos-15
             arch: arm64
           - os: macos-26
             arch: arm64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       EXPECTED: ${{ inputs.sha256 }}
     steps:
       - name: Download the release assets
+        if: inputs.release_id != '' || inputs.sha256 != ''
         env:
           RELEASE_ID: ${{ inputs.release_id }}
           GH_TOKEN: ${{ github.token }}
@@ -73,7 +74,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify checksum, notarization, installation and native inference runtime
+      - name: Check the native package or verify signed release assets
         env:
           ARCH: ${{ matrix.arch }}
         shell: bash
@@ -83,7 +84,13 @@ jobs:
           sw_vers
           uname -m
           [[ "$(uname -m)" == "$ARCH" ]]
-          ./scripts/verify-release.sh "$IMAGE" "$EXPECTED"
+          if [[ -n "$EXPECTED" ]]; then
+            ./scripts/verify-release.sh "$IMAGE" "$EXPECTED"
+          else
+            ./scripts/distribute.sh --test --native
+            version=$(plutil -extract CFBundleShortVersionString raw -o - scripts/packaging/Info.plist)
+            echo "IMAGE=$PWD/dist/Autospeak-$version-$ARCH-LOCAL-TEST.dmg" >> "$GITHUB_ENV"
+          fi
 
       - name: Open the disk image copy, install for all users and launch Setup
         id: install
@@ -139,6 +146,18 @@ jobs:
           trap - EXIT
           codesign --verify --deep --strict --all-architectures "$app"
           "$RUNNER_TEMP/launch" replaced
+
+      - name: Run offline tests for the source build
+        if: inputs.release_id == '' && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/test.log"
+          if ! swift test -c release --jobs 3 -Xswiftc -Osize >"$output" 2>&1; then
+            grep -E 'error:|failed|signal [0-9]' "$output" | head -30
+            exit 1
+          fi
+          grep 'Executed .* tests' "$output" | tail -1
 
       - name: Install the optional model and replay fictional conversations
         if: inputs.check_model && !cancelled() && steps.install.outputs.verified == 'true'
