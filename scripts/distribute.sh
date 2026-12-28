@@ -80,7 +80,8 @@ Focus a chat textbox. Tab inserts a suggestion, Option-Tab cycles replies,
 Escape dismisses, Option-R refreshes and Option-D opens Details.
 Autospeak never presses Send.
 TXT
-hdiutil create -quiet -volname "$volume" -srcfolder "$layout" -format UDZO -fs HFS+ "$image"
+# Compress the installer once. Finder copies a normal, uncompressed app.
+hdiutil create -quiet -volname "$volume" -srcfolder "$layout" -format ULMO -fs HFS+ "$image"
 if [[ "$mode" == release ]]; then
   codesign --force --timestamp --sign "$identity" "$image"
   notarize "$image"
@@ -100,6 +101,7 @@ copied="$work/copied/Autospeak.app"
 ditto "$mountpoint/Autospeak.app" "$copied"
 hdiutil detach -quiet "$mountpoint"
 mounted=false
+diff -qr --no-dereference "$app" "$copied" || fail "The installed files differ from the signed bundle."
 verify_app "$copied" "$mode" "$architecture"
 [[ "$("$copied/Contents/MacOS/AutospeakApp" --check-install-location)" == ready ]] \
   || fail "The copied app would still ask to be installed."

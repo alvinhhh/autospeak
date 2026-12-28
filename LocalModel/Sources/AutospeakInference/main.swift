@@ -207,7 +207,9 @@ private final class Engine {
             llama_batch_ext_clear(batch)
             let end = min(input.count, start + batchSize)
             for i in start..<end {
-                _ = try add(input[i], position: Int32(i), sequence: 0, logits: i == end - 1)
+                // Only the final prompt token predicts a reply. Intermediate
+                // batches need the model state but no vocabulary scores.
+                _ = try add(input[i], position: Int32(i), sequence: 0, logits: i == input.count - 1)
             }
             try evaluate()
             if signalProgress, end < input.count, end.isMultiple(of: 1024) {

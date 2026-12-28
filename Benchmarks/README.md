@@ -2,6 +2,10 @@
 
 Run from the project root with a release toolchain. The default replay and checks use fictional messages, a deterministic backend, a simulated editor and an in-memory drawing surface. They never read a real conversation or start Codex.
 
+For a full offline run, first build `dist/Autospeak.app` with `./scripts/bundle-app.sh` and install the on-device model in Settings. In a logged-in desktop session, run `./scripts/benchmark.sh --full-offline --soak`. It compiles each benchmark once and runs the simulated workloads, local model, chat switching, process wait and offscreen panel checks. It excludes account usage and the idle sample of a live app. Omit `--soak` for a shorter run.
+
+To run individual checks, use the commands below.
+
 ~~~sh
 ./scripts/benchmark.sh --check
 ./scripts/benchmark.sh --check --soak > /tmp/autospeak-replay.jsonl
@@ -9,6 +13,7 @@ Run from the project root with a release toolchain. The default replay and check
 ./scripts/benchmark.sh --panel
 ./scripts/benchmark.sh --panel --local --check
 ./scripts/benchmark.sh --panel --preview --check
+./scripts/benchmark.sh --panel --preview --interval --check
 ./scripts/benchmark.sh --panel-serial
 ./scripts/benchmark.sh --idle
 ./scripts/benchmark.sh --wait --check
@@ -33,6 +38,7 @@ The idle check needs one running copy of Autospeak. Leave an unrelated app in fr
 - `--panel` requires a graphical Mac session. It draws the native nonactivating AppKit panel beyond the rightmost display using a simulated 50 ms read. It checks focus, placement, local completions, one capture per editor, and Tab through a mock inserter. `--panel-serial` measures the same work with panel setup deferred until the read finishes. Neither command types into a real application.
 - `--wait --check` runs the production process runner against a silent six-second local child. The check counts interrupt wakeups while the parent waits. It fails at 20 wakeups and never launches a model.
 - `--panel --preview --check` uses the installed on-device model and a simulated three-second CLI. The offscreen panel must show an interactive local reply, replace it once, reject its obsolete Tab token and insert the final choice once. Run with Low Power Mode off and normal thermal conditions. The check allows 2.8 seconds for the cold launch and 1.5 seconds per warm preview, including a simulated 50 ms read. It makes no real CLI requests.
+- `--panel --preview --interval --check` adds a follow-up message immediately after a simulated first response. It times the second message from its arrival in an already drawn editor. With the typing pause disabled and a two-second minimum between provider calls, the local reply must appear before the second call. The check allows 5 ms between recording a request start and entering the mock backend. It also verifies that only the final reply can be inserted after replacement.
 - `--panel --local --check` uses the real on-device model and a fresh focus token on every visit. After one warmup per editor, it measures four returns including a simulated 50 ms composer read and AppKit drawing. Each layout must render a complete reply, pass a simulated Tab to the mock editor and avoid any new inference on return. Median presentation time must stay under 100 ms including the read. The test never touches the real editor.
 - `--switching` warms one unanswered conversation per app, with instant replies off and preparation on. It measures 300 returns across the three chats. Each visit clears the active conversation, changes the focus token and requires a fresh structured read and composer image. The check requires zero new model calls, zero prompt bytes, p95 under 10 ms and mean combined CPU time below 2 ms per visit. Supplying `--local` uses 12 returns with the real helper. Both versions exclude live host IPC, screen capture latency, drawing and the three warmup requests.
 - `--switching --changing` rotates between new posts with the same wording but different IDs, unchanged chats, and answered chats. The check expects model requests for exactly one third of visits. It runs 270 visits with a deterministic backend or 18 with `--local`. The two deterministic switching checks also run under `--check`.
@@ -43,9 +49,33 @@ For the on-device check, build the app bundle with `./scripts/bundle-app.sh` and
 
 The first request includes worker startup, checksum verification and loading the model. The warm distribution covers the remaining 20 replies. The check requires 21 displayed replies, 21 matching cache hits, 21 silent editors after sending, six draft completions and zero calls to the network backend. The warm median must stay below 1,000 ms and p95 below 1,500 ms. The helper's peak macOS physical footprint must stay below 512 MiB to catch a duplicate heap copy of the weights. The separately reported resident size includes file-backed pages from the mapped model.
 
-`--local --growth --check` grows full local history from one to 275 prior messages and returns to one. It requires nonempty suggestions from the same worker throughout and a final footprint below the peak and within 32 MiB of the starting footprint. For the switching tests, `cpuMS` covers the coordinator process and `workerCPUms` covers the helper over the measured visits. `totalCPUms` sums both. GPU time is separate.
+`--local --growth --check` grows full local history from one to 275 prior messages and returns to one. Before returning to a short chat it cancels a second 275-message read after 125 ms and reports the time to acknowledge cancellation. It requires nonempty suggestions from the same worker for all completed requests and a final footprint below the peak and within 32 MiB of the starting footprint. For the switching tests, `cpuMS` covers the coordinator process and `workerCPUms` covers the helper over the measured visits. `totalCPUms` sums both. GPU time is separate.
 
 For a separate Codex check, `./scripts/benchmark.sh --codex` uses the signed-in Codex default on fictional text and ends with a forced refresh. `--codex --novel` tests one unfamiliar question. These commands consume account usage. They exclude the app's automatic delay, Accessibility calls and screen capture. The deployed app uses the model selected in Settings.
+
+## Comparison with 0.6.0
+
+These are release builds on an Apple M2 Mac with 24 GiB of RAM and macOS 27.0. The same benchmark source ran against each version of the coordinator and its bundled helper. The build that ran first alternated between pairs. The fixtures use fictional messages and simulated editor reads. They exclude live Accessibility and network latency.
+
+| Operation | 0.6.0 | 0.7.0 |
+| --- | ---: | ---: |
+| Follow-up preview in Discord, starting the local model | 2,478 ms | 765 ms |
+| Follow-up preview in Messages, model warm | 2,442 ms | 395 ms |
+| Follow-up preview in Instagram, model warm | 2,412 ms | 343 ms |
+| CPU per unchanged Discord check | 190.8 µs | 53.5 µs |
+| CPU per unchanged Messages check | 82.6 µs | 51.1 µs |
+| CPU per unchanged Instagram check | 168.9 µs | 52.0 µs |
+| Warm local generation, median | 331 ms | 315 ms |
+| Warm local generation, p95 | 432 ms | 408 ms |
+| Matching local cache hit | 0.10 ms | 0.10 ms |
+
+Preview and model figures are medians of four run summaries per build. Discord ran first in the preview test, so its result includes helper startup. The new build displayed all 12 follow-up previews before starting the queued provider call. The shortest observed gap between calls was 2,007 ms. The final simulated replies still took about 5.2 seconds, including the minimum interval and the simulated three-second response.
+
+CPU figures are medians of eight runs per build, each with 2,000 checks per editor. Each check rebuilt the editor snapshot, verified simulated focus twice and checked a page revision. Both versions made zero additional provider requests and captured zero additional images.
+
+In every local model run, each version produced 21 replies, 21 cache hits and six draft completions. All 21 editors stayed quiet after sending. Its median helper CPU time was 854 ms in 0.6.0 and 880 ms in 0.7.0. Peak physical footprint was 87.4 and 88.9 MB respectively. Resident memory including mapped weights was about 870 MB in both. Small differences vary with system load. The tests issued no network requests and do not measure provider bandwidth.
+
+The Apple silicon app grew from 17.64 to 17.97 MB, excluding the optional model. Packaging the same universal build with the previous compression produced a 15.28 MB disk image. The LZMA image was 9.74 MB. Both contained identical app files and symbolic links.
 
 ## Comparison with 0.4.3
 

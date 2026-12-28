@@ -19,15 +19,17 @@ swift test -c release --jobs 3 -Xswiftc -Osize
 ./scripts/distribute.sh --test
 ~~~
 
-The last command builds a read-only disk image, mounts it without opening Finder, copies the app to a temporary folder and ejects the image. It verifies the signatures, version, licenses and icon. For each CPU architecture, it checks the minimum macOS version, linked libraries and search paths. It rejects bundled model weights and development files.
+The last command builds a read-only, LZMA-compressed disk image, mounts it without opening Finder, copies the app to a temporary folder and ejects the image. It compares the copied files and symbolic links with the signed app and verifies the signatures, version, licenses and icon. For each CPU architecture, it checks the minimum macOS version, linked libraries and search paths. It rejects bundled model weights and development files.
 
 The app must offer the installation guide on the mounted image and clear that step after copying. The copy must load its own inference framework, initialize a sampler and produce nine sample renders. The check runs on the build Mac’s processor without downloading weights, reading chats or contacting a provider. Test on both Apple silicon and Intel before advertising support for both. Use `--test --native` for a single-architecture build.
+
+If the local model is installed, build a matching development app with `./scripts/bundle-app.sh` and run `./scripts/benchmark.sh --full-offline --soak` to check the packaged helper and the offscreen editor layouts.
 
 To inspect light, dark and compact versions of the native windows, set `AUTOSPEAK_INTERFACE_PREVIEWS` to an empty output folder in a logged-in Mac session.
 
 ~~~sh
 preview_dir="$(mktemp -d)"
-AUTOSPEAK_INTERFACE_PREVIEWS="$preview_dir" swift test --filter InterfaceTests
+AUTOSPEAK_INTERFACE_PREVIEWS="$preview_dir" swift test --filter 'InterfaceTests|InstallGuideTests'
 open "$preview_dir"
 ~~~
 

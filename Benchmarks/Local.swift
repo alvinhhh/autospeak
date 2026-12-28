@@ -76,6 +76,24 @@ import Darwin
                         "footprintBytes": usage.ri_phys_footprint, "replies": bundle.suggestions.count
                     ]
                     print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys]), as: UTF8.self))
+                    if count == 275 {
+                        // Break off a second long read, then require the original
+                        // worker to answer the final short question on this pipe.
+                        let interrupted = SuggestionRequest(generationID: 2, app: .discord, windowTitle: "Sample",
+                            ocrTranscript: earlier + "[Other] " + samples[2], contextCharacterLimit: 64_000,
+                            mode: .ambientGhost, hasSpeakerLabels: true)
+                        let task = Task { try await worker.generateSuggestions(for: interrupted) }
+                        try await Task.sleep(for: .milliseconds(125))
+                        let cancelled = DispatchTime.now().uptimeNanoseconds
+                        task.cancel()
+                        guard case .failure(let error) = await task.result, error is CancellationError else {
+                            FileHandle.standardError.write(Data("Expected cancellation during the long history read.\n".utf8))
+                            exit(1)
+                        }
+                        let wait = Double(DispatchTime.now().uptimeNanoseconds - cancelled) / 1e6
+                        let result: [String: Any] = ["scenario": "local/cancel", "priorMessages": count, "ms": wait]
+                        print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), as: UTF8.self))
+                    }
                 } catch {
                     FileHandle.standardError.write(Data("Local context resize failed.\n".utf8))
                     exit(1)
