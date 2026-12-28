@@ -52,6 +52,8 @@ export AUTOSPEAK_NOTARY_PROFILE=Autospeak
 
 This is the **online** step. It uses the Developer ID Application identity to sign the framework, helper and app in that order, with hardened runtime and secure timestamps. It submits an archive of the app to Apple, staples and validates the accepted ticket, and repeats notarization for the signed disk image. It checks the image and the copied app with Gatekeeper. A failed check stops the release. For an invalid submission, use the identifier printed by the command with `xcrun notarytool log SUBMISSION_ID --keychain-profile Autospeak`.
 
+The app ticket, framework links, Applications shortcut and installation instructions must be readable across accounts. Packaging checks them before creating the image and again after mounting it, including when the signing shell uses a private file mask.
+
 Only after a successful release run, take the new `dist/Autospeak-<version>-universal.dmg` and matching `.dmg.sha256`. Keep the checksum beside the image. Verify from the directory containing both files with `shasum -a 256 -c Autospeak-<version>-universal.dmg.sha256`, replacing `<version>` with the version number.
 
 ## Verify the release files

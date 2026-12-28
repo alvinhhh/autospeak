@@ -94,7 +94,7 @@ jobs:
           if [[ -n "$EXPECTED" ]]; then
             ./scripts/verify-release.sh "$IMAGE" "$EXPECTED"
           else
-            ./scripts/distribute.sh --test --native
+            (umask 077; ./scripts/distribute.sh --test --native)
             version=$(plutil -extract CFBundleShortVersionString raw -o - scripts/packaging/Info.plist)
             echo "IMAGE=$PWD/dist/Autospeak-$version-$ARCH-LOCAL-TEST.dmg" >> "$GITHUB_ENV"
           fi

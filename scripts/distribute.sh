@@ -47,8 +47,7 @@ if [[ "$mode" == release ]]; then
   # Staple both the app and its container for installation without network access.
   ditto -c -k --keepParent "$app" "$work/Autospeak.zip"
   notarize "$work/Autospeak.zip"
-  xcrun stapler staple "$app"
-  xcrun stapler validate "$app"
+  staple_app "$app"
   syspolicy_check distribution "$app"
 else
   printf 'LOCAL TEST ONLY\nThis build is not notarized. Do not distribute it.\n\n' >"$layout/Read Me.txt"
@@ -72,6 +71,7 @@ Option-R     New suggestion
 Option-D     More Details
 TXT
 chmod 644 "$layout/Read Me.txt"
+verify_image_layout "$layout"
 # Compress the installer once. Finder copies a normal, uncompressed app.
 hdiutil create -quiet -volname "$volume" -srcfolder "$layout" -format ULMO -fs HFS+ "$image"
 if [[ "$mode" == release ]]; then

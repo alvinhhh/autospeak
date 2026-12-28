@@ -190,6 +190,26 @@ verify_bundle_permissions() {
   done
 }
 
+staple_app() (
+  local app="$1"
+  # Stapler creates Contents/CodeResources after the original signature
+  # check. Keep its ticket readable without changing the caller's file mask.
+  umask 022
+  xcrun stapler staple "$app"
+  xcrun stapler validate "$app"
+  verify_bundle_permissions "$app"
+)
+
+verify_image_layout() {
+  local layout="$1"
+  [[ -d "$layout/Autospeak.app" && ! -L "$layout/Autospeak.app" &&
+     -L "$layout/Applications" && "$(readlink "$layout/Applications")" = /Applications &&
+     -f "$layout/Read Me.txt" && ! -L "$layout/Read Me.txt" && -s "$layout/Read Me.txt" ]] || fail "Invalid disk image layout."
+  [[ -z "$(find "$layout/Applications" -type l ! -perm -555)" ]] || fail "The Applications link is private."
+  [[ "$(stat -f %Lp "$layout/Read Me.txt")" = 644 ]] || fail "Installation instructions must be readable by all users."
+  verify_bundle_permissions "$layout/Autospeak.app"
+}
+
 # Validate both a newly built image and one retrieved by a recipient. Keep the
 # temporary mount independent of the build directory until it is detached.
 verify_image() (
@@ -215,10 +235,7 @@ verify_image() (
   hdiutil verify -quiet "$image"
   hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$image"
   mounted=true
-  [[ "$(readlink "$mountpoint/Applications")" == /Applications && -s "$mountpoint/Read Me.txt" ]] || fail "Invalid disk image layout."
-  [[ -z "$(find "$mountpoint/Applications" -type l ! -perm -555)" ]] || fail "The Applications link is private."
-  [[ "$(stat -f %Lp "$mountpoint/Read Me.txt")" = 644 ]] || fail "Installation instructions must be readable by all users."
-  verify_bundle_permissions "$mountpoint/Autospeak.app"
+  verify_image_layout "$mountpoint"
   [[ "$("$mountpoint/Autospeak.app/Contents/MacOS/AutospeakApp" --check-install-location)" == move ]] \
     || fail "The mounted app would skip the installation guide."
   mkdir "$work/copied"
