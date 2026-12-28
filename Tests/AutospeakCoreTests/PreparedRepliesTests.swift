@@ -69,6 +69,31 @@ import XCTest
 }
 
 final class PreparedRepliesTests: XCTestCase {
+    @MainActor func testInitialModelLoadRequiresAutomaticLocalRepliesAndReadsNoChat() {
+        let chat = ReturnChat(), c = chat.coordinator(local: true)
+        c.config.conversation.prepareRecentReplies = false
+        c.allowsLocalPreparation = { true }
+        XCTAssertTrue(c.shouldLoadLocalModelAfterSetup)
+        XCTAssertFalse(c.shouldPrewarmLocalModel)
+        c.config.isEnabled = false
+        XCTAssertFalse(c.shouldLoadLocalModelAfterSetup)
+        c.config.isEnabled = true
+        c.config.conversation.automaticSuggestions = false
+        XCTAssertFalse(c.shouldLoadLocalModelAfterSetup)
+        c.config.conversation.automaticSuggestions = true
+        c.allowsLocalPreparation = { false }
+        XCTAssertFalse(c.shouldLoadLocalModelAfterSetup)
+        c.allowsLocalPreparation = { true }
+        c.config.usesLocalModel = false
+        c.config.temporaryLocalReplies = true
+        XCTAssertFalse(c.shouldLoadLocalModelAfterSetup)
+        c.config.usesLocalModel = true
+        c.config.enabledApps = []
+        XCTAssertFalse(c.shouldLoadLocalModelAfterSetup)
+        XCTAssertEqual(chat.captures, 0)
+        XCTAssertTrue(chat.requests.isEmpty)
+    }
+
     @MainActor func testWorkerStartupOnlyOverlapsAProbableRequest() async {
         let chat = ReturnChat(), c = chat.coordinator(local: true)
         c.allowsLocalPreparation = { true }

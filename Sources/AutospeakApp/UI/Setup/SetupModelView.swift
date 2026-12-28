@@ -8,7 +8,7 @@ struct SetupModelView: View {
   private var provider: ReplyProvider { guide.cli.provider }
   private var present: Bool { guide.found?[provider] != nil }
 
-  private func choice(_ title: String, _ subtitle: String, local: Bool) -> some View {
+  private func choice(_ title: String, _ subtitle: String?, local: Bool) -> some View {
     let selected = guide.local == local
     let disabled = local && session.local == .unsupported
     return Button {
@@ -20,7 +20,7 @@ struct SetupModelView: View {
           .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 4) {
           Text(title).font(.system(size: 14, weight: .medium))
-          SettingsHint(subtitle).multilineTextAlignment(.leading)
+          if let subtitle { SettingsHint(subtitle).multilineTextAlignment(.leading) }
         }
         Spacer(minLength: 0)
       }
@@ -47,8 +47,8 @@ struct SetupModelView: View {
     if let found = guide.found {
       let names = ReplyProvider.allCases.filter { found[$0] != nil }.map(\.title)
       if names.isEmpty { return "No tools found" }
-      let remaining = names.count > 3 ? " and \(names.count - 3) more" : ""
-      return "Found " + names.prefix(3).joined(separator: ", ") + remaining
+      if names.count > 3 { return "\(names.count) tools found" }
+      return names.formatted(.list(type: .and))
     }
     return "Checking for installed tools…"
   }
@@ -110,7 +110,7 @@ struct SetupModelView: View {
       } else if guide.local && session.local == .missing, let issue = session.downloadIssue {
         SettingsHint(issue)
       }
-      choice("Command-line tool", providerDescription, local: false)
+      choice("Command-line tool", guide.local ? providerDescription : nil, local: false)
       if !guide.local {
         cliFields
       } else if let tools = guide.found, tools[guide.original.provider] == nil {

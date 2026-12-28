@@ -401,6 +401,13 @@ import Foundation
         snapshot.focusesPreview(activeSnapshot) && !isDetailsOpen && activeGhostText != nil
     }
 
+    /// Load the model after an explicit first-run selection. No chat or draft
+    /// is read, and cloud tools and temporary previews stay idle.
+    public var shouldLoadLocalModelAfterSetup: Bool {
+        config.isEnabled && config.usesLocalModel && config.conversation.automaticSuggestions &&
+        localBackend != nil && !config.enabledApps.isEmpty && allowsLocalPreparation()
+    }
+
     /// Overlap startup with the first read when the selected style needs
     /// the model. Give instant replies and prepared results first refusal.
     public var shouldPrewarmLocalModel: Bool {

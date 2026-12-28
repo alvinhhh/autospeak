@@ -152,8 +152,10 @@ build_app() (
   else
     xcrun lipo -thin "$architecture" "$source_runtime/llama" -output "$runtime"
   fi
+  # Removing the linker signature first can leave padding in __LINKEDIT on
+  # macOS 15. Let the Mach-O tools edit the intact binaries, then replace
+  # the signatures when signing the finished framework, helper and app.
   for binary in "$runtime" "$mac/AutospeakInference" "$mac/AutospeakApp"; do
-    if codesign -d "$binary" 2>/dev/null; then codesign --remove-signature "$binary"; fi
     if [[ "$binary" != "$runtime" ]]; then remove_build_rpaths "$binary"; fi
     strip -S -x "$binary"
     chmod 755 "$binary"

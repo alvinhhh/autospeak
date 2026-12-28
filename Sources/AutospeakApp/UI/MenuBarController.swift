@@ -696,7 +696,10 @@ struct DraftPresentationTiming {
             UserDefaults.standard.removeObject(forKey: SetupLaunch.requestedKey)
           }
           self.setupWindow?.close()
-          if purpose == .firstRun { self.showFirstRunTip() }
+          if purpose == .firstRun {
+            if self.c.shouldLoadLocalModelAfterSetup { self.localBackend?.prewarm() }
+            self.showFirstRunTip()
+          }
         }, onClose: { [weak self] in self?.setupWindow?.close() })
       self.guide = guide
       let window = SetupWindow.make(guide)

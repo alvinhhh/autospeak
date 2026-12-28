@@ -84,6 +84,9 @@ if [[ "$full" == true ]]; then
   build_worker_test Local
   build_panel
   "$scratch/Waiting" --check
+  # Record the first model load, including any one-time Metal compilation,
+  # before measuring how previews race a three-second provider.
+  "$scratch/Local" "$bundle" --local --check
   "$scratch/panel" --panel
   "$scratch/panel" --panel-serial
   "$scratch/panel" --panel --preview --check "$bundle"
@@ -91,6 +94,5 @@ if [[ "$full" == true ]]; then
   "$scratch/panel" --panel --local --check "$bundle"
   "$scratch/Switching" "$bundle" --local --check
   "$scratch/Switching" "$bundle" --changing --local --check
-  "$scratch/Local" "$bundle" --local --check
   "$scratch/Local" "$bundle" --local --growth --check
 fi
