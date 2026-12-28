@@ -27,6 +27,7 @@ To install the development build, quit Autospeak and run `./scripts/bundle-app.s
 swift test --jobs 3
 swift test -c release --jobs 3 -Xswiftc -Osize
 ./scripts/benchmark.sh --check --soak
+/bin/bash Tests/Packaging/verify-image.sh
 ./scripts/distribute.sh --test
 ~~~
 

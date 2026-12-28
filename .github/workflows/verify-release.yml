@@ -91,6 +91,7 @@ jobs:
             echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           fi
           xcodebuild -version
+          /bin/bash Tests/Packaging/verify-image.sh
           if [[ -n "$EXPECTED" ]]; then
             ./scripts/verify-release.sh "$IMAGE" "$EXPECTED"
           else
@@ -111,19 +112,19 @@ jobs:
           bin=$(swift build -c release --show-bin-path)
           swiftc -parse-as-library -swift-version 6 -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
             scripts/packaging/FirstLaunch.swift -o "$RUNNER_TEMP/launch"
+          source scripts/packaging/common.sh
           mountpoint="$RUNNER_TEMP/installer"
           mkdir "$mountpoint"
           hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$IMAGE"
-          trap 'hdiutil detach -quiet "$mountpoint"' EXIT
+          trap 'detach_test_image "$mountpoint"' EXIT
           guide=0
           "$RUNNER_TEMP/launch" installer || guide=$?
           sudo -n ditto "$mountpoint/Autospeak.app" "$app"
           sudo -n chown -Rh root:wheel "$app"
-          hdiutil detach -quiet "$mountpoint"
+          detach_test_image "$mountpoint"
           trap - EXIT
           [[ "$(stat -f %u "$app")" != "$(id -u)" ]]
           echo "Testing the installed copy from a different account"
-          source scripts/packaging/common.sh
           verify_bundle_permissions "$app"
           for link in "$app/Contents/Frameworks/llama.framework/"{llama,Resources,Versions/Current}; do
             readlink "$link"
@@ -140,16 +141,17 @@ jobs:
           set -euo pipefail
           [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]
           app=/Applications/Autospeak.app
+          source scripts/packaging/common.sh
           mountpoint="$RUNNER_TEMP/installer"
           "$RUNNER_TEMP/launch" seed
           hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$IMAGE"
-          trap 'hdiutil detach -quiet "$mountpoint"' EXIT
+          trap 'detach_test_image "$mountpoint"' EXIT
           [[ ! -L "$app" && "$(stat -f %u "$app")" == 0 ]]
           diff -qr --no-dereference "$mountpoint/Autospeak.app" "$app"
           sudo -n mv "$app" "$RUNNER_TEMP/original"
           sudo -n ditto "$mountpoint/Autospeak.app" "$app"
           sudo -n chown -Rh root:wheel "$app"
-          hdiutil detach -quiet "$mountpoint"
+          detach_test_image "$mountpoint"
           trap - EXIT
           codesign --verify --deep --strict --all-architectures "$app"
           "$RUNNER_TEMP/launch" replaced

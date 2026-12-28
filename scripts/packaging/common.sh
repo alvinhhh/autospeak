@@ -210,39 +210,55 @@ verify_image_layout() {
   verify_bundle_permissions "$layout/Autospeak.app"
 }
 
+# The OS may still be closing files after ditto or the install-location check.
+# Never force an eject or remove the mount directory while it is in use.
+detach_test_image() {
+  local delay
+  for delay in 0.25 0.5 1; do
+    if hdiutil detach -quiet "$1"; then return 0; fi
+    sleep "$delay"
+  done
+  hdiutil detach -quiet "$1"
+}
+
 # Validate both a newly built image and one retrieved by a recipient. Keep the
 # temporary mount independent of the build directory until it is detached.
 verify_image() (
   local image="$1" mode="$2" architecture="$3" original="$4"
-  local work mountpoint mounted copied
-  work="$(mktemp -d)"
-  mkdir "$work/mounted"
-  mountpoint="$work/mounted"
-  mounted=false
-  cleanup() {
-    if [[ "$mounted" == true ]] && ! hdiutil detach -quiet "$mountpoint"; then
-      printf 'Unmount the test image at %s before cleaning up %s.\n' "$mountpoint" "$work" >&2
-      return
+  local copied
+  # macOS Bash 3.2 unwinds function locals before EXIT on an error. Keep the
+  # trap's state in this subshell, distinct from the caller's build directory.
+  verification_dir="$(mktemp -d)"
+  verification_mount="$verification_dir/mounted"
+  verification_attached=false
+  detach_verification() {
+    if ! detach_test_image "$verification_mount"; then
+      printf 'Unmount the test image at %s before cleaning up %s.\n' "$verification_mount" "$verification_dir" >&2
+      return 1
     fi
-    rm -rf "$work"
+    verification_attached=false
+  }
+  cleanup() {
+    if [[ "$verification_attached" == true ]]; then detach_verification || return 1; fi
+    rm -rf "$verification_dir"
   }
   trap cleanup EXIT
+  mkdir "$verification_mount"
   if [[ "$mode" == release ]]; then
     xcrun stapler validate "$image"
     codesign --verify --strict "$image"
     spctl --assess --type open --context context:primary-signature --verbose=2 "$image"
   fi
   hdiutil verify -quiet "$image"
-  hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$image"
-  mounted=true
-  verify_image_layout "$mountpoint"
-  [[ "$("$mountpoint/Autospeak.app/Contents/MacOS/AutospeakApp" --check-install-location)" == move ]] \
+  hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$verification_mount" "$image"
+  verification_attached=true
+  verify_image_layout "$verification_mount"
+  [[ "$("$verification_mount/Autospeak.app/Contents/MacOS/AutospeakApp" --check-install-location)" == move ]] \
     || fail "The mounted app would skip the installation guide."
-  mkdir "$work/copied"
-  copied="$work/copied/Autospeak.app"
-  (umask 022; ditto "$mountpoint/Autospeak.app" "$copied")
-  hdiutil detach -quiet "$mountpoint"
-  mounted=false
+  mkdir "$verification_dir/copied"
+  copied="$verification_dir/copied/Autospeak.app"
+  (umask 022; ditto "$verification_mount/Autospeak.app" "$copied")
+  if ! detach_verification; then trap - EXIT; exit 1; fi
   if [[ -n "$original" ]]; then
     diff -qr --no-dereference "$original" "$copied" || fail "The installed files differ from the signed bundle."
   fi
@@ -257,10 +273,10 @@ verify_image() (
   fi
   # Check the isolated copy after detaching the disk image, with no development
   # library paths available. A successful run needs neither a model nor a login.
-  env -i PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work/" \
+  env -i PATH=/usr/bin:/bin HOME="$verification_dir" TMPDIR="$verification_dir/" \
     "$copied/Contents/MacOS/AutospeakInference" --check-runtime </dev/null \
     || fail "Could not start the on-device runtime in the copied app."
-  "$copied/Contents/MacOS/AutospeakApp" --simulate-render "$work/simulation" >"$work/render.json"
-  [[ "$(find "$work/simulation" -name '*.png' -type f | wc -l | tr -d ' ')" == 9 ]] || fail "Incomplete visual simulation."
+  "$copied/Contents/MacOS/AutospeakApp" --simulate-render "$verification_dir/simulation" >"$verification_dir/render.json"
+  [[ "$(find "$verification_dir/simulation" -name '*.png' -type f | wc -l | tr -d ' ')" == 9 ]] || fail "Incomplete visual simulation."
   printf 'Verified disk image, copied app, on-device runtime and offline simulation.\n'
 )
