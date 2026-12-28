@@ -98,12 +98,12 @@ private struct DetailsView: View {
       }
       Spacer(minLength: 0)
       if c.config.refreshesOnDevice {
-        Button("Refresh inline on this Mac", systemImage: "desktopcomputer") {
+        Button("Refresh local suggestion", systemImage: "desktopcomputer") {
           Task { await c.handleKeyEvent(.keyR(modifiers: .option)) }
         }
         .labelStyle(.iconOnly).keyboardShortcut("r", modifiers: .option)
         .disabled(c.activeSnapshot?.canSuggestInline != true)
-        .help("Refresh inline on this Mac (⌥R)")
+        .help("Refresh local suggestion (⌥R)")
       }
       Button("Refresh", systemImage: "arrow.clockwise") { Task { await c.refreshDetails() } }
         .labelStyle(.iconOnly)
@@ -121,7 +121,7 @@ private struct DetailsView: View {
 
   @ViewBuilder private var recovery: some View {
     if let manual = c.pendingManualCopyReply {
-      SettingsCard("Check the textbox before pasting") {
+      SettingsCard("Check the draft before pasting") {
         Text(manual).textSelection(.enabled).padding(.vertical, 12)
         HStack {
           Button("Copy Reply") {
@@ -227,16 +227,14 @@ private struct DetailsView: View {
   private var question: some View {
     VStack(alignment: .leading, spacing: 8) {
       if c.usesEditorInput && c.currentBundle?.suggestions.isEmpty == false && c.pendingManualCopyReply == nil {
-        SettingsHint("Click to preview or press a reply’s number in the chat to insert.")
+        SettingsHint("Click to preview. In chat, press the number to insert.")
       }
       HStack(spacing: 8) {
-        TextField("Ask about the chat or adjust a reply", text: $prompt)
+        TextField("Question or reply instructions", text: $prompt)
           .textFieldStyle(.roundedBorder).accessibilityLabel("Question or reply instructions").onSubmit(ask)
-        Button("Ask", action: ask)
-          .buttonStyle(.borderedProminent).disabled(!canAsk).help("Ask \(provider)")
-          .accessibilityLabel("Ask \(provider)")
+        Button("Ask \(provider)", action: ask)
+          .buttonStyle(.borderedProminent).disabled(!canAsk)
       }.controlSize(.large)
-      Text("Questions go to \(provider)").font(.caption).foregroundStyle(Color.autospeakSecondary)
     }.padding(.horizontal, 17).padding(.vertical, 12)
   }
 
@@ -261,7 +259,7 @@ private struct DetailsView: View {
             if let bundle = c.currentBundle {
               responses(bundle)
             } else if !c.isBusy && c.lastErrorMessage == nil && c.pendingManualCopyReply == nil {
-              SettingsHint("No reply available. Check the active chat and refresh.")
+              SettingsHint("No suggestions. Refresh after selecting a chat.")
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)

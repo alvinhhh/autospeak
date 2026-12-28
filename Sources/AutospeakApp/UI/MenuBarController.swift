@@ -501,7 +501,7 @@ struct DraftPresentationTiming {
 
     let status: String
     if corruptedConfigOnLaunch && !c.config.isEnabled {
-      status = "Settings reset · Review setup"
+      status = "Settings reset · Run Setup"
     } else if needsSetup || permissionState.contains(false) {
       status = "Setup needed"
     } else if c.showingTemporaryReply {
@@ -513,7 +513,7 @@ struct DraftPresentationTiming {
       case .permissionsRequired: status = "Setup needed"
       case .watching(let app): status = app.displayName
       case .showingGhost:
-        if case .rendered = lastRenderResult { status = "Reply ready" } else { status = "Waiting for textbox" }
+        if case .rendered = lastRenderResult { status = "Reply ready" } else { status = "Waiting for message field" }
       case .generating: status = "Generating reply…"
       case .error(let message): status = message
       }
@@ -526,17 +526,19 @@ struct DraftPresentationTiming {
       return
     }
     if let summary = c.contextSummary {
-      label(summary.label + (c.personalMessageCount > 0 ? " · \(c.personalMessageCount) style samples" : ""))
+      let count = c.personalMessageCount
+      let samples = count == 1 ? "1 style sample" : "\(count) style samples"
+      label(summary.label + (count > 0 ? " · " + samples : ""))
     }
     if permissionState.contains(false) || corruptedConfigOnLaunch && !c.config.isEnabled {
-      action("Set Up…", #selector(openSetup), "slider.horizontal.3")
+      action("Set Up Autospeak…", #selector(openSetup), "slider.horizontal.3")
     }
     action(c.config.isEnabled ? "Pause Autospeak" : "Enable Autospeak", #selector(toggle),
            c.config.isEnabled ? "pause.circle" : "play.circle", enabled: c.config.isEnabled || !permissionState.contains(false))
     menu.addItem(.separator())
     let active = c.config.isEnabled && c.activeSnapshot != nil
     let provider = c.config.provider.title
-    let refreshTitle = c.config.refreshesOnDevice ? "Refresh on This Mac" : "Refresh with " + provider
+    let refreshTitle = c.config.refreshesOnDevice ? "Refresh Locally" : "Refresh with " + provider
     action(refreshTitle, #selector(refresh), "arrow.clockwise", key: "r", modifiers: .option,
            enabled: active && (c.activeSnapshot?.canSuggestInline == true || c.isDetailsOpen && !c.config.refreshesOnDevice))
     action(c.isDetailsOpen ? "Close Details" : "More Details", #selector(showDetails), "text.bubble",

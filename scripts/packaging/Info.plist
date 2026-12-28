@@ -29,6 +29,6 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Autospeak samples the active chat window to position suggestions and read visible text when needed. Chat text goes to the selected model. More Details can also include an image if enabled.</string>
+    <string>Autospeak reads visible messages and positions suggestions in the active chat window. The selected model receives chat text. More Details can include an image if enabled.</string>
 </dict>
 </plist>

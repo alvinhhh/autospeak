@@ -15,47 +15,46 @@ struct InstallView: View {
 
   private var title: String {
     switch guide.status {
-    case .install, .moveBack: "Move Autospeak to Applications"
-    case .nameTaken: "Check the existing app"
+    case .install, .moveBack: "Install Autospeak"
+    case .nameTaken: "Autospeak.app already exists"
     case .update: "Update Autospeak"
-    case .moveOutAndBack: "Move Autospeak in Finder"
+    case .moveOutAndBack: "Move Autospeak out of Applications"
     case .movedElsewhere: "Autospeak has moved"
     case .installed: guide.otherCopyOpen ? "Autospeak is already open" : "Autospeak is installed"
     }
   }
 
-  private var note: String {
+  private var note: String? {
     switch guide.status {
     case .install:
-      if case .diskImage = guide.copy { return "Install the app before granting permissions. This copy is on a disk image." }
-      return "macOS opened a temporary copy. Move the app in Finder before granting permissions."
+      if case .diskImage = guide.copy { return nil }
+      return "macOS opened a temporary copy."
     case .update(let installed):
       let sameVersion = installed.short == guide.version.short
       let from = sameVersion ? installed.label : installed.short
       let to = sameVersion ? guide.version.label : guide.version.short
-      return "Update from \(from) to \(to) and keep your settings."
-    case .nameTaken: return "There’s already an item named Autospeak.app here. Check it in Finder or install Autospeak in another folder."
+      return "\(from) → \(to)"
+    case .nameTaken: return "Check the existing file in Finder or install Autospeak in another folder."
     case .moveOutAndBack:
-      return "macOS is running a temporary copy. In Finder, move Autospeak to the Desktop, then back to Applications."
+      return "macOS opened a temporary copy. Move Autospeak to the Desktop, then back to Applications."
     case .moveBack: return "Drag Autospeak back to Applications, then open it there."
-    case .movedElsewhere: return "Open Autospeak from its new folder to continue. This copy will quit."
+    case .movedElsewhere: return "Open Autospeak from its new folder."
     case .installed:
-      return guide.otherCopyOpen ? "Click the speech bubble in the menu bar to continue setup or change settings."
-        : "Open it from Applications to continue setup. This copy will quit."
+      return guide.otherCopyOpen ? "Open Settings from the speech bubble in the menu bar."
+        : "Open Autospeak from Applications."
     }
   }
 
   private var hint: String? {
     if guide.openFailed { return "In Finder, choose Go → Applications." }
-    let quit = "Quit the open copy from its speech bubble in the menu bar. Then drag this one to Applications"
     switch guide.status {
     case .install:
-      if guide.otherCopyOpen { return quit + " or your usual folder." }
+      if guide.otherCopyOpen { return "Quit Autospeak from the menu bar, then drag it to Applications." }
       return guide.copy.source == nil ? "Look for Autospeak in Downloads or on its disk image."
-        : "In Finder, drag Autospeak to Applications and open it there."
+        : "Drag Autospeak to Applications, then open it there."
     case .update:
-      return guide.otherCopyOpen ? quit + " and choose Replace."
-        : "Drag Autospeak to Applications and choose Replace. Then open it there."
+      let replacement = "Drag Autospeak to Applications and choose Replace."
+      return guide.otherCopyOpen ? "Quit Autospeak from the menu bar. " + replacement : replacement
     default: return nil
     }
   }
@@ -85,7 +84,7 @@ struct InstallView: View {
 
   private var folderDetail: String {
     switch guide.status {
-    case .installed: "Autospeak is here"
+    case .installed: path(guide.destination)
     case .update(let installed): "Autospeak \(installed.label)"
     case .nameTaken: path(guide.destination)
     default: path(guide.folder)

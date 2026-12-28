@@ -56,21 +56,20 @@ fi
 cat >>"$layout/Read Me.txt" <<'TXT'
 Autospeak for macOS 14 or later
 
-1. Quit any running copy and drag Autospeak to Applications.
-2. Eject the disk image. Open Autospeak from Applications.
-3. In Setup, try Tab on the example, then grant the two Mac permissions.
-4. Choose a model and the apps to use. Select Enable Autospeak.
+1. Quit Autospeak if it’s running. Drag Autospeak to Applications.
+2. Eject the disk image and open Autospeak from Applications.
+3. On first launch, follow Setup to grant permissions, choose a model
+   and select apps. To resume setup later, use the menu bar icon.
 
-To finish later, open Autospeak again or click its menu bar icon.
-If you're updating, your existing settings carry over.
+On this Mac requires a separate 731 MB download. More Details uses
+the selected command-line tool, even with local suggestions enabled.
+Cloud tools can send chat text to a provider and use your plan allowance.
 
-Use a command-line tool installed and configured on this Mac or download
-the optional on-device model in Setup. More Details uses the selected CLI.
-A provider may send chat text to a cloud account and consume its allowance.
-
-Focus a chat textbox. Tab inserts a suggestion, Option-Tab cycles replies,
-Escape dismisses, Option-R refreshes and Option-D opens Details.
-Autospeak never presses Send.
+Tab          Insert suggestion
+Option-Tab   Next suggestion
+Escape       Dismiss
+Option-R     New suggestion
+Option-D     More Details
 TXT
 chmod 644 "$layout/Read Me.txt"
 # Compress the installer once. Finder copies a normal, uncompressed app.

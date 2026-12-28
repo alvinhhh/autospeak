@@ -60,7 +60,7 @@ enum LocalAvailability {
     case unchecked = "Check Sign-In"
     case checking = "Checking…"
     case signedIn = "Signed in"
-    case unavailable = "Check the CLI sign-in"
+    case unavailable = "Sign-in unconfirmed"
   }
 
   let requestAccessibility: () -> Void
@@ -118,7 +118,7 @@ enum LocalAvailability {
         if Task.isCancelled { return }
         self?.needsRepair = true
         self?.local = .missing
-        self?.downloadIssue = "The model file couldn’t be verified. Download it again to repair it."
+        self?.downloadIssue = "Model verification failed. Select Repair to download it again."
       }
     }
   }
@@ -153,11 +153,11 @@ enum LocalAvailability {
         guard !Task.isCancelled else { return }
         switch error {
         case CocoaError.fileWriteOutOfSpace:
-          self?.downloadIssue = "Free up at least 731 MB of disk space and try again."
+          self?.downloadIssue = "Free up 731 MB and retry."
         case CocoaError.fileWriteNoPermission:
-          self?.downloadIssue = "Check write access to Autospeak’s Models folder in Application Support."
+          self?.downloadIssue = "Check write permissions for ~/Library/Application Support/Autospeak/Models."
         case URLError.cannotDecodeContentData:
-          self?.downloadIssue = "The download didn’t match the expected model. Try again."
+          self?.downloadIssue = "The downloaded file failed verification. Retry the download."
         default:
           self?.downloadIssue = "Download failed. Check your connection and try again."
         }

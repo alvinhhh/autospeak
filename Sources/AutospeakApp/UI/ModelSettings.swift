@@ -140,7 +140,7 @@ struct ModelSettings: View {
         }
       }
       if !selection.valid {
-        SettingsHint(selection.model.isEmpty ? "Enter a model ID to continue." : "Use a model ID without spaces or command flags.")
+        SettingsHint(selection.model.isEmpty ? "Enter a model ID." : "Use a model ID without spaces or command flags.")
           .padding(.bottom, 10)
       }
       if selection.provider == .codex {
@@ -154,8 +154,8 @@ struct ModelSettings: View {
           }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 257, alignment: .trailing)
             .disabled(speeds.count == 1 && selection.speed == .standard)
         }
-        SettingsHint(speeds.count == 1 ? "Only Standard is available for this model."
-                     : "Faster replies use more plan allowance. Details uses Standard.")
+        SettingsHint(speeds.count == 1 ? "This model supports Standard only."
+                     : "Faster replies can use more of your plan. More Details uses Standard.")
           .padding(.bottom, 12)
       }
       Divider()
@@ -198,7 +198,7 @@ struct ModelSettings: View {
       if changed || selection.custom && !selection.valid {
         Divider()
         HStack {
-          SettingsHint("Currently using \(providerName) · \(c.config.providerModel ?? "Default")")
+          SettingsHint("Active model · \(providerName) · \(c.config.providerModel ?? "Default")")
           Spacer()
           Button("Cancel") {
             session.selection = CLISelection(c.config, models: session.models)
@@ -239,7 +239,7 @@ struct ModelSettings: View {
 
   @ViewBuilder private var routing: some View {
     SettingsCard("Replies") {
-      SettingRow("Inline replies", "More Details and follow-ups use \(providerName).") {
+      SettingRow("Inline replies", "More Details uses \(providerName).") {
         Picker("Inline replies", selection: $c.config.usesLocalModel) {
           Text(providerName).tag(false)
           Text("On this Mac").tag(true).disabled(!canUseLocal)
@@ -254,7 +254,7 @@ struct ModelSettings: View {
         Divider()
         SettingSwitch("Temporary local replies",
                       !canUseLocal ? "Requires the on-device model." :
-                        "Show an on-device reply while waiting for \(providerName). Press Tab to keep it and skip any request still queued.",
+                        "Suggest a reply while \(providerName) responds. Tab cancels requests that haven’t started.",
                       value: $c.config.temporaryLocalReplies)
           .disabled(!canUseLocal && !c.config.temporaryLocalReplies)
       }
@@ -285,13 +285,13 @@ struct ModelSettings: View {
         Divider()
         SettingRow("Local context") {
           Picker("Local context", selection: $c.config.fullLocalHistory) {
-            Text("Recent and relevant").tag(false)
-            Text("Full selected history").tag(true)
+            Text("Recent messages").tag(false)
+            Text("Selected history").tag(true)
           }.labelsHidden().frame(width: 208, alignment: .trailing)
         }
         SettingsHint(c.config.fullLocalHistory
-                     ? "Full history can take over a minute. Newer messages take priority."
-                     : "Uses up to six earlier messages. The model unloads after 90 seconds of inactivity.")
+                     ? "Long conversations can take over a minute. Newest messages take priority."
+                     : "Includes up to six earlier messages.")
           .padding(.bottom, 12)
       }
     }
@@ -301,6 +301,6 @@ struct ModelSettings: View {
     routing
     providerSettings.task { await session.loadCatalog(ifUnchangedFrom: c.config) }
     device
-    SettingsHint("The selected CLI receives chat text and may use a cloud account. Its settings, plugins and usage limits apply.")
+    SettingsHint("Command-line tools can send chat text to cloud providers or run plugins.")
   }
 }

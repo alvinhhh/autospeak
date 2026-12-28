@@ -4,19 +4,15 @@
 
 [**Download Autospeak for macOS**](https://github.com/alvinhhh/autospeak/releases/latest) · macOS 14 or later · Apple silicon and Intel
 
-Autospeak is a macOS menu bar app for inline reply suggestions in Discord, Messages and Instagram Direct in a browser. Open a conversation and focus the textbox. Suggestions appear in place of the placeholder. Start typing to change direction, or press Tab to accept. Autospeak never presses Send.
-
-An outlined **⇥ Tab** appears after a complete suggestion when the textbox has keyboard focus and shortcuts are available. In a narrow textbox the label shrinks to **⇥** or disappears to leave room for the reply. Clicks go through to the editor.
-
-To include the suggestion in a screenshot, press Command–Shift–4 and drag around the textbox. Capturing a single app window can omit the separate overlay. Autospeak leaves the screenshot shortcuts alone. A change of chat, focus or draft still invalidates the old suggestion.
+Autospeak displays inline replies in Discord, Messages and the web version of Instagram Direct. Press **Tab** to insert a suggestion or start typing a different reply.
 
 | Shortcut | Action |
 | --- | --- |
 | Tab | Insert the visible suggestion. If it is cut off, preview it in More Details. |
 | Option–Tab | Cycle through suggestions. |
-| Escape | Dismiss the suggestion for the current text, including while Autospeak is checking the chat or preparing a reply. |
-| Option–R | Request a fresh suggestion. On-device refresh puts new alternatives first when available. |
-| Option–D | Open or close More Details to see alternatives, explain a term or steer a reply. |
+| Escape | Dismiss the current suggestion or cancel a pending one. |
+| Option–R | Request a new suggestion. |
+| Option–D | Open or close More Details for alternatives and follow-up questions. |
 | 1–5 | With More Details open and the chat textbox focused, insert the corresponding reply. |
 
 In Discord and Instagram Direct, click a reply in More Details to preview it in the textbox. Press Tab to insert it. For a reply too long to fit, use its number after reading the full text in More Details. In Messages, clicking inserts the reply directly.
@@ -25,9 +21,9 @@ In Discord and Instagram Direct, click a reply in More Details to preview it in 
 
 Open the downloaded `.dmg`, drag **Autospeak** to **Applications**, then eject the disk image. Open Autospeak from Applications. If you opened the disk image’s copy, select **Show in Finder** to see both locations. A new installation starts paused.
 
-1. Try **Tab** or **Option–Tab** on the example reply. The example needs no chat, permission or model.
+1. Press **Tab** to try the example or **Continue** to skip it.
 2. Allow **Screen & System Audio Recording** to read the chat and position suggestions. Autospeak doesn’t capture audio. Allow **Device Control and Data Access** (called **Accessibility** on earlier systems) to identify the editor and insert accepted text. Autospeak skips permissions already granted. If it’s missing from a list, drag the app icon from setup into that list. If macOS asks you to quit and reopen, setup resumes with the next missing permission.
-3. Choose **On this Mac** for local replies or an installed **Command-line tool**. Detection only checks executables. Sign in to your chosen tool separately. A local download starts only when you select **Download 731 MB**.
+3. Choose **On this Mac** for local replies or an installed **Command-line tool**. Detection only checks executables. Sign in separately if the tool requires it. A local download starts only when you select **Download 731 MB**.
 4. Choose apps, review where replies are generated and click **Enable Autospeak**. Turn off **Suggest automatically** to request replies with Option–R.
 
 **Set Up Later** leaves new installations paused. Click the speech bubble in the menu bar or reopen Autospeak from Finder to continue. After setup, **Settings → Setup → Run Setup** opens the guide again. Changing permissions doesn’t change the model or unpause the app. You can verify the on-device model under **Settings → Models** and repair a damaged download there.
@@ -48,7 +44,7 @@ Open **Settings → Models**. Pick a command-line tool, set its model and click 
 | [LM Studio](https://lmstudio.ai/docs/cli/local-models/chat) | `lms` | A local identifier from `lms ls` |
 | [LLM](https://llm.datasette.io/en/stable/usage.html) | `llm` | An ID from `llm models`, including configured [plugins](https://llm.datasette.io/en/stable/plugins/directory.html) |
 
-Install, configure and sign into the chosen CLI separately. LLM plugins can expose additional providers such as Mistral and OpenRouter. Autospeak checks executable ownership and permissions. If detection fails, choose the trusted executable itself. Shell aliases and shell startup files are not used. Configure credentials through the tool’s own login or key store. Autospeak does not pass API keys from your shell environment.
+Install and configure the CLI separately. LLM plugins can expose additional providers such as Mistral and OpenRouter. Autospeak checks executable ownership and permissions. If detection fails, choose the trusted executable itself. Shell aliases and shell startup files are not used. Configure credentials through the tool’s own login or key store. Autospeak does not pass API keys from your shell environment.
 
 The selected CLI handles **More Details** and follow-ups. For inline replies choose that CLI or **On this Mac**. Download the optional 731 MB LiquidAI model in Models to use on-device replies. When local replies are primary, the **Use [provider] for ⌥R** switch controls manual refresh. If off, Option–R returns to the textbox and refreshes locally even when Details is open. Previewing a cut-off reply with Tab makes no request.
 
@@ -56,7 +52,7 @@ The selected CLI handles **More Details** and follow-ups. For inline replies cho
 
 The CLI can replace the preview only while the editor, draft and conversation still match. If the CLI fails, a verified preview can stay visible. Low Power Mode and high thermal pressure suppress this extra inference. Preparing replies in other chats is a separate option.
 
-**Local context** defaults to recent and relevant messages from the selected history. It keeps the latest incoming post separate and selects up to six earlier messages for context. **Full selected history** uses the available interval up to the app limits and the model’s 32,768-token window. The newest text takes priority when space runs out. Very long histories can take over a minute.
+**Local context** defaults to **Recent messages**. It keeps the latest incoming post separate and selects up to six earlier messages for context. **Selected history** uses the available interval up to the app limits and the model’s 32,768-token window. The newest text takes priority when space runs out. Very long histories can take over a minute.
 
 **Codex inline speed** is saved separately for each Codex model. Standard is the default. Fast and Ultrafast can use more of your plan allowance. Ultrafast appears only for models that advertise it. More Details and follow-up questions use Standard. Autospeak checks the completed Codex reply and the current chat before displaying it, while the CLI finishes shutting down.
 
@@ -65,7 +61,7 @@ Recent CLI versions with noninteractive input and the required flags are needed.
 ## Suggestions and privacy
 
 - **Instant suggestions** is on by default. Common greetings, thanks, invitations and familiar endings can appear without running a model. For a Discord GIF in an English conversation, Autospeak can suggest asking where it came from. Other messages and custom styles use the selected model. The counters distinguish instant or cached results, on-device inference and CLI requests.
-- **Match my messages** uses up to 40 recent outgoing messages within the active chat’s time and character limits. It adjusts phrasing, capitalization, length, punctuation and abbreviations. A repeated emoji can follow the same expression. Local completions use a restricted vocabulary for repeated endings. The model gets a short style summary. Recognized outgoing messages stay out of the reply transcript even when this setting is off.
+- **Match my writing style** uses up to 40 recent outgoing messages within the active chat’s time and character limits. It adjusts phrasing, capitalization, length, punctuation and abbreviations. A repeated emoji can follow the same expression. Local completions use a restricted vocabulary for repeated endings. The model gets a short style summary. Recognized outgoing messages stay out of the reply transcript even when this setting is off.
 - **Continue While Typing** is off by default. Turn it on in Settings or the menu bar to complete a single-line draft at the end of the text. After a pause, the model can receive the draft and the active chat. Matching prefixes and common phrases can complete locally, even partway through a new sentence. Tab adds only the ending. Moving the caret into the text or selecting text suspends completion.
 - **Suggest automatically** controls background requests. For on-device inference, the empty textbox pause defaults to zero and the typing pause to 0.15 seconds. The CLI keeps its own typing pause and minimum request interval. With Instant suggestions on, the CLI waits 0.15 seconds by default on a directly identified empty textbox. More Details and manual refresh can bypass the automatic interval. Request counts include cancelled and failed attempts.
 - **Prepare Recent Replies** in the menu bar or **Prepare recent replies** in Suggestions lets an automatic reply finish when you switch away. The on-device model can also start a delayed reply from messages already read in that chat. No new CLI request starts in the background. The setting is off by default. The **Prepared replies reused** counter shows how often you return to a prepared reply or resume a request.
@@ -74,6 +70,8 @@ Recent CLI versions with noninteractive input and the required flags are needed.
 - Under **Apps & Privacy → Discord nicknames**, add server nicknames in **Other display names** if they differ from the name near User Settings. Autospeak uses exact display names. Two people with the same name can be mistaken for each other. Instagram uses message alignment when available. Messages uses outgoing bubble labels. Screen text and unassigned senders are excluded from the local style profile.
 - **Shortcuts** lists the active key bindings and can render example textboxes without opening real chats.
 - **Setup** shows permissions, Open at login, diagnostics and request counts for this session.
+
+The **⇥ Tab** label shrinks to **⇥** or disappears in narrow textboxes. To include the suggestion in a screenshot, press Command–Shift–4 and drag around the textbox. A single-window screenshot can omit the overlay.
 
 A visible reply has no fixed timer. An edit, a new message, switching chats, lost access or an expired history window can still clear it. If an app briefly reports an empty message list in the same verified editor, Autospeak checks it once more before dropping the reply. If the editor itself loses focus, Autospeak hides the overlay and disables Tab immediately. For up to one second it can restore the reply if the same empty field returns and a fresh read verifies the conversation and messages. These checks do not make a new model request.
 

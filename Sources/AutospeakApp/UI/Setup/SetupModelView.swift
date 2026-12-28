@@ -37,20 +37,20 @@ struct SetupModelView: View {
 
   private var localDescription: String {
     switch session.local {
-    case .missing: "LiquidAI \(LocalModel.name) · 731 MB download"
-    case .ready: "LiquidAI \(LocalModel.name) · Installed"
-    case .unsupported: "Requires the on-device helper in Autospeak.app."
+    case .missing: "\(LocalModel.name) · 731 MB download"
+    case .ready: LocalModel.name
+    case .unsupported: "Reinstall Autospeak to use the local model."
     }
   }
 
   private var providerDescription: String {
     if let found = guide.found {
       let names = ReplyProvider.allCases.filter { found[$0] != nil }.map(\.title)
-      if names.isEmpty { return "Choose an installed command-line tool." }
+      if names.isEmpty { return "No tools found" }
       let remaining = names.count > 3 ? " and \(names.count - 3) more" : ""
       return "Found " + names.prefix(3).joined(separator: ", ") + remaining
     }
-    return "Use Codex, Claude Code or another installed tool."
+    return "Checking for installed tools…"
   }
 
   private func chooseExecutable() {
@@ -94,9 +94,9 @@ struct SetupModelView: View {
             .textFieldStyle(.roundedBorder).labelsHidden()
           }
         }
-        SettingsHint(!guide.cli.valid ? "Enter a valid model ID."
-          : "Sign in to \(provider.title) before use. Chat text goes to this tool and may use your account allowance.")
-          .multilineTextAlignment(.center)
+        if !guide.cli.valid {
+          SettingsHint("Enter a valid model ID.")
+        }
       }
     }
     .padding(.horizontal, 4)
@@ -111,13 +111,10 @@ struct SetupModelView: View {
         SettingsHint(issue)
       }
       choice("Command-line tool", providerDescription, local: false)
-      if guide.local {
-        SettingsHint(guide.found != nil && guide.found?[guide.original.provider] == nil
-                     ? "Inline replies stay on this Mac. For More Details, set up a command-line tool in Settings."
-                     : "Inline replies stay on this Mac. More Details uses \(guide.original.provider.title).")
-          .multilineTextAlignment(.center)
-      } else {
+      if !guide.local {
         cliFields
+      } else if let tools = guide.found, tools[guide.original.provider] == nil {
+        SettingsHint("More Details requires a command-line tool.")
       }
     }
     .task(id: [provider.rawValue, guide.cli.path]) { await guide.detectProviders() }

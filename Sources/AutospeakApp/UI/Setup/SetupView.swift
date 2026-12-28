@@ -4,13 +4,15 @@ import SwiftUI
 
 struct SetupHeading: View {
   let title: String
-  let note: String
+  let note: String?
   var body: some View {
     VStack(spacing: 9) {
       Text(title).font(.system(size: 27, weight: .semibold))
         .accessibilityAddTraits(.isHeader)
-      Text(note).font(.system(size: 14)).foregroundStyle(Color.autospeakSecondary)
-        .lineSpacing(2).frame(maxWidth: 405)
+      if let note {
+        Text(note).font(.system(size: 14)).foregroundStyle(Color.autospeakSecondary)
+          .lineSpacing(2).frame(maxWidth: 405)
+      }
     }
     .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
   }
@@ -79,19 +81,23 @@ struct SetupView: View {
     .padding(.top, 21).padding(.bottom, 6)
   }
 
-  private func heading(_ title: String, _ note: String) -> some View { SetupHeading(title: title, note: note) }
+  private func heading(_ title: String, _ note: String? = nil) -> some View { SetupHeading(title: title, note: note) }
   private func symbol(_ name: String) -> some View { SetupSymbol(name: name) }
 
   private func welcome(compact: Bool) -> some View {
     VStack(spacing: compact ? 12 : 20) {
       AutospeakIcon().frame(width: compact ? 48 : 78, height: compact ? 48 : 78)
-        .shadow(color: Color.autospeak.opacity(0.14), radius: 10, y: 5)
         .accessibilityHidden(true)
-      heading("Set up Autospeak", "Get reply suggestions in Discord, Messages and Instagram. You decide what to send.")
+      heading("Set up Autospeak")
       ReplyExample(sample: $guide.example)
         .font(.system(size: 14))
-      Text(guide.example.accepted ? "This example stays in setup." : "Press Tab to insert the example or ⌥ Tab for another reply.")
-        .foregroundStyle(Color.autospeakSecondary).multilineTextAlignment(.center)
+      HStack(spacing: 18) {
+        HStack(spacing: 6) { KeyLabel(key: "Tab"); Text("Insert") }
+        HStack(spacing: 6) { KeyLabel(key: "⌥ Tab").accessibilityLabel("Option Tab"); Text("Next reply") }
+      }
+      .font(.callout).foregroundStyle(Color.autospeakSecondary)
+      .opacity(guide.example.accepted ? 0 : 1)
+      .accessibilityHidden(guide.example.accepted)
     }
   }
 
@@ -110,9 +116,9 @@ struct SetupView: View {
     let requested = guide.opensSettings(for: permission)
     return VStack(spacing: compact ? 12 : 19) {
       if !compact { symbol(screen ? "macwindow" : "cursorarrow.click.2") }
-      heading(screen ? "Allow screen access" : (permission.name == "Accessibility" ? "Allow Accessibility" : "Allow device control"),
-              screen ? "Autospeak reads the open chat and matches suggestions to its textbox. It doesn’t capture audio."
-              : "Autospeak uses Accessibility to find the textbox, handle shortcuts and insert replies you accept.")
+      heading(screen ? "Screen access" : (permission.name == "Accessibility" ? "Accessibility" : "Device control"),
+              screen ? "Autospeak reads the active chat window. It doesn’t record audio."
+              : "Autospeak finds the message field and inserts replies when you press Tab.")
       VStack(alignment: .leading, spacing: 14) {
         HStack(alignment: .top, spacing: 11) {
           Image(systemName: "gearshape.fill").foregroundStyle(Color.autospeakSecondary)
@@ -126,9 +132,9 @@ struct SetupView: View {
         HStack(spacing: 13) {
           dragIcon
           VStack(alignment: .leading, spacing: 4) {
-            Text("Turn on Autospeak in this list.").fontWeight(.medium)
+            Text("Enable Autospeak").fontWeight(.medium)
             if let url = guide.appURL {
-              SettingsHint("If it’s missing, drag this icon into the list.")
+              SettingsHint("If Autospeak isn’t listed, drag this icon into the list.")
               Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                 .buttonStyle(.link).font(.callout)
             }
@@ -148,7 +154,7 @@ struct SetupView: View {
             SettingsHint("Open System Settings → Privacy & Security → \(permission.name).")
           } else if guide.needsRestart {
             SettingsHint(guide.restartFailed ? "Quit Autospeak from the menu bar and open it again."
-                         : "Already on? Reopen Autospeak to finish.")
+                         : "If access is already on, quit and reopen Autospeak.")
           }
           HStack(spacing: 14) {
             Button("Check Again") { guide.recheck() }
@@ -159,9 +165,6 @@ struct SetupView: View {
           .buttonStyle(.link)
         }
         .multilineTextAlignment(.center)
-      } else if screen {
-        SettingsHint("If macOS asks you to quit and reopen, setup will resume.")
-          .multilineTextAlignment(.center)
       }
     }
   }
@@ -172,29 +175,25 @@ struct SetupView: View {
     }))
   }
 
-  private var summary: String {
+  private var summary: String? {
     let config = guide.proposal
     if guide.apps.isEmpty { return "Choose at least one app." }
     if config.usesLocalModel {
-      if guide.found != nil && guide.found?[config.provider] == nil {
-        return "Inline replies run on this Mac. More Details requires a command-line tool."
-      }
+      if let tools = guide.found, tools[config.provider] == nil { return nil }
       let features = config.refreshesOnDevice ? "More Details sends" : "⌥R and More Details send"
-      return "Inline replies run on this Mac. \(features) chat text to \(config.provider.title)."
+      return "\(features) chat text to \(config.provider.title)."
     }
-    let when = guide.automatic ? "for automatic replies" : "when you request a reply"
-    return "\(config.provider.title) receives chat text \(when) and may use your account allowance."
+    let when = guide.automatic ? "automatically" : "on request"
+    return "Autospeak sends chat text to \(config.provider.title) \(when). Requests may count toward your plan."
   }
 
   private func apps(compact: Bool) -> some View {
     VStack(spacing: compact ? 9 : 15) {
       if !compact || guide.purpose == .repair { symbol("text.bubble") }
       if guide.purpose == .repair {
-        heading("Access restored", guide.original.isEnabled
-                ? "Focus a chat textbox to see suggestions. Use the speech bubble in the menu bar to change settings."
-                : "Autospeak is paused. Use the speech bubble in the menu bar to enable it.")
+        heading("Access restored", guide.original.isEnabled ? nil : "Autospeak is paused. Enable it from the menu bar.")
       } else {
-        heading("Choose apps", "Pause or change settings from the menu bar.")
+        heading("Choose apps")
         SettingsCard {
           app("Discord", .discord)
           Divider()
@@ -206,17 +205,19 @@ struct SetupView: View {
             app("Other allowed chat websites", .genericBrowserChat)
           }
           Divider()
-          SettingSwitch("Suggest automatically", guide.automatic ? nil : "Press ⌥R to request a reply.", value: $guide.automatic)
+          SettingSwitch("Suggest automatically", guide.automatic ? nil : "Press ⌥R for a suggestion.", value: $guide.automatic)
         }
-        Text(summary).foregroundStyle(Color.autospeakSecondary).multilineTextAlignment(.center)
-          .fixedSize(horizontal: false, vertical: true)
+        if let summary {
+          Text(summary).foregroundStyle(Color.autospeakSecondary).multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
     }
   }
 
   private var actionName: String {
     switch guide.stage {
-    case .welcome: return "Get Started"
+    case .welcome: return "Continue"
     case .model:
       if guide.local, session.local == .missing, session.downloadTask == nil {
         return session.downloadIssue != nil ? "Retry Download" : "Download 731 MB"
@@ -272,7 +273,7 @@ struct SetupView: View {
     case .model:
       VStack(spacing: compact ? 12 : 18) {
         if !compact { symbol("cpu") }
-        heading("Choose a reply model", "You can change this in Settings → Models.")
+        heading("Choose a reply model")
         SetupModelView(guide: guide, session: session)
       }
     case .apps: apps(compact: compact)
@@ -341,16 +342,21 @@ struct FirstRunTip: View {
     VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 9) {
         AutospeakIcon().frame(width: 32, height: 32).accessibilityHidden(true)
-        Text("Autospeak is on").font(.system(size: 15, weight: .semibold))
+        Text("Chat shortcuts").font(.system(size: 15, weight: .semibold))
         Spacer()
         Button(action: close) {
           Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).font(.system(size: 16))
         }
         .buttonStyle(.plain).accessibilityLabel("Close")
       }
-      Text(automatic ? "Focus a chat textbox to see a suggestion. Press Tab to insert it or Esc to dismiss it."
-                     : "Focus a chat textbox and press ⌥R to request a reply. Press Tab to insert it.")
-        .fixedSize(horizontal: false, vertical: true)
+      Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+        if !automatic {
+          GridRow { KeyLabel(key: "⌥ R").accessibilityLabel("Option R"); Text("Request a reply") }
+        }
+        GridRow { KeyLabel(key: "Tab"); Text("Insert") }
+        GridRow { KeyLabel(key: "⌥ Tab").accessibilityLabel("Option Tab"); Text("Next reply") }
+        GridRow { KeyLabel(key: "Esc"); Text("Dismiss") }
+      }
       HStack {
         Button("Settings…", action: settings)
         Spacer()

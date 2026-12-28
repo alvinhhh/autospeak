@@ -23,8 +23,8 @@ enum CLIError: Error, LocalizedError, Equatable {
         case .chooseModel(let p): "Enter a valid \(p.title) model ID in Models."
         case .failed(let p): "\(p.title) couldn’t generate a reply. Check the model and sign-in."
         case .missingModel: "Install the model in Ollama or select an installed model."
-        case .invalid: "The model didn’t return a usable reply. Try another model."
-        case .timedOut: "The model took too long to respond. Refresh to try again."
+        case .invalid: "No usable reply. Try another model."
+        case .timedOut: "Request timed out. Select Refresh to retry."
         }
     }
 }

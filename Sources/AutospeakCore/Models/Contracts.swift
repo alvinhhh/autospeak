@@ -416,10 +416,10 @@ public enum ReplyPersonaStyle: String, Codable, CaseIterable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .casualLowercase: return "Casual (lowercase, natural)"
-        case .naturalFriendly: return "Friendly & Natural"
-        case .conciseDirect: return "Short & Direct"
-        case .custom: return "Custom Style"
+        case .casualLowercase: return "Casual, lowercase"
+        case .naturalFriendly: return "Friendly"
+        case .conciseDirect: return "Concise"
+        case .custom: return "Custom"
         }
     }
 

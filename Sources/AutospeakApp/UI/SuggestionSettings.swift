@@ -12,9 +12,8 @@ struct ReplyExample: View {
           .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
         Spacer()
         if sample.accepted {
-          Label("Inserted", systemImage: "checkmark.circle.fill").font(.callout).foregroundStyle(Color.autospeak)
-        } else {
-          Text("Example").font(.callout).foregroundStyle(Color.autospeakSecondary)
+          Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.autospeak)
+            .accessibilityLabel("Reply inserted")
         }
       }
       HStack(spacing: 8) {
@@ -29,7 +28,7 @@ struct ReplyExample: View {
           Button { sample.accept() } label: {
             KeyLabel(key: "⇥ Tab")
           }
-          .accessibilityLabel("Accept example reply").help("Accept example reply")
+          .accessibilityLabel("Insert reply").help("Insert reply")
           .buttonStyle(.plain)
         }
         Spacer()
@@ -40,8 +39,8 @@ struct ReplyExample: View {
             .font(.system(size: 16))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(sample.accepted ? "Reset preview" : "Next example reply")
-        .help(sample.accepted ? "Reset preview" : "Next example reply")
+        .accessibilityLabel(sample.accepted ? "Reset preview" : "Next reply")
+        .help(sample.accepted ? "Reset preview" : "Next reply")
       }
       .padding(.horizontal, 13).frame(height: 41)
       .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 13))
@@ -86,19 +85,19 @@ struct SuggestionSettings: View {
   var body: some View {
     ReplyExample(sample: $sample)
     SettingsCard {
-      SettingSwitch("Suggest automatically", automatic ? nil : "Press ⌥R in a chat to request a suggestion.",
+      SettingSwitch("Suggest automatically", automatic ? nil : "Press ⌥R for a suggestion.",
                     value: $c.config.conversation.automaticSuggestions)
       Divider()
-      SettingSwitch("Continue while typing", "The model can read a single-line draft. Tab adds only the ending.",
+      SettingSwitch("Continue while typing", "The model receives single-line drafts.",
                     value: $c.config.conversation.continueWhileTyping)
       if automatic {
         Divider()
         SettingSwitch("Instant suggestions",
-                      custom ? "Custom style always uses the model." : "Suggest common replies and endings without a model request.",
+                      custom ? "Custom styles require a model." : "Suggest common replies and endings without running a model.",
                       value: $c.config.conversation.instantSuggestions).disabled(custom)
       }
     }
-    SettingsCard("Writing style") {
+    SettingsCard {
       SettingRow("Reply style") {
         Picker("Reply style", selection: $c.config.personaStyle) {
           ForEach(ReplyPersonaStyle.allCases, id: \.self) { style in
@@ -109,32 +108,32 @@ struct SuggestionSettings: View {
       if custom {
         TextField("Style instructions", text: $c.config.customStylePrompt, axis: .vertical)
           .lineLimit(2...4).textFieldStyle(.roundedBorder).accessibilityLabel("Style instructions")
-        SettingsHint("Saved on this Mac and included in model requests.").padding(.vertical, 10)
+        SettingsHint("Included in model requests.").padding(.vertical, 10)
       }
       Divider()
-      SettingSwitch("Match my messages", "Use your messages for style. After you send, replies wait for someone else to post.",
+      SettingSwitch("Match my writing style",
                     value: $c.config.conversation.matchMyStyle)
     }
     if automatic {
       SettingsCard {
         SettingSwitch("Prepare recent replies", c.config.usesLocalModel
-                      ? "When you leave a chat, prepare a reply on this Mac. Keep up to eight chats in memory for five minutes."
-                      : "Let pending \(c.config.provider.title) replies finish after switching apps. Keep up to eight chats in memory for five minutes.",
+                      ? "Prepare replies on this Mac after you leave a chat. Keep up to eight for five minutes."
+                      : "Let \(c.config.provider.title) finish pending replies when you switch apps. Keep up to eight for five minutes.",
                       value: $c.config.conversation.prepareRecentReplies)
         Divider()
         DisclosureGroup("Timing", isExpanded: $timing) {
           VStack(alignment: .leading, spacing: 0) {
             if c.config.usesLocalModel {
-              DelayRow("Empty textbox pause", $c.config.conversation.localEmptyDelay, [0] + pauses)
-              DelayRow("Typing pause", $c.config.conversation.localTypingDelay, pauses)
+              DelayRow("Delay before suggesting", $c.config.conversation.localEmptyDelay, [0] + pauses)
+              DelayRow("Delay after typing", $c.config.conversation.localTypingDelay, pauses)
             } else {
               if c.config.conversation.instantSuggestions && !custom {
-                DelayRow("Empty textbox pause", $c.config.conversation.emptyEditorDelay, [0] + pauses)
-                DelayRow("Typing pause", $c.config.debounceSeconds, pauses)
+                DelayRow("Delay before suggesting", $c.config.conversation.emptyEditorDelay, [0] + pauses)
+                DelayRow("Delay after typing", $c.config.debounceSeconds, pauses)
               } else {
-                DelayRow("Pause before requests", $c.config.debounceSeconds, pauses)
+                DelayRow("Delay before requesting", $c.config.debounceSeconds, pauses)
               }
-              DelayRow("Minimum time between CLI requests", $c.config.minimumRequestIntervalSeconds, [2, 3, 5, 10, 15, 30, 60, 120])
+              DelayRow("Minimum request interval", $c.config.minimumRequestIntervalSeconds, [2, 3, 5, 10, 15, 30, 60, 120])
             }
           }
         }.padding(.vertical, 13)
@@ -162,13 +161,13 @@ struct HistorySettings: View {
   }
 
   private var imageNote: String {
-    if c.config.provider != .codex { return "Image requests require Codex. \(c.config.provider.title) receives text only." }
-    if c.config.conversation.historyMinutes != 0 { return "Select Visible only to allow images in Details." }
-    return "Only identified incoming areas are included. Text recognition can miss sensitive details."
+    if c.config.provider != .codex { return "\(c.config.provider.title) supports text only in Autospeak." }
+    if c.config.conversation.historyMinutes != 0 { return "Set Message history to “Visible only” to include images." }
+    return "Codex receives the image. It may contain sensitive details."
   }
 
   var body: some View {
-    SettingsCard("Conversation context") {
+    SettingsCard {
       SettingRow("Message history") {
         Picker("Message history", selection: windowChoice) {
           ForEach(windows.indices, id: \.self) { i in Text(names[i]).tag(windows[i]) }
@@ -200,18 +199,18 @@ struct HistorySettings: View {
       DelayRow("Check for changes", $c.config.conversation.refreshSeconds, [0.75, 1.5, 3, 5, 10, 30])
       if c.config.conversation.historyMinutes > 0 {
         Divider()
-        SettingSwitch("Include visible messages without timestamps", "Use the time Autospeak first saw each message.",
+        SettingSwitch("Include visible messages without timestamps", "Use the time each message first appeared.",
                       value: $c.config.conversation.includeUndatedVisible)
       }
     }
-    SettingsHint("Autospeak can read up to 512 loaded rows in the active chat, newest first. Apps may load only part of a thread.")
+    SettingsHint("Up to 512 messages loaded by the chat app.")
     SettingsCard("More Details") {
       SettingSwitch("Include an image of incoming messages", imageNote, value: Binding(
         get: { c.config.includesDetailsImage }, set: { c.config.attachScreenshotForDetails = $0 }
       )).disabled(c.config.provider != .codex || c.config.conversation.historyMinutes != 0)
     }
     SettingsCard("Memory") {
-      SettingRow("Clear chat data", "Remove active chat context and cached replies from Autospeak. Requests already sent can’t be recalled.") {
+      SettingRow("Chat history and cached replies", "Clears local copies only. Providers may keep past requests.") {
         Button("Clear Memory", action: session.clear)
       }
     }

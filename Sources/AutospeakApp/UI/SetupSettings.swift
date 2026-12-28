@@ -43,19 +43,19 @@ struct SetupSettings: View {
   }
 
   private var issue: String? {
-    if c.config.usesLocalModel, session.local != .ready { return "The on-device model is unavailable." }
+    if c.config.usesLocalModel, session.local != .ready { return "Local model unavailable." }
     if executableFound == false {
-      return c.config.usesLocalModel ? "Choose a CLI for More Details." : "Choose an installed CLI or download the on-device model."
+      return c.config.usesLocalModel ? "Choose a command-line tool for More Details." : "Select an installed tool or download the local model."
     }
     return nil
   }
 
   var body: some View {
     SettingsCard("Mac permissions") {
-      permission(.screen, note: "Read the chat and match its textbox. Autospeak doesn’t capture audio.",
+      permission(.screen, note: "Read the active chat window without recording audio.",
                  request: session.requestRecording)
       Divider()
-      permission(.accessibility, note: "Identify the textbox and insert replies you accept.",
+      permission(.accessibility, note: "Find the message field and insert replies.",
                  request: session.requestAccessibility)
       Divider()
       SettingRow("Setup assistant") {
@@ -63,7 +63,7 @@ struct SetupSettings: View {
       }
     }
     if !ready {
-      SettingsHint("Enable Autospeak in both lists. If macOS asks you to quit and reopen the app, do so to finish setup.")
+      SettingsHint("If macOS requests a restart, quit and reopen Autospeak.")
     }
     SettingsCard("Reply model") {
       SettingRow(activeModel, issue) {
@@ -73,7 +73,7 @@ struct SetupSettings: View {
         Divider()
         SettingsHint(c.config.usesLocalModel
                      ? "More Details sends chat text to \(c.config.provider.title)."
-                     : "Automatic replies can send chat text to \(c.config.provider.title) and use your account allowance.")
+                     : "Suggestions send chat text to \(c.config.provider.title) and may count toward your plan.")
           .padding(.vertical, 12)
       }
     }
@@ -110,7 +110,7 @@ struct SetupSettings: View {
     }
     if c.config.isEnabled && ready {
       SettingsCard("This session") {
-        LabeledContent("CLI requests", value: c.requestCount.formatted()).padding(.vertical, 10)
+        LabeledContent("Command-line requests", value: c.requestCount.formatted()).padding(.vertical, 10)
         Divider()
         LabeledContent("On-device requests", value: c.localModelRequestCount.formatted()).padding(.vertical, 10)
         Divider()
@@ -140,25 +140,25 @@ struct ShortcutSettings: View {
   }
 
   var body: some View {
-    SettingsCard("In the chat textbox") {
-      shortcut("⇥ Tab", "Tab", "Accept the suggestion", "Cut-off replies open in Details for review.")
+    SettingsCard("In chat") {
+      shortcut("⇥ Tab", "Tab", "Insert suggestion", "Long replies open in More Details first.")
       Divider()
       shortcut("⌥ ⇥", "Option Tab", "Next suggestion")
       Divider()
-      shortcut("esc", "Escape", "Dismiss the suggestion")
+      shortcut("esc", "Escape", "Dismiss suggestion")
       Divider()
       shortcut("⌥ R", "Option R", "Refresh with \(refresh)")
       Divider()
       shortcut("⌥ D", "Option D", "Open or close More Details", "Uses \(c.config.provider.title) for alternatives and questions.")
     }
-    SettingsCard("With Details open") {
-      shortcut("1 – 5", "Numbers 1 through 5", "Insert a numbered reply", "Focus the chat textbox first. Autospeak never presses Send.")
+    SettingsCard("With More Details open") {
+      shortcut("1 – 5", "Numbers 1 through 5", "Insert a numbered reply", "Focus the message field first.")
       Divider()
-      SettingsHint("In Discord and Instagram, click a reply to preview it. In Messages, click to insert.")
+      SettingsHint("Clicking a reply inserts it in Messages and previews it in Discord and Instagram.")
         .padding(.vertical, 12)
     }
     SettingsCard {
-      SettingRow("Visual examples", "Render sample textboxes for Discord, Messages and Instagram.") {
+      SettingRow("Discord, Messages and Instagram") {
         Button("Show Examples", action: session.demo)
       }
     }
@@ -212,9 +212,9 @@ struct PrivacySettings: View {
       SettingsCard("Discord nicknames") {
         TextField("Other display names", text: list($discordNames, current: c.config.conversation.discordDisplayNames) {
           c.config.conversation.discordDisplayNames = $0
-        }, prompt: Text("Other display names, separated by commas"))
+        }, prompt: Text("Other display names"))
         .textFieldStyle(.roundedBorder).accessibilityLabel("Other Discord display names").padding(.vertical, 12)
-        SettingsHint("Autospeak checks the name beside User Settings. Add up to 20 server nicknames. Identical names may be mistaken for yours.")
+        SettingsHint("Enter up to 20 names, separated by commas. Autospeak treats matches as your messages.")
           .padding(.bottom, 12)
       }
     }
@@ -223,7 +223,7 @@ struct PrivacySettings: View {
         c.config.excludedTitleKeywords = $0
       }, axis: .vertical)
       .lineLimit(2...6).textFieldStyle(.roundedBorder).accessibilityLabel("Excluded titles and URLs").padding(.vertical, 12)
-      SettingsHint("Separate keywords with commas. Private window detection depends on browser labels.")
+      SettingsHint("Separate keywords with commas. Some browsers don’t identify private windows.")
         .padding(.bottom, 12)
     }
   }

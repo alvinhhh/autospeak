@@ -184,9 +184,9 @@ enum LocalModelFailure: Error, LocalizedError {
     case unavailable, inference, timeout
     var errorDescription: String? {
         switch self {
-        case .unavailable: "On-device model unavailable. Check Models in Settings."
-        case .inference: "Couldn’t run the on-device model. Check the model in Settings."
-        case .timeout: "On-device reply timed out. Try a shorter history."
+        case .unavailable: "Local model unavailable. Open Settings → Models."
+        case .inference: "Local model failed. Select Verify in Settings → Models."
+        case .timeout: "Local reply timed out. Try a shorter message history."
         }
     }
 }
