@@ -1,12 +1,12 @@
-# <img src="assets/icon.png" width="36" height="36" align="top" alt=""> Autospeak
+# <img src="https://cdn.jsdelivr.net/gh/alvinhhh/autospeak@c9fcd6feebd410a01e9e338f7ede137a53b55fd9/assets/icon.png" width="36" height="36" align="top" alt=""> Autospeak
 
 [**Download for Mac**](https://github.com/alvinhhh/autospeak/releases/download/v0.7.0/Autospeak-0.7.0-universal.dmg) · [v0.7.0](https://github.com/alvinhhh/autospeak/releases/tag/v0.7.0) · macOS 14+ · Apple silicon and Intel
 
 Autospeak suggests replies and [completes drafts](docs/guide.md#writing-and-timing) in Discord, Messages, and Instagram Direct (web).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/reply-dark.png">
-  <img src="assets/screenshots/reply-light.png" width="448" alt="Autospeak suggests “yeah, what time?” in response to “Coffee tomorrow?”">
+  <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/alvinhhh/autospeak@c9fcd6feebd410a01e9e338f7ede137a53b55fd9/assets/screenshots/reply-dark.png">
+  <img src="https://cdn.jsdelivr.net/gh/alvinhhh/autospeak@c9fcd6feebd410a01e9e338f7ede137a53b55fd9/assets/screenshots/reply-light.png" width="448" alt="Autospeak suggests “yeah, what time?” in response to “Coffee tomorrow?”">
 </picture>
 
 <kbd>Tab</kbd> inserts the suggestion as a draft. <kbd>⌥ Tab</kbd> shows another reply. <kbd>Esc</kbd> dismisses it.
@@ -22,8 +22,8 @@ Autospeak suggests replies and [completes drafts](docs/guide.md#writing-and-timi
 Choose **On this Mac** for local replies (731 MB download) or connect a [command-line tool](docs/guide.md#command-line-tools) such as Codex, Claude Code, or Ollama.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/models-dark.png">
-  <img src="assets/screenshots/models-light.png" width="448" alt="Model picker with On this Mac selected and Codex and Claude Code available.">
+  <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/alvinhhh/autospeak@c9fcd6feebd410a01e9e338f7ede137a53b55fd9/assets/screenshots/models-dark.png">
+  <img src="https://cdn.jsdelivr.net/gh/alvinhhh/autospeak@c9fcd6feebd410a01e9e338f7ede137a53b55fd9/assets/screenshots/models-light.png" width="448" alt="Model picker with On this Mac selected and Codex and Claude Code available.">
 </picture>
 
 <kbd>⌥ D</kbd> opens [More Details](docs/guide.md#more-details) for alternatives and follow-up questions. This requires a command-line tool even when inline replies run locally.

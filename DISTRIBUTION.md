@@ -59,6 +59,10 @@ The separate `--simulate-live` mode reads the active chat and uses canned replie
 
 See [Performance checks](Benchmarks/README.md) for the offline workloads, local model timings, and idle measurements.
 
+## Update screenshots
+
+The [README](README.md) and [guide](docs/guide.md) use jsDelivr links pinned to the Git commit containing the images. After pushing new PNGs, update the commit in the affected `src` and `srcset` URLs. Check both themes on GitHub and follow the setup link from the release page.
+
 ## Set up Apple signing once
 
 1. Use an Apple Developer Program team. Have the Account Holder create a [Developer ID Application certificate](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/). Install it with its private key in the signing Mac’s Keychain. Apple Development and Developer ID Installer certificates cannot sign this release.

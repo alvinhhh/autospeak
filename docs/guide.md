@@ -22,8 +22,8 @@ Click the message field. Autospeak suggests a reply to the last message it can i
 Press **Option–D** for more replies. Use the question field to ask what a term means or suggest a different day for coffee. The selected [command-line tool](#command-line-tools) handles these requests, even when inline replies run locally.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/details-dark.png">
-  <img src="../assets/screenshots/details-light.png" width="402" alt="More Details shows five replies to “Coffee tomorrow?” and a field for a follow-up question.">
+  <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/alvinhhh/autospeak@c9fcd6feebd410a01e9e338f7ede137a53b55fd9/assets/screenshots/details-dark.png">
+  <img src="https://cdn.jsdelivr.net/gh/alvinhhh/autospeak@c9fcd6feebd410a01e9e338f7ede137a53b55fd9/assets/screenshots/details-light.png" width="402" alt="More Details shows five replies to “Coffee tomorrow?” and a field for a follow-up question.">
 </picture>
 
 Clicking a reply previews it in Discord and Instagram and inserts it in Messages. To insert a long reply, read it in the panel and press its number in the message field. Previewing a clipped suggestion with **Tab** makes no new request.
