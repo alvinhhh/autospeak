@@ -2,7 +2,7 @@ import AppKit
 import AutospeakCore
 import Combine
 
-enum MacPermission: String, CaseIterable {
+enum MacPermission: String, CaseIterable, Sendable {
   case screen = "Privacy_ScreenCapture"
   case accessibility = "Privacy_Accessibility"
 
@@ -25,6 +25,15 @@ enum MacPermission: String, CaseIterable {
     case .accessibility:
       if #available(macOS 27, *) { "Allow Device Control" }
       else { "Allow Accessibility" }
+    }
+  }
+
+  var title: String {
+    switch self {
+    case .screen: "Screen access"
+    case .accessibility:
+      if #available(macOS 27, *) { "Device control" }
+      else { "Accessibility" }
     }
   }
 
@@ -105,6 +114,7 @@ struct SetupLaunch {
   /// macOS shows its own prompt once. Later requests need System Settings.
   let asked: Set<MacPermission>
   let onRequest: (MacPermission) -> Void
+  let onShowDragGuide: (MacPermission, URL) -> Void
   /// The next step is ready while System Settings may still cover this window.
   let onGranted: () -> Void
 
@@ -120,7 +130,10 @@ struct SetupLaunch {
   @Published private(set) var openFailed = false
   @Published private(set) var restarting = false
   @Published private(set) var restartFailed = false
+  @Published private(set) var resetting = false
+  @Published private(set) var resetFailed = false
   private let relaunch: ((URL) async -> Bool)?
+  private let resetPermission: ((MacPermission) async -> Bool)?
   private var completed = false
   private var lookupVersion = 0
   private var choseProvider = false
@@ -133,6 +146,8 @@ struct SetupLaunch {
        resolve: @escaping @Sendable (ReplyProvider, String?) -> URL? = { $0.executable(custom: $1) },
        openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
        relaunch: ((URL) async -> Bool)? = nil,
+       resetPermission: ((MacPermission) async -> Bool)? = nil,
+       onShowDragGuide: @escaping (MacPermission, URL) -> Void = { _, _ in },
        onRequest: @escaping (MacPermission) -> Void = { _ in }, onGranted: @escaping () -> Void = {},
        onStart: @escaping () -> Void = {}, onRecheck: @escaping () -> Void = {},
        onFinish: @escaping (AutospeakConfig) -> Void = { _ in }, onClose: @escaping () -> Void = {}) {
@@ -144,6 +159,8 @@ struct SetupLaunch {
     self.openURL = openURL
     self.asked = asked
     self.relaunch = relaunch
+    self.resetPermission = resetPermission
+    self.onShowDragGuide = onShowDragGuide
     self.onRequest = onRequest
     self.onGranted = onGranted
     self.onStart = onStart
@@ -163,7 +180,7 @@ struct SetupLaunch {
   }
 
   var canContinue: Bool {
-    guard !completed else { return false }
+    guard !completed, !recovering else { return false }
     if stage == .welcome || stage.permission != nil { return true }
     guard session.access.ready else { return false }
     if purpose == .repair { return true }
@@ -257,6 +274,7 @@ struct SetupLaunch {
     } else { return }
     needsRestart = false
     restartFailed = false
+    resetFailed = false
     openFailed = false
     if granted { onGranted() }
   }
@@ -266,10 +284,30 @@ struct SetupLaunch {
   }
 
   var canRestart: Bool { relaunch != nil && appURL != nil }
+  var canReset: Bool { canRestart && resetPermission != nil && needsRestart && stage.permission != nil }
+  var recovering: Bool { restarting || resetting }
+
+  /// The confirmation belongs to one step. A grant can arrive while the alert is up.
+  func resetAndRestart(_ permission: MacPermission) {
+    guard !completed, !recovering, canReset, stage.permission == permission, let resetPermission else { return }
+    onRecheck()
+    guard stage.permission == permission, !permission.granted(in: session.access) else { return }
+    resetting = true
+    resetFailed = false
+    restartFailed = false
+    Task {
+      let cleared = await resetPermission(permission)
+      resetting = false
+      guard !completed, stage.permission == permission else { return }
+      guard cleared else { resetFailed = true; return }
+      requested.remove(permission)
+      restart()
+    }
+  }
 
   /// Some grants reach only a new process. Reopen this same app on request.
   func restart() {
-    guard let relaunch, let appURL, needsRestart, !restarting, !completed else { return }
+    guard let relaunch, let appURL, needsRestart, !recovering, !completed else { return }
     restarting = true
     restartFailed = false
     Task {
@@ -280,20 +318,25 @@ struct SetupLaunch {
   }
 
   func recheck() {
+    guard !completed, !recovering else { return }
     let last = stage
     onRecheck()
     if last == stage, stage.permission != nil { needsRestart = true }
   }
 
   func back() {
-    guard !completed, purpose != .repair else { return }
+    guard !completed, !recovering, purpose != .repair else { return }
     if stage == .apps { stage = .model }
     else { stage = .welcome }
     restore = .model
+    needsRestart = false
+    restartFailed = false
+    resetFailed = false
+    openFailed = false
   }
 
   func advance() {
-    guard !completed else { return }
+    guard !completed, !recovering else { return }
     if stage == .welcome {
       if purpose == .firstRun { onStart() }
       stage = session.access.missing.map(Stage.init) ?? .model
@@ -321,7 +364,9 @@ struct SetupLaunch {
         onRequest(permission)
         if permission == .screen { session.requestRecording() } else { session.requestAccessibility() }
       }
+      guard stage.permission == permission else { return }
       if !first || asked.contains(permission) { openFailed = !openURL(permission.settingsURL) }
+      if !openFailed, let appURL { onShowDragGuide(permission, appURL) }
       return
     }
     if stage == .model {

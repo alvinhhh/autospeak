@@ -65,13 +65,15 @@ enum LocalAvailability {
 
   let requestAccessibility: () -> Void
   let requestRecording: () -> Void
+  let showPermissionGuide: (MacPermission) -> Void
   let demo: () -> Void
   let clear: () -> Void
   let setup: () -> Void
 
   init(config: AutospeakConfig, page: SettingsPage, access: SystemAccess, local: LocalAvailability,
        models: [CodexModel]?, requestAccessibility: @escaping () -> Void = {},
-       requestRecording: @escaping () -> Void = {}, demo: @escaping () -> Void = {},
+       requestRecording: @escaping () -> Void = {}, showPermissionGuide: @escaping (MacPermission) -> Void = { _ in },
+       demo: @escaping () -> Void = {},
        clear: @escaping () -> Void = {}, setup: @escaping () -> Void = {}) {
     self.page = page
     self.access = access
@@ -81,6 +83,7 @@ enum LocalAvailability {
     selection = CLISelection(config, models: models ?? [])
     self.requestAccessibility = requestAccessibility
     self.requestRecording = requestRecording
+    self.showPermissionGuide = showPermissionGuide
     self.demo = demo
     self.clear = clear
     self.setup = setup

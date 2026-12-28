@@ -30,7 +30,9 @@ struct SetupSettings: View {
       } else {
         Button("Open Settings") {
           request()
-          NSWorkspace.shared.open(permission.settingsURL)
+          if NSWorkspace.shared.open(permission.settingsURL) {
+            session.showPermissionGuide(permission)
+          }
         }
         .accessibilityLabel("Open \(permission.name) settings")
       }
@@ -63,7 +65,7 @@ struct SetupSettings: View {
       }
     }
     if !ready {
-      SettingsHint("If macOS requests a restart, quit and reopen Autospeak.")
+      SettingsHint("If the switch is already on, run setup to check or reset access.")
     }
     SettingsCard("Reply model") {
       SettingRow(activeModel, issue) {

@@ -9,6 +9,8 @@ To stop Autospeak from reading the active chat, choose **Pause Autospeak** in th
 | Screen & System Audio Recording | Read text from the active window and match suggestions to the message field. Autospeak doesn’t record audio. |
 | Accessibility, called Device Control and Data Access on macOS 27 | Identify the active conversation, locate the message field, and insert accepted text. |
 
+The drag guide uses the position of the System Settings window and its title when available. It doesn’t take a screenshot or read the list of apps. If a switch is on and setup still asks for access, see [Repairing permissions](guide.md#setup-still-asks-for-permission).
+
 ## Message history
 
 Autospeak reads messages the active chat has already loaded, including messages above the visible part of the window. It doesn’t scroll, open other conversations, query private app databases, or fetch older messages from a server.

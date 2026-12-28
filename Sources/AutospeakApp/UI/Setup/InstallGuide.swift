@@ -97,7 +97,7 @@ enum InstalledCopy: Equatable {
 
 /// Finder makes every change. This only shows both locations and follows along.
 @MainActor final class InstallGuide: ObservableObject {
-  static let identifier = "com.alvin.autospeak"
+  nonisolated static let identifier = "com.alvin.autospeak"
   static let folders = [URL(filePath: "/Applications", directoryHint: .isDirectory),
                         URL.homeDirectory.appending(path: "Applications", directoryHint: .isDirectory)]
 

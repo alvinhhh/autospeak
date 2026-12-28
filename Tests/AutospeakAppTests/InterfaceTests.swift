@@ -126,7 +126,8 @@ final class InterfaceTests: XCTestCase {
         let guide = SetupGuide(config: initial, session: permissions, purpose: .firstRun,
             appURL: URL(filePath: "/Applications/Autospeak.app"),
             resolve: { provider, _ in [.codex, .claude].contains(provider) ? URL(filePath: "/fixture/" + provider.command) : nil },
-            openURL: { _ in false }, relaunch: { _ in XCTFail("Unexpected relaunch"); return false })
+            openURL: { _ in false }, relaunch: { _ in XCTFail("Unexpected relaunch"); return false },
+            resetPermission: { _ in XCTFail("Unexpected permission reset"); return false })
         let assistant = SetupWindow.make(guide)
         defer { assistant.close() }
         try await render(assistant, "setup-welcome")
@@ -137,8 +138,24 @@ final class InterfaceTests: XCTestCase {
         guide.advance()
         guide.recheck()
         try await render(assistant, "setup-recovery", appearance: .darkAqua)
+        assistant.setContentSize(SetupWindow.minimum)
+        try await render(assistant, "setup-recovery-small")
+        assistant.setContentSize(SetupWindow.size)
         guide.updateAccess(.init(accessibility: false, recording: true))
         try await render(assistant, "setup-accessibility", appearance: .darkAqua)
+        let display = CGRect(x: farEdge, y: 0, width: 1440, height: 900)
+        let settings = CGRect(x: farEdge + 400, y: 45, width: 740, height: 750)
+        let layout = try XCTUnwrap(PermissionPlacement(settings: settings, visible: display))
+        let tile = PermissionDragGuide.panel(interactive: true)
+        tile.setFrame(layout.tile, display: false)
+        tile.host(DragTile(app: try XCTUnwrap(guide.appURL), dragging: { _ in }, close: {}), minimum: .zero)
+        try await render(tile, "setup-drag-tile", appearance: .darkAqua)
+        tile.close()
+        let arrow = PermissionDragGuide.panel(interactive: false)
+        arrow.setFrame(layout.arrow, display: false)
+        arrow.host(DragArrow(curve: layout.curve, large: true), minimum: .zero)
+        try await render(arrow, "setup-drag-arrow", appearance: .darkAqua)
+        arrow.close()
         guide.updateAccess(.init(accessibility: true, recording: true))
         try await render(assistant, "setup-model")
         permissions.downloadProgress = .downloading(64)

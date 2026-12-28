@@ -101,74 +101,6 @@ struct SetupView: View {
     }
   }
 
-  @ViewBuilder private var dragIcon: some View {
-    let icon = AutospeakIcon().frame(width: 48, height: 48)
-    if let url = guide.appURL {
-      icon.onDrag { NSItemProvider(object: url as NSURL) }
-        .help("Drag Autospeak into System Settings")
-        .accessibilityElement().accessibilityLabel("Autospeak app")
-        .accessibilityHint("Drag this icon into System Settings or use Show in Finder.")
-    } else { icon.accessibilityHidden(true) }
-  }
-
-  private func permission(_ permission: MacPermission, compact: Bool) -> some View {
-    let screen = permission == .screen
-    let requested = guide.opensSettings(for: permission)
-    return VStack(spacing: compact ? 12 : 19) {
-      if !compact { symbol(screen ? "macwindow" : "cursorarrow.click.2") }
-      heading(screen ? "Screen access" : (permission.name == "Accessibility" ? "Accessibility" : "Device control"),
-              screen ? "Autospeak reads the active chat window. It doesn’t record audio."
-              : "Autospeak finds the message field and inserts replies when you press Tab.")
-      VStack(alignment: .leading, spacing: 14) {
-        HStack(alignment: .top, spacing: 11) {
-          Image(systemName: "gearshape.fill").foregroundStyle(Color.autospeakSecondary)
-            .font(.system(size: 21)).frame(width: 28).accessibilityHidden(true)
-          VStack(alignment: .leading, spacing: 4) {
-            Text("Privacy & Security").foregroundStyle(Color.autospeakSecondary).font(.callout)
-            Text(permission.name).font(.headline)
-          }
-        }
-        Divider()
-        HStack(spacing: 13) {
-          dragIcon
-          VStack(alignment: .leading, spacing: 4) {
-            Text("Enable Autospeak").fontWeight(.medium)
-            if let url = guide.appURL {
-              SettingsHint("If Autospeak isn’t listed, drag this icon into the list.")
-              Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                .buttonStyle(.link).font(.callout)
-            }
-          }
-          Spacer(minLength: 0)
-          if guide.appURL != nil {
-            Image(systemName: "arrow.up.right").foregroundStyle(Color.autospeakSecondary)
-              .accessibilityHidden(true)
-          }
-        }
-      }
-      .padding(17).frame(maxWidth: .infinity, alignment: .leading)
-      .background(Color.autospeak.opacity(0.065), in: RoundedRectangle(cornerRadius: 16))
-      if requested {
-        VStack(spacing: 5) {
-          if guide.openFailed {
-            SettingsHint("Open System Settings → Privacy & Security → \(permission.name).")
-          } else if guide.needsRestart {
-            SettingsHint(guide.restartFailed ? "Quit Autospeak from the menu bar and open it again."
-                         : "If access is already on, quit and reopen Autospeak.")
-          }
-          HStack(spacing: 14) {
-            Button("Check Again") { guide.recheck() }
-            if guide.needsRestart && guide.canRestart {
-              Button("Quit & Reopen") { guide.restart() }.disabled(guide.restarting)
-            }
-          }
-          .buttonStyle(.link)
-        }
-        .multilineTextAlignment(.center)
-      }
-    }
-  }
-
   private func app(_ name: String, _ app: SupportedChatApp) -> some View {
     SettingSwitch(name, value: Binding(get: { guide.apps.contains(app) }, set: { enable in
       if enable { guide.apps.insert(app) } else { guide.apps.remove(app) }
@@ -268,8 +200,8 @@ struct SetupView: View {
   @ViewBuilder private func step(compact: Bool) -> some View {
     switch guide.stage {
     case .welcome: welcome(compact: compact)
-    case .screen: permission(.screen, compact: compact)
-    case .accessibility: permission(.accessibility, compact: compact)
+    case .screen: PermissionStep(guide: guide, permission: .screen, compact: compact)
+    case .accessibility: PermissionStep(guide: guide, permission: .accessibility, compact: compact)
     case .model:
       VStack(spacing: compact ? 12 : 18) {
         if !compact { symbol("cpu") }
@@ -294,7 +226,7 @@ struct SetupView: View {
         .id(guide.stage)
       }
       Divider()
-      footer
+      footer.disabled(guide.recovering)
     }
     .setupSurface()
   }

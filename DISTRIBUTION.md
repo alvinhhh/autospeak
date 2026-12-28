@@ -19,7 +19,7 @@ swift test
 ./scripts/bundle-app.sh
 ~~~
 
-To install the development build, quit Autospeak and run `./scripts/bundle-app.sh --install`. This replaces the copy in Applications. A change in signing identity can require granting permissions again. The model weights download separately. See the [llama.cpp license](LocalModel/Licenses/llama.cpp.txt) and [model license](LocalModel/Licenses/LiquidAI.txt).
+To install the development build, quit Autospeak and run `./scripts/bundle-app.sh --install`. This replaces the copy in Applications. Switching between development and Developer ID builds can leave an enabled permission switch tied to the previous build. See [Repairing permissions](docs/guide.md#setup-still-asks-for-permission). The model weights download separately. See the [llama.cpp license](LocalModel/Licenses/llama.cpp.txt) and [model license](LocalModel/Licenses/LiquidAI.txt).
 
 ## Check the build locally
 
@@ -89,7 +89,8 @@ Only after a successful release run, take the new `dist/Autospeak-<version>-univ
 Use the SHA-256 recorded on the signing Mac after stapling. Keep both downloaded files in the same directory. The verifier checks the digest and the checksum file before mounting the image.
 
 ~~~sh
-./scripts/verify-release.sh "$HOME/Downloads/Autospeak-0.7.0-universal.dmg" "$EXPECTED_SHA256"
+version=$(plutil -extract CFBundleShortVersionString raw -o - scripts/packaging/Info.plist)
+./scripts/verify-release.sh "$HOME/Downloads/Autospeak-$version-universal.dmg" "$EXPECTED_SHA256"
 ~~~
 
 It checks the signed image and the copied app, including their notarization tickets, shared file permissions, CPU architectures, install locations, local runtime and sample renders. On macOS, the framework symlinks and the Applications shortcut must also be readable by other users. The verifier checks the links themselves and leaves installed apps untouched.
@@ -109,3 +110,5 @@ Select **Download and test the optional model** to check the full on-device path
 5. Share the verified release image and checksum over HTTPS or as release assets accessible to the intended recipients. A private repository requires repository access. After publishing, update the [README](README.md) download and version links and check both while signed out.
 
 Also try opening the app directly from the disk image. **Show in Finder** should reveal the source and destination before any permission request. The guide should update after copying and close when the installed app opens. Check **Quit & Reopen** if macOS requires a restart after a permission change.
+
+On a test account, open each permission pane from setup. Verify that the arrow points into the app list, the switches remain clickable and the guide disappears when access changes. If the app isn’t listed, drag the icon into the list. Confirm that the entry refers to the installed app. For an [old signing identity](docs/guide.md#setup-still-asks-for-permission), check that canceling **Reset Access…** changes nothing and that confirming it leaves the other permission intact.

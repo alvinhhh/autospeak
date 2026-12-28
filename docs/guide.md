@@ -73,7 +73,17 @@ Turn on **Temporary local replies** for a local suggestion while the tool runs. 
 
 ### Setup still asks for permission
 
-Check the installed copy under **System Settings → Privacy & Security**. If it’s missing, drag the icon from setup into the list. Click **Check Again** or **Quit & Reopen**.
+Open Autospeak from **Applications**. Choose **Open System Settings** in setup and turn on **Autospeak**. For screen access, use the top list in **Screen & System Audio Recording**. For typing, open **Device Control and Data Access** (called **Accessibility** on older versions of macOS). If Autospeak is missing, drag it from Applications into the list or select it with **+**.
+
+If the switch is already on, click **Check Again**, then **Quit & Reopen**. If setup still stops at the same step, macOS may have an entry for an older build with a different signature.
+
+- **v0.7.1** — Choose **Check Again → Reset Access… → Reset & Reopen**. This clears only the current permission for Autospeak. Allow it again when setup reopens.
+- **v0.7.0** — Select Autospeak in the permission list, click **−**, then add the copy in Applications with **+**. If **−** is disabled, quit Autospeak. In Terminal, run only the [reset command](https://developer.apple.com/documentation/xcode/resetting-access-to-protected-resources-in-macos) for the blocked step, then reopen Autospeak.
+
+| Blocked step | Command |
+| --- | --- |
+| Screen access | `tccutil reset ScreenCapture com.alvin.autospeak` |
+| Accessibility or Device Control | `tccutil reset Accessibility com.alvin.autospeak` |
 
 ### No suggestion appears
 

@@ -52,6 +52,7 @@ struct DraftPresentationTiming {
   private var needsSetup: Bool
   private var setupWindow: SetupWindow?
   private var guide: SetupGuide?
+  private var permissionDrag: PermissionDragGuide?
   private let setupRelaunch = SetupRelaunch()
   private var firstRunTip: NSPopover?
   private var memoryPressure: DispatchSourceMemoryPressure?
@@ -305,6 +306,7 @@ struct DraftPresentationTiming {
     if let wake = Self.suspensionEvents[event.name] {
       suspendedUntil.insert(wake)
       guard suspendedUntil.count == 1 else { return }
+      permissionDrag?.dismiss()
       timer?.invalidate()
       timer = nil
       tracking = false
@@ -650,11 +652,26 @@ struct DraftPresentationTiming {
       access: access, local: .current, models: nil,
       requestAccessibility: { [weak self] in self?.tracker.requestAccessibilityPermissionIfNeeded() },
       requestRecording: { [weak self] in self?.capture.requestScreenRecordingPermission() },
+      showPermissionGuide: { [weak self] in self?.showPermissionGuide($0, app: Bundle.main.bundleURL) },
       demo: { [weak self] in self?.demo() }, clear: { [weak self] in self?.clear() },
-      setup: { [weak self] in self?.presentGuide(.edit) })
+      setup: { [weak self] in self?.openSetup() })
     session = state
     SettingsWindow.installCommands(target: self)
     return state
+  }
+
+  private func showPermissionGuide(_ permission: MacPermission, app: URL) {
+    guard app.isFileURL, app.pathExtension == "app" else { return }
+    if permissionDrag == nil { permissionDrag = PermissionDragGuide() }
+    permissionDrag?.show(permission, app: app) { [weak self] in
+      guard let self, let window = self.setupWindow ?? self.settings, window.isVisible,
+            !window.isMiniaturized, window.attachedSheet == nil else { return false }
+      if let guide = self.guide {
+        return guide.stage.permission == permission && !guide.recovering
+      }
+      guard let session = self.session else { return false }
+      return session.page == .setup && !permission.granted(in: session.access)
+    }
   }
 
   private func presentGuide(_ purpose: SetupGuide.Purpose, skipWelcome: Bool = false) {
@@ -666,12 +683,15 @@ struct DraftPresentationTiming {
         : Set(MacPermission.allCases)
       let guide = SetupGuide(config: c.config, session: state, purpose: purpose, skipWelcome: skipWelcome, asked: asked,
         relaunch: { [weak self] in await self?.relaunch($0) ?? false },
+        resetPermission: { permission in await PermissionReset.run(permission) },
+        onShowDragGuide: { [weak self] in self?.showPermissionGuide($0, app: $1) },
         onRequest: { permission in
           guard purpose == .firstRun else { return }
           let saved = UserDefaults.standard.stringArray(forKey: SetupLaunch.requestedKey) ?? []
           UserDefaults.standard.set(Array(Set(saved + [permission.rawValue])).sorted(), forKey: SetupLaunch.requestedKey)
         },
         onGranted: { [weak self] in
+          self?.permissionDrag?.dismiss()
           // Show the next step beside System Settings without taking keyboard focus.
           guard let window = self?.setupWindow, window.isVisible, !NSApp.isActive else { return }
           window.orderFrontRegardless()
@@ -750,9 +770,15 @@ struct DraftPresentationTiming {
     settings?.makeKeyAndOrderFront(nil)
   }
 
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    sender !== setupWindow || guide?.recovering != true
+  }
+
   func windowWillClose(_ notification: Notification) {
     guard let window = notification.object as? NSWindow else { return }
     if window === setupWindow {
+      permissionDrag?.dismiss()
+      permissionDrag = nil
       setupWindow = nil
       guide = nil
       settings?.makeKeyAndOrderFront(nil)
@@ -760,6 +786,8 @@ struct DraftPresentationTiming {
       return
     }
     guard settings === window else { return }
+    permissionDrag?.dismiss()
+    permissionDrag = nil
     // A closed SwiftUI tree would keep observing each chat update. Keep
     // settings edits and any active model download in the smaller session.
     settings = nil
