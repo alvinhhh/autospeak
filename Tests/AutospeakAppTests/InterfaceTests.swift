@@ -12,6 +12,22 @@ private struct InterfaceFixture: WindowContextCapturing, TextInserting {
 }
 
 final class InterfaceTests: XCTestCase {
+    @MainActor func testIconBitmapAtWindowAndPackageSizes() throws {
+        XCTAssertNil(AutospeakIcon.artwork(pixels: 0))
+        for size in [16, 192, 1024] {
+            let image = try XCTUnwrap(AutospeakIcon.artwork(pixels: size))
+            XCTAssertEqual(image.width, size)
+            XCTAssertEqual(image.height, size)
+            let pixels = NSBitmapImageRep(cgImage: image)
+            let corner = try XCTUnwrap(pixels.colorAt(x: 0, y: 0))
+            XCTAssertLessThan(corner.alphaComponent, 0.1)
+            let center = try XCTUnwrap(pixels.colorAt(x: size / 2, y: size / 2))
+            XCTAssertGreaterThan(center.alphaComponent, 0.99)
+            let tile = try XCTUnwrap(pixels.colorAt(x: size / 2, y: size / 8)?.usingColorSpace(.sRGB))
+            XCTAssertGreaterThan(tile.blueComponent, tile.redComponent)
+        }
+    }
+
     @MainActor func testDetailsUsesAvailableSpaceOnEitherSideOfTheChat() {
         for origin in [CGPoint.zero, CGPoint(x: -1920, y: -350)] {
             let screen = CGRect(origin: origin, size: CGSize(width: 1920, height: 1000))

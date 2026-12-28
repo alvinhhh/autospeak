@@ -104,7 +104,8 @@ struct InstallView: View {
       }
       if guide.status != .moveOutAndBack {
         row("Applications", folderDetail) {
-          Image(nsImage: NSWorkspace.shared.icon(forFile: "/Applications")).resizable()
+          Image(systemName: "folder.fill.badge.gearshape").resizable().scaledToFit()
+            .symbolRenderingMode(.hierarchical).foregroundStyle(.blue)
         }
       }
     }

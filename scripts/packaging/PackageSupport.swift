@@ -31,7 +31,7 @@ private struct PackageSupport {
         for points in [16, 32, 128, 256, 512] {
             for scale in [1, 2] {
                 let size = CGFloat(points * scale)
-                let image = AutospeakIcon()
+                let image = AutospeakIcon(pixels: Int(size))
                     .frame(width: size * 0.82, height: size * 0.82)
                     .shadow(color: .black.opacity(0.22), radius: size * 0.025, y: size * 0.022)
                     .frame(width: size, height: size)
