@@ -64,13 +64,16 @@ fi
 cat >>"$layout/Read Me.txt" <<'TXT'
 Autospeak for macOS 14 or later
 
-1. Quit an earlier copy of Autospeak and drag Autospeak to Applications.
-2. Eject the disk image and open Autospeak from Applications.
-3. In Setup, allow both Mac permissions and choose a reply model.
-4. Select Enable Autospeak. Click the speech bubble in the menu bar for settings.
+1. Quit any running copy and drag Autospeak to Applications.
+2. Eject the disk image. Open Autospeak from Applications.
+3. In Setup, try Tab on the example, then grant the two Mac permissions.
+4. Choose a model and the apps to use. Select Enable Autospeak.
+
+To finish later, open Autospeak again or click its menu bar icon.
+If you're updating, your existing settings carry over.
 
 Use a command-line tool installed and configured on this Mac or download
-the optional on-device model in Models. More Details uses the selected CLI.
+the optional on-device model in Setup. More Details uses the selected CLI.
 A provider may send chat text to a cloud account and consume its allowance.
 
 Focus a chat textbox. Tab inserts a suggestion, Option-Tab cycles replies,
@@ -90,20 +93,29 @@ hdiutil verify -quiet "$image"
 hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$image"
 mounted=true
 [[ "$(readlink "$mountpoint/Applications")" == /Applications && -s "$mountpoint/Read Me.txt" ]] || fail "Invalid disk image layout."
+[[ "$("$mountpoint/Autospeak.app/Contents/MacOS/AutospeakApp" --check-install-location)" == move ]] \
+  || fail "The mounted app would skip the installation guide."
 mkdir "$work/copied"
 copied="$work/copied/Autospeak.app"
 ditto "$mountpoint/Autospeak.app" "$copied"
 hdiutil detach -quiet "$mountpoint"
 mounted=false
 verify_app "$copied" "$mode" "$architecture"
+[[ "$("$copied/Contents/MacOS/AutospeakApp" --check-install-location)" == ready ]] \
+  || fail "The copied app would still ask to be installed."
 if [[ "$mode" == release ]]; then
   xcrun stapler validate "$copied"
   spctl --assess --type execute --verbose=2 "$copied"
   syspolicy_check distribution "$copied"
 fi
+# Check the isolated copy after detaching the disk image, with no development
+# library paths available. A successful run needs neither a model nor a login.
+env -i PATH=/usr/bin:/bin HOME="$work" TMPDIR="$work/" \
+  "$copied/Contents/MacOS/AutospeakInference" --check-runtime </dev/null \
+  || fail "Could not start the on-device runtime in the copied app."
 "$copied/Contents/MacOS/AutospeakApp" --simulate-render "$work/simulation" >"$work/render.json"
 [[ "$(find "$work/simulation" -name '*.png' -type f | wc -l | tr -d ' ')" == 9 ]] || fail "Incomplete visual simulation."
-printf 'Verified disk image, copied app and offline simulation.\n'
+printf 'Verified disk image, copied app, on-device runtime and offline simulation.\n'
 (cd "$work" && shasum -a 256 "$name" > "$name.sha256")
 mv -f "$image" "$dist/$name"
 mv -f "$work/$name.sha256" "$dist/$name.sha256"

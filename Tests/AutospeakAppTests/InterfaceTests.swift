@@ -110,7 +110,7 @@ final class InterfaceTests: XCTestCase {
         let guide = SetupGuide(config: initial, session: permissions, purpose: .firstRun,
             appURL: URL(filePath: "/Applications/Autospeak.app"),
             resolve: { provider, _ in [.codex, .claude].contains(provider) ? URL(filePath: "/fixture/" + provider.command) : nil },
-            openURL: { _ in false })
+            openURL: { _ in false }, relaunch: { _ in XCTFail("Unexpected relaunch"); return false })
         let assistant = SetupWindow.make(guide)
         defer { assistant.close() }
         try await render(assistant, "setup-welcome")

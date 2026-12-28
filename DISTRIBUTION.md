@@ -19,7 +19,9 @@ swift test -c release --jobs 3 -Xswiftc -Osize
 ./scripts/distribute.sh --test
 ~~~
 
-The last command builds the app, creates a read-only drag-to-Applications image, mounts it without opening Finder, copies the app to a temporary folder, ejects the image and runs a visual simulation from the copy. It checks executable slices, signatures, version, licenses, icon and nine sample renders. It makes no model requests. Use `--test --native` to limit the build to this Mac’s processor.
+The last command builds a read-only disk image, mounts it without opening Finder, copies the app to a temporary folder and ejects the image. It verifies the signatures, version, licenses and icon. For each CPU architecture, it checks the minimum macOS version, linked libraries and search paths. It rejects bundled model weights and development files.
+
+The app must offer the installation guide on the mounted image and clear that step after copying. The copy must load its own inference framework, initialize a sampler and produce nine sample renders. The check runs on the build Mac’s processor without downloading weights, reading chats or contacting a provider. Test on both Apple silicon and Intel before advertising support for both. Use `--test --native` for a single-architecture build.
 
 To inspect light, dark and compact versions of the native windows, set `AUTOSPEAK_INTERFACE_PREVIEWS` to an empty output folder in a logged-in Mac session.
 
@@ -55,6 +57,8 @@ Only after a successful release run, take the new `dist/Autospeak-<version>-univ
 3. Use a fictional conversation and an empty composer. Check Tab, Option–Tab, Escape, Backspace, app switches and an incoming message while a reply is pending. Test each CLI you intend to advertise with a test account before promising provider compatibility. Confirm the optional on-device download on a fresh installation.
 4. Quit, replace the app with the candidate and verify that an existing user’s settings survive. Keep the previous signed release for rollback. To roll back, quit Autospeak and replace the app in Applications with the earlier signed copy. Leave the user’s preferences and model directory in place.
 5. Share the verified release image and checksum over HTTPS or as release assets accessible to the intended recipients. A private repository requires repository access.
+
+Also try opening the app directly from the disk image. **Show in Finder** should reveal the source and destination before any permission request. The guide should update after copying and close when the installed app opens. Check **Quit & Reopen** if macOS requires a restart after a permission change.
 
 ## Installation note to send with the image
 

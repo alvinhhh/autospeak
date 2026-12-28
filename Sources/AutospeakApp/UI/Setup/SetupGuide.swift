@@ -53,6 +53,7 @@ struct SetupExample {
 /// grants, installed models and saved preferences remain authoritative.
 struct SetupLaunch {
   static let startedKey = "AutospeakSetupStarted"
+  static let requestedKey = "AutospeakSetupRequested"
   let needsSetup: Bool
   let skipWelcome: Bool
 
@@ -86,6 +87,11 @@ struct SetupLaunch {
   let onFinish: (AutospeakConfig) -> Void
   let onClose: () -> Void
   let onRecheck: () -> Void
+  /// macOS shows its own prompt once. Later requests need System Settings.
+  let asked: Set<MacPermission>
+  let onRequest: (MacPermission) -> Void
+  /// The next step is ready while System Settings may still cover this window.
+  let onGranted: () -> Void
 
   @Published private(set) var stage: Stage
   @Published private(set) var requested = Set<MacPermission>()
@@ -97,6 +103,9 @@ struct SetupLaunch {
   @Published private(set) var found: [ReplyProvider: URL]?
   @Published private(set) var needsRestart = false
   @Published private(set) var openFailed = false
+  @Published private(set) var restarting = false
+  @Published private(set) var restartFailed = false
+  private let relaunch: ((URL) async -> Bool)?
   private var completed = false
   private var lookupVersion = 0
   private var choseProvider = false
@@ -105,9 +114,11 @@ struct SetupLaunch {
   private var restore: Stage = .model
 
   init(config: AutospeakConfig, session: SettingsSession, purpose: Purpose,
-       skipWelcome: Bool = false, appURL: URL? = Bundle.main.bundleURL,
+       skipWelcome: Bool = false, asked: Set<MacPermission> = [], appURL: URL? = Bundle.main.bundleURL,
        resolve: @escaping @Sendable (ReplyProvider, String?) -> URL? = { $0.executable(custom: $1) },
        openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+       relaunch: ((URL) async -> Bool)? = nil,
+       onRequest: @escaping (MacPermission) -> Void = { _ in }, onGranted: @escaping () -> Void = {},
        onStart: @escaping () -> Void = {}, onRecheck: @escaping () -> Void = {},
        onFinish: @escaping (AutospeakConfig) -> Void = { _ in }, onClose: @escaping () -> Void = {}) {
     self.purpose = purpose
@@ -116,6 +127,10 @@ struct SetupLaunch {
     self.appURL = appURL?.isFileURL == true && appURL?.pathExtension == "app" ? appURL : nil
     self.resolve = resolve
     self.openURL = openURL
+    self.asked = asked
+    self.relaunch = relaunch
+    self.onRequest = onRequest
+    self.onGranted = onGranted
     self.onStart = onStart
     self.onRecheck = onRecheck
     self.onFinish = onFinish
@@ -216,6 +231,7 @@ struct SetupLaunch {
   func updateAccess(_ access: SystemAccess) {
     if session.access != access { session.access = access }
     guard stage != .welcome, !completed else { return }
+    let granted = stage.permission?.granted(in: access) == true
     if let missing = access.missing {
       let next = Stage(missing)
       guard stage != next else { return }
@@ -225,7 +241,27 @@ struct SetupLaunch {
       stage = restore
     } else { return }
     needsRestart = false
+    restartFailed = false
     openFailed = false
+    if granted { onGranted() }
+  }
+
+  func opensSettings(for permission: MacPermission) -> Bool {
+    requested.contains(permission) || asked.contains(permission)
+  }
+
+  var canRestart: Bool { relaunch != nil && appURL != nil }
+
+  /// Some grants reach only a new process. Reopen this same app on request.
+  func restart() {
+    guard let relaunch, let appURL, needsRestart, !restarting, !completed else { return }
+    restarting = true
+    restartFailed = false
+    Task {
+      let opened = await relaunch(appURL)
+      restarting = false
+      restartFailed = !opened && needsRestart
+    }
   }
 
   func recheck() {
@@ -264,11 +300,13 @@ struct SetupLaunch {
     }
     guard canContinue else { return }
     if let permission = stage.permission {
-      if requested.insert(permission).inserted {
+      let first = requested.insert(permission).inserted
+      if first {
+        // Also puts Autospeak back in the list if it was removed.
+        onRequest(permission)
         if permission == .screen { session.requestRecording() } else { session.requestAccessibility() }
-      } else {
-        openFailed = !openURL(permission.settingsURL)
       }
+      if !first || asked.contains(permission) { openFailed = !openURL(permission.settingsURL) }
       return
     }
     if stage == .model {

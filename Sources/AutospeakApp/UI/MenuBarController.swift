@@ -658,7 +658,21 @@ struct DraftPresentationTiming {
     if setupWindow == nil {
       settings?.orderOut(nil)
       let state = settingsSession()
-      let guide = SetupGuide(config: c.config, session: state, purpose: purpose, skipWelcome: skipWelcome,
+      let asked = purpose == .firstRun
+        ? Set((UserDefaults.standard.stringArray(forKey: SetupLaunch.requestedKey) ?? []).compactMap(MacPermission.init))
+        : Set(MacPermission.allCases)
+      let guide = SetupGuide(config: c.config, session: state, purpose: purpose, skipWelcome: skipWelcome, asked: asked,
+        relaunch: { [weak self] in await self?.relaunch($0) ?? false },
+        onRequest: { permission in
+          guard purpose == .firstRun else { return }
+          let saved = UserDefaults.standard.stringArray(forKey: SetupLaunch.requestedKey) ?? []
+          UserDefaults.standard.set(Array(Set(saved + [permission.rawValue])).sorted(), forKey: SetupLaunch.requestedKey)
+        },
+        onGranted: { [weak self] in
+          // Show the next step beside System Settings without taking keyboard focus.
+          guard let window = self?.setupWindow, window.isVisible, !NSApp.isActive else { return }
+          window.orderFrontRegardless()
+        },
         onStart: { UserDefaults.standard.set(true, forKey: SetupLaunch.startedKey) },
         onRecheck: { [weak self] in
           self?.tick()
@@ -676,6 +690,7 @@ struct DraftPresentationTiming {
               state.resetCheck()
             }
             UserDefaults.standard.removeObject(forKey: SetupLaunch.startedKey)
+            UserDefaults.standard.removeObject(forKey: SetupLaunch.requestedKey)
           }
           self.setupWindow?.close()
           if purpose == .firstRun { self.showFirstRunTip() }
@@ -688,6 +703,14 @@ struct DraftPresentationTiming {
     }
     NSApp.activate()
     setupWindow?.makeKeyAndOrderFront(nil)
+  }
+
+  private func relaunch(_ app: URL) async -> Bool {
+    let options = NSWorkspace.OpenConfiguration()
+    options.createsNewApplicationInstance = true
+    guard (try? await NSWorkspace.shared.openApplication(at: app, configuration: options)) != nil else { return false }
+    quit()
+    return true
   }
 
   private func showFirstRunTip() {

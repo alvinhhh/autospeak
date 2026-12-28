@@ -170,6 +170,65 @@ import XCTest
     XCTAssertNil(session.downloadTask)
   }
 
+  func testResumedSetupOpensSettingsWhenMacOSWillNotPromptAgain() {
+    var requests = [MacPermission]()
+    var links = [URL]()
+    var grants = 0
+    let session = SettingsSession(config: .init(isEnabled: false), page: .setup,
+      access: .init(accessibility: false, recording: false), local: .ready, models: [])
+    let setup = SetupGuide(config: .init(isEnabled: false), session: session, purpose: .firstRun, skipWelcome: true,
+                           asked: [.screen], openURL: { links.append($0); return true },
+                           onRequest: { requests.append($0) }, onGranted: { grants += 1 })
+    XCTAssertTrue(setup.opensSettings(for: .screen))
+    XCTAssertFalse(setup.opensSettings(for: .accessibility))
+    setup.advance()
+    XCTAssertEqual(requests, [.screen])
+    XCTAssertEqual(links, [MacPermission.screen.settingsURL])
+    setup.updateAccess(.init(accessibility: false, recording: true))
+    XCTAssertEqual(grants, 1)
+    setup.advance()
+    XCTAssertEqual(requests, [.screen, .accessibility])
+    XCTAssertEqual(links.count, 1)
+    setup.updateAccess(ready)
+    setup.updateAccess(ready)
+    XCTAssertEqual(grants, 2)
+    // Revoked access returns to its step without raising the window.
+    setup.updateAccess(.init(accessibility: true, recording: false))
+    XCTAssertEqual(setup.stage, .screen)
+    XCTAssertEqual(grants, 2)
+  }
+
+  func testReopenRunsOnceOnRequestAndRecovers() async throws {
+    let app = URL(filePath: "/Users/test/Tools/Autospeak.app", directoryHint: .isDirectory)
+    var opened = [URL]()
+    var pending: CheckedContinuation<Bool, Never>?
+    let access = SystemAccess(accessibility: true, recording: false)
+    let setup = SetupGuide(config: .init(isEnabled: false), session: makeSession(access), purpose: .firstRun,
+                           skipWelcome: true, appURL: app, openURL: { _ in true }, relaunch: { url in
+      opened.append(url)
+      return await withCheckedContinuation { pending = $0 }
+    })
+    XCTAssertTrue(setup.canRestart)
+    setup.restart()
+    XCTAssertFalse(setup.restarting)
+    setup.advance()
+    setup.recheck()
+    setup.restart()
+    setup.restart()
+    for _ in 0..<100 where pending == nil { await Task.yield() }
+    XCTAssertEqual(opened, [app])
+    XCTAssertTrue(setup.restarting)
+    try XCTUnwrap(pending).resume(returning: false)
+    for _ in 0..<100 where setup.restarting { await Task.yield() }
+    XCTAssertTrue(setup.restartFailed)
+    XCTAssertFalse(setup.restarting)
+    setup.updateAccess(ready)
+    XCTAssertFalse(setup.restartFailed || setup.needsRestart)
+    let source = SetupGuide(config: .init(isEnabled: false), session: makeSession(access), purpose: .firstRun,
+                            appURL: URL(filePath: "/tmp/debug"), relaunch: { _ in true })
+    XCTAssertFalse(source.canRestart)
+  }
+
   func testRepairAndVoluntarySetupRespectExistingProfile() async {
     var config = AutospeakConfig(isEnabled: false, enabledApps: [.instagram, .genericBrowserChat])
     config.provider = .claude

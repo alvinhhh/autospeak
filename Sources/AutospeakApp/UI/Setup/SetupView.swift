@@ -2,10 +2,62 @@ import AppKit
 import AutospeakCore
 import SwiftUI
 
+struct SetupHeading: View {
+  let title: String
+  let note: String
+  var body: some View {
+    VStack(spacing: 9) {
+      Text(title).font(.system(size: 27, weight: .semibold))
+        .accessibilityAddTraits(.isHeader)
+      Text(note).font(.system(size: 14)).foregroundStyle(Color.autospeakSecondary)
+        .lineSpacing(2).frame(maxWidth: 405)
+    }
+    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+  }
+}
+
+struct SetupSymbol: View {
+  let name: String
+  var body: some View {
+    Image(systemName: name).font(.system(size: 36, weight: .medium)).foregroundStyle(Color.autospeak)
+      .frame(width: 74, height: 74)
+      .background(Color.autospeak.opacity(0.085), in: RoundedRectangle(cornerRadius: 21))
+      .accessibilityHidden(true)
+  }
+}
+
+private struct SetupSurface: ViewModifier {
+  @Environment(\.colorScheme) private var scheme
+  func body(content: Content) -> some View {
+    content.tint(Color.autospeakFill)
+      .background {
+        ZStack {
+          Color(nsColor: scheme == .light ? .textBackgroundColor : .windowBackgroundColor)
+          LinearGradient(colors: [.autospeak.opacity(0.075), .clear], startPoint: .top, endPoint: .center)
+        }
+      }
+      .ignoresSafeArea()
+  }
+}
+
+extension View {
+  func setupSurface() -> some View { modifier(SetupSurface()) }
+}
+
+extension NSWindow {
+  func styleForSetup<Content: View>(_ root: Content) {
+    titleVisibility = .hidden
+    titlebarAppearsTransparent = true
+    isReleasedWhenClosed = false
+    host(root, minimum: SetupWindow.minimum)
+    setContentSize(SetupWindow.size)
+    center()
+  }
+}
+
 struct SetupView: View {
   @ObservedObject var guide: SetupGuide
   @ObservedObject private var session: SettingsSession
-  @Environment(\.colorScheme) private var scheme
   init(guide: SetupGuide) {
     self.guide = guide
     session = guide.session
@@ -27,22 +79,8 @@ struct SetupView: View {
     .padding(.top, 21).padding(.bottom, 6)
   }
 
-  private func heading(_ title: String, _ note: String) -> some View {
-    VStack(spacing: 9) {
-      Text(title).font(.system(size: 27, weight: .semibold))
-        .accessibilityAddTraits(.isHeader)
-      Text(note).font(.system(size: 14)).foregroundStyle(Color.autospeakSecondary)
-        .lineSpacing(2).frame(maxWidth: 405)
-    }
-    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-  }
-
-  private func symbol(_ name: String) -> some View {
-    Image(systemName: name).font(.system(size: 36, weight: .medium)).foregroundStyle(Color.autospeak)
-      .frame(width: 74, height: 74)
-      .background(Color.autospeak.opacity(0.085), in: RoundedRectangle(cornerRadius: 21))
-      .accessibilityHidden(true)
-  }
+  private func heading(_ title: String, _ note: String) -> some View { SetupHeading(title: title, note: note) }
+  private func symbol(_ name: String) -> some View { SetupSymbol(name: name) }
 
   private func welcome(compact: Bool) -> some View {
     VStack(spacing: compact ? 12 : 20) {
@@ -69,7 +107,7 @@ struct SetupView: View {
 
   private func permission(_ permission: MacPermission, compact: Bool) -> some View {
     let screen = permission == .screen
-    let requested = guide.requested.contains(permission)
+    let requested = guide.opensSettings(for: permission)
     return VStack(spacing: compact ? 12 : 19) {
       if !compact { symbol(screen ? "macwindow" : "cursorarrow.click.2") }
       heading(screen ? "Allow screen access" : (permission.name == "Accessibility" ? "Allow Accessibility" : "Allow device control"),
@@ -109,9 +147,16 @@ struct SetupView: View {
           if guide.openFailed {
             SettingsHint("Open System Settings → Privacy & Security → \(permission.name).")
           } else if guide.needsRestart {
-            SettingsHint("Already on? Quit Autospeak and reopen it from Applications.")
+            SettingsHint(guide.restartFailed ? "Quit Autospeak from the menu bar and open it again."
+                         : "Already on? Reopen Autospeak to finish.")
           }
-          Button("Check Again") { guide.recheck() }.buttonStyle(.link)
+          HStack(spacing: 14) {
+            Button("Check Again") { guide.recheck() }
+            if guide.needsRestart && guide.canRestart {
+              Button("Quit & Reopen") { guide.restart() }.disabled(guide.restarting)
+            }
+          }
+          .buttonStyle(.link)
         }
         .multilineTextAlignment(.center)
       } else if screen {
@@ -187,7 +232,7 @@ struct SetupView: View {
       case .repair: return "Done"
       }
     case .screen, .accessibility:
-      if let permission = guide.stage.permission, guide.requested.contains(permission) { return "Open System Settings" }
+      if let permission = guide.stage.permission, guide.opensSettings(for: permission) { return "Open System Settings" }
       return guide.stage.permission?.actionName ?? "Continue"
     }
   }
@@ -250,14 +295,7 @@ struct SetupView: View {
       Divider()
       footer
     }
-    .tint(Color.autospeakFill)
-    .background {
-      ZStack {
-        Color(nsColor: scheme == .light ? .textBackgroundColor : .windowBackgroundColor)
-        LinearGradient(colors: [.autospeak.opacity(0.075), .clear], startPoint: .top, endPoint: .center)
-      }
-    }
-    .ignoresSafeArea()
+    .setupSurface()
   }
 }
 
@@ -274,12 +312,7 @@ struct SetupView: View {
                              backing: .buffered, defer: false)
     window.guide = guide
     window.title = "Set Up Autospeak"
-    window.titleVisibility = .hidden
-    window.titlebarAppearsTransparent = true
-    window.isReleasedWhenClosed = false
-    window.host(SetupView(guide: guide), minimum: minimum)
-    window.setContentSize(size)
-    window.center()
+    window.styleForSetup(SetupView(guide: guide))
     return window
   }
 

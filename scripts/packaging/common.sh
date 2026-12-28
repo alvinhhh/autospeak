@@ -38,15 +38,59 @@ prepare_support() {
     scripts/packaging/PackageSupport.swift -o "$1/pack"
 }
 
+# SwiftPM adds search paths for a sibling framework and the build toolchain.
+# Change only the staged executables, leaving SwiftPM's own products runnable.
+remove_build_rpaths() {
+  local binary="$1" paths path
+  paths="$(xcrun otool -arch all -l "$binary" |
+    sed -nE 's/^ +path (.*) \(offset [0-9]+\)$/\1/p' | sort -u)"
+  while IFS= read -r path; do
+    case "$path" in
+      @loader_path|/*/usr/lib/swift*/macosx) xcrun install_name_tool -delete_rpath "$path" "$binary" ;;
+    esac
+  done <<< "$paths"
+}
+
+verify_slice() {
+  local binary="$1" arch="$2"
+  xcrun otool -arch "$arch" -l "$binary" | awk -v file="${binary##*/}" '
+    $1 == "cmd" { cmd = $2 }
+    cmd == "LC_BUILD_VERSION" && $1 == "platform" { mac = ($2 == 1 || $2 == "MACOS") }
+    cmd == "LC_BUILD_VERSION" && $1 == "minos" {
+      split($2, v, ".")
+      supported = (v[1] < 14 || (v[1] == 14 && !v[2] && !v[3]))
+    }
+    cmd == "LC_RPATH" && $1 == "path" {
+      if ($2 == "@executable_path/../Frameworks") bundled = 1
+      else if ($2 != "/usr/lib/swift") { print "Unexpected search path:", $0; bad = 1 }
+    }
+    cmd ~ /_DYLIB$/ && $1 == "name" {
+      if ($2 == "@rpath/llama.framework/Versions/Current/llama" && file != "AutospeakApp") llama = 1
+      else if ($2 !~ /^\/(System\/Library|usr\/lib)\//) { print "Unexpected library:", $0; bad = 1 }
+    }
+    END {
+      if (!mac || !supported) { print "Expected a macOS 14.0 compatible binary"; bad = 1 }
+      if (file == "AutospeakInference" && !(llama && bundled)) { print "Missing bundled llama runtime link"; bad = 1 }
+      exit bad
+    }' >&2 || fail "Invalid $arch load commands in $binary"
+}
+
 verify_app() {
-  local app="$1" mode="$2" architecture="$3" binary
+  local app="$1" mode="$2" architecture="$3" binary unwanted
   codesign --verify --deep --strict --all-architectures '-R=identifier "com.alvin.autospeak"' "$app"
+  [[ "$(plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist")" == 14.0 ]] || fail "Expected macOS 14.0 minimum."
+  unwanted="$(find "$app" \( -name .build -o -name .swiftpm -o -name '*.dSYM' -o -name '*.swiftmodule' \
+    -o -name .env -o -name 'com.alvin.autospeak.plist' -o -iname '*.gguf' \) -print)"
+  [[ -z "$unwanted" ]] || fail "Unexpected development or user files in app: $unwanted"
   for binary in "$app/Contents/MacOS/AutospeakApp" "$app/Contents/MacOS/AutospeakInference" \
                 "$app/Contents/Frameworks/llama.framework/Versions/A/llama"; do
     if [[ "$architecture" == universal ]]; then
       xcrun lipo "$binary" -verify_arch arm64 x86_64
+      verify_slice "$binary" arm64
+      verify_slice "$binary" x86_64
     else
       [[ "$(xcrun lipo -archs "$binary")" == "$architecture" ]] || fail "Wrong architecture for $binary"
+      verify_slice "$binary" "$architecture"
     fi
     if [[ "$mode" == release ]]; then
       local signature
@@ -104,6 +148,7 @@ build_app() {
   fi
   for binary in "$runtime" "$mac/AutospeakInference" "$mac/AutospeakApp"; do
     if codesign -d "$binary" 2>/dev/null; then codesign --remove-signature "$binary"; fi
+    if [[ "$binary" != "$runtime" ]]; then remove_build_rpaths "$binary"; fi
     strip -S -x "$binary"
     chmod 755 "$binary"
   done

@@ -3,8 +3,8 @@ import Darwin
 import Foundation
 import llama
 
-// Only the model file and its pinned digest are arguments. Requests and replies
-// are bounded JSON lines on the parent's private pipes.
+// In serving mode requests and replies are bounded JSON lines on the
+// parent's private pipes. The standalone runtime check never opens a model.
 private enum Failure: Error { case model, request, decode }
 
 private func checkedFile(_ path: String, digest: String) throws -> UnsafeMutablePointer<FILE> {
@@ -317,6 +317,15 @@ private func serve(_ engine: Engine, signalReady: Bool) throws {
 }
 
 private func run() throws {
+    if CommandLine.arguments.dropFirst().first == "--check-runtime" {
+        guard CommandLine.arguments.count == 2 else { throw Failure.request }
+        llama_log_set({ _, _, _ in }, nil)
+        llama_backend_init()
+        defer { llama_backend_free() }
+        guard let sampler = llama_sampler_init_greedy() else { throw Failure.model }
+        llama_sampler_free(sampler)
+        return
+    }
     let ready = CommandLine.arguments.count == 4 && CommandLine.arguments[3] == "--ready"
     guard CommandLine.arguments.count == 3 || ready else { throw Failure.request }
     let file = try checkedFile(CommandLine.arguments[1], digest: CommandLine.arguments[2])

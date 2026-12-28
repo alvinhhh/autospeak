@@ -21,7 +21,7 @@ In Discord and Instagram Direct, click a reply in More Details to preview it in 
 
 ## Getting started
 
-Open Autospeak from **Applications**. A new installation starts paused.
+Drag Autospeak to **Applications** and open it there. If you opened the disk image’s copy, select **Show in Finder** to see both locations. A new installation starts paused.
 
 1. Try **Tab** or **Option–Tab** on the example reply. The example needs no chat, permission or model.
 2. Allow **Screen & System Audio Recording** to read the chat and position suggestions. Autospeak doesn’t capture audio. Allow **Device Control and Data Access** (called **Accessibility** on earlier systems) to identify the editor and insert accepted text. Autospeak skips permissions already granted. If it’s missing from a list, drag the app icon from setup into that list. If macOS asks you to quit and reopen, setup resumes with the next missing permission.
