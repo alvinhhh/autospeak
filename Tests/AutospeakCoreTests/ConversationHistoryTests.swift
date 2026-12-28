@@ -203,6 +203,7 @@ final class ConversationHistoryTests: XCTestCase {
         let receipt = try XCTUnwrap(first.checkedPage)
         for changed in [
             [ChatMessage("verification code", author: .me), rows[1]],
+            [ChatMessage("verification code", author: .other), .init("", author: .me, id: "file"), rows[1]],
             [rows[0], ChatMessage("OTP: 123456", author: .other, id: "same")],
             rows + [.init("verification", author: .unknown), .init("code 123456", author: .other)]
         ] {

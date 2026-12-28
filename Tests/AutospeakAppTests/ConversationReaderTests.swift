@@ -1,7 +1,7 @@
 import XCTest
 import ApplicationServices
 import ScreenCaptureKit
-import AutospeakCore
+@testable import AutospeakCore
 @testable import AutospeakApp
 
 final class ConversationReaderTests: XCTestCase {
@@ -39,6 +39,170 @@ final class ConversationReaderTests: XCTestCase {
     XCTAssertEqual(sender(260), .me)
     XCTAssertEqual(sender(141), .unknown)
     XCTAssertEqual(ConversationReader.directAuthor(article: list, list: list), .unknown)
+  }
+
+  private typealias DiscordRow = (label: ConversationReader.DiscordLabel, hasText: Bool)
+
+  private func discordSenders(_ rows: [DiscordRow?], inherited: ChatMessage.Author = .unknown,
+                              profile: String?, settings: ConversationPreferences) -> [(author: ChatMessage.Author, keep: Bool)] {
+    var group = ConversationReader.DiscordGroup(profile: profile, settings: settings)
+    group.author = inherited
+    return rows.enumerated().map { index, row in
+      group.read(row, index: index, sentAt: Date(timeIntervalSince1970: Double(index)))
+    }
+  }
+
+  func testDiscordSenderCannotCrossAChannelGapDividerOrReorderedTimestamp() {
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    for (next, delay) in [(2, 20.0), (1, 481.0), (1, -1.0)] {
+      var group = ConversationReader.DiscordGroup(profile: "Example", settings: discordSettings())
+      XCTAssertEqual(group.read((.sender("Friend"), true), index: 0, sentAt: start).author, .participant("Friend"))
+      let date = start.addingTimeInterval(delay)
+      XCTAssertEqual(group.read((.continuation, true), index: next, sentAt: date).author, .unknown)
+      XCTAssertEqual(group.read((.continuation, true), index: next + 1, sentAt: date).author, .unknown)
+      XCTAssertEqual(group.read((.sender("Example"), false), index: next + 2, sentAt: date).author, .me)
+    }
+  }
+
+  private func discordSettings() -> ConversationPreferences {
+    var settings = ConversationPreferences()
+    settings.discordDisplayNames = ["Sky"]
+    return settings
+  }
+
+  func testDiscordGroupKeepsItsSenderUntilALabelOrAnUnreadableRow() {
+    let rows: [DiscordRow?] = [
+      (.sender("Friend"), true),
+      (.continuation, false),    // an incoming sticker has nothing to answer
+      (.sender("Example"), true),
+      (.continuation, true),
+      (.continuation, false),    // sent without readable text: still a reply
+      nil,                       // a row without an article ends the group
+      (.continuation, false),
+      (.continuation, true),
+      (.sender(""), true),       // a label which could not be read
+      (.continuation, false),
+      (.sender("Sky"), false),   // server nickname, attachment only
+    ]
+    let result = discordSenders(rows, profile: "Example", settings: discordSettings())
+    XCTAssertEqual(result.map(\.author), [.participant("Friend"), .participant("Friend"), .me, .me, .me,
+                                          .unknown, .unknown, .unknown, .unknown, .unknown, .me])
+    XCTAssertEqual(result.map(\.keep), [true, false, true, true, true, false, false, true, true, false, true])
+    // Never retain a textless row for a sender who could not be identified.
+    let anonymous = discordSenders(rows, profile: nil, settings: .init())
+    XCTAssertTrue(anonymous.allSatisfy { $0.author == .unknown })
+    XCTAssertEqual(anonymous.map(\.keep), rows.map { $0?.hasText ?? false })
+  }
+
+  func testDiscordFirstRowsContinueOnlyTheVerifiedGroupAboveThePage() {
+    let edge: [DiscordRow?] = [(.continuation, false), (.continuation, true), (.sender("Friend"), true), (.continuation, true)]
+    func senders(_ inherited: ChatMessage.Author) -> [ChatMessage.Author] {
+      discordSenders(edge, inherited: inherited, profile: "Example", settings: discordSettings()).map(\.author)
+    }
+    XCTAssertEqual(senders(.me), [.me, .me, .participant("Friend"), .participant("Friend")])
+    XCTAssertEqual(senders(.participant("Other")).prefix(2), [.participant("Other"), .participant("Other")])
+    XCTAssertEqual(senders(.unknown).prefix(2), [.unknown, .unknown])
+    let kept = discordSenders(edge, profile: "Example", settings: discordSettings()).map(\.keep)
+    XCTAssertEqual(kept, [false, true, true, true])
+
+    let first = Date(timeIntervalSince1970: 1_800_000_000)
+    func row(_ seconds: TimeInterval, _ name: String? = nil) -> ConversationReader.DiscordHeader? {
+      .init(id: String(Int(seconds)), sentAt: first.addingTimeInterval(seconds),
+            label: name.map { .sender($0) } ?? .continuation)
+    }
+    func leader(_ above: [ConversationReader.DiscordHeader?]) -> String? {
+      ConversationReader.discordGroupLeader(above: above, first: first)?.name
+    }
+    XCTAssertEqual(leader([row(-10, "Sky")]), "Sky")
+    let found = ConversationReader.discordGroupLeader(
+      above: [row(-10), row(-30), row(-60, "Sky"), row(-90, "Friend")], first: first)
+    XCTAssertEqual(found?.offset, 2)
+    XCTAssertEqual(found?.id, "-60")
+    XCTAssertEqual(found?.name, "Sky")
+    XCTAssertNil(leader([]))
+    XCTAssertNil(leader([row(-10)]))
+    // A divider, another channel's row or an unreadable row is not part of the group.
+    XCTAssertNil(leader([nil, row(-20, "Sky")]))
+    XCTAssertNil(leader([row(-10), nil, row(-20, "Sky")]))
+    XCTAssertNil(leader([row(-10, ""), row(-20, "Sky")]))
+    // Discord would have repeated the sender after a long pause.
+    XCTAssertEqual(leader([row(-480, "Sky")]), "Sky")
+    XCTAssertNil(leader([row(-481, "Sky")]))
+    XCTAssertNil(leader([row(1, "Sky")]))
+    XCTAssertNil(leader([row(481, "Sky")]))
+    XCTAssertNil(leader([row(-10), row(-500, "Sky")]))
+    XCTAssertEqual(leader([row(-400), row(-800, "Sky")]), "Sky")
+  }
+
+  func testDiscordGroupSearchReadsNoRowBeyondTheLabelOrTheLimit() {
+    let first = Date(timeIntervalSince1970: 1_800_000_000)
+    let limit = ConversationReader.discordGroupLookback
+    func search(labelAt position: Int) -> (name: String?, read: Int) {
+      var read = 0
+      let above = (0..<100).lazy.map { index -> ConversationReader.DiscordHeader? in
+        read += 1
+        return .init(id: String(index), sentAt: first.addingTimeInterval(TimeInterval(-index)),
+                     label: index == position ? .sender("Sky") : .continuation)
+      }
+      let name = ConversationReader.discordGroupLeader(above: above, first: first)?.name
+      return (name, read)
+    }
+    XCTAssertEqual(search(labelAt: 3).name, "Sky")
+    XCTAssertEqual(search(labelAt: 3).read, 4)
+    XCTAssertEqual(search(labelAt: limit - 1).name, "Sky")
+    XCTAssertNil(search(labelAt: limit).name)
+    XCTAssertEqual(search(labelAt: limit).read, limit)
+  }
+
+  func testSentDiscordPostsSuppressAReplyAndNeverBecomeTheTargetOrTheTranscript() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let chat = ["are you coming tonight?", "yes around eight", "", "", "see you there"]
+    func history(_ rows: [DiscordRow?], texts: [String]? = nil, inherited: ChatMessage.Author = .unknown,
+                 visibleOnly: Bool = false) -> (history: ConversationHistory, text: String) {
+      let texts = texts ?? chat
+      var settings = discordSettings()
+      if visibleOnly { settings.historyMinutes = 0 }
+      let senders = discordSenders(rows, inherited: inherited, profile: "Example", settings: settings)
+      var messages: [ChatMessage] = []
+      for (index, sender) in senders.enumerated() where sender.keep {
+        messages.append(ChatMessage(rows[index]?.hasText == true ? texts[index] : "", author: sender.author,
+                                    sentAt: now.addingTimeInterval(TimeInterval(index - 60)), id: String(index)))
+      }
+      var history = ConversationHistory()
+      let text = history.read(.init(transcript: "", page: .init(messages: messages)), identity: "discord|synthetic",
+                              now: now, settings: settings).text
+      return (history, text)
+    }
+    // A sticker, a file or a pending upload after the answer has no readable text.
+    let answered = history([(.sender("Friend"), true), (.sender("Example"), true), (.continuation, false)])
+    XCTAssertTrue(answered.history.latestIsOutgoing)
+    XCTAssertEqual(answered.text, "[Speaker 1] are you coming tonight?")
+    XCTAssertFalse(answered.history.turns.contains { $0.author == .me })
+    // The same posts with only an attachment, and no text anywhere in the answer.
+    let media = history([(.sender("Friend"), true), (.sender("Sky"), false), (.continuation, false)])
+    XCTAssertTrue(media.history.latestIsOutgoing)
+    XCTAssertEqual(media.text, "[Speaker 1] are you coming tonight?")
+    // A later incoming post is the only new target.
+    let followUp = history([(.sender("Friend"), true), (.sender("Example"), true), (.continuation, false), nil,
+                            (.sender("Friend"), true)])
+    XCTAssertFalse(followUp.history.latestIsOutgoing)
+    XCTAssertNotEqual(followUp.history.incomingID, answered.history.incomingID)
+    XCTAssertFalse(followUp.text.contains("yes around eight"))
+    // The sender's label is scrolled out of view. Only attachments and a continuation remain.
+    let edge: [DiscordRow?] = [(.continuation, false), (.continuation, false), (.continuation, true)]
+    let own = ["", "", "see you there"]
+    for visibleOnly in [false, true] {
+      let sent = history(edge, texts: own, inherited: .me, visibleOnly: visibleOnly)
+      XCTAssertEqual(sent.history.turns, [])
+      XCTAssertTrue(sent.history.latestIsOutgoing)
+      XCTAssertEqual(sent.text, "")
+      XCTAssertNil(sent.history.incomingID)
+      // Without a verified label these rows have no sender and are not an answer or a target.
+      let unverified = history(edge, texts: own, visibleOnly: visibleOnly)
+      XCTAssertFalse(unverified.history.latestIsOutgoing)
+      XCTAssertEqual(unverified.text, "")
+      XCTAssertNil(unverified.history.incomingID)
+    }
   }
 
   func testFastVerificationRequiresEveryMessageInOrderIncludingRepeats() {

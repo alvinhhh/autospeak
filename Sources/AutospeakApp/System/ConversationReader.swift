@@ -111,10 +111,29 @@ private struct DiscordPost {
   let media: ChatMessage.Media?
   let bodyFrame: CGRect?
 
-  init?(_ node: Node, id: String) {
-    guard let article = node.children.lazy.map(Node.init).first(where: { $0.subrole == "AXDocumentArticle" }) else {
-      return nil
+  private static func article(of node: Node) -> Node? {
+    node.children.lazy.map(Node.init).first(where: { $0.subrole == "AXDocumentArticle" })
+  }
+
+  private static func sender(_ heading: Node, id: String) -> String {
+    guard let user = heading.children.lazy.map(Node.init).first(where: { $0.identifier == "message-username-" + id }),
+          let button = user.children.first else { return "" }
+    return AccessibilityTracker.attr(button, "AXTitle") as? String ?? ""
+  }
+
+  /// Sender label only, for a row above the page. Its body and attachments are never requested.
+  static func label(of node: Node, id: String) -> ConversationReader.DiscordLabel? {
+    guard let article = article(of: node) else { return nil }
+    var label = ConversationReader.DiscordLabel.continuation
+    for child in article.children.prefix(15) {
+      let part = Node(child)
+      if part.role == "AXHeading" { label = .sender(sender(part, id: id)) }
     }
+    return label
+  }
+
+  init?(_ node: Node, id: String) {
+    guard let article = Self.article(of: node) else { return nil }
     row = node.element
     identifier = node.identifier
     self.id = id
@@ -130,11 +149,7 @@ private struct DiscordPost {
       } else if part.identifier == "message-accessories-" + id {
         accessories = part
       } else if part.role == "AXHeading" {
-        sender = ""
-        if let user = part.children.lazy.map(Node.init).first(where: { $0.identifier == "message-username-" + id }),
-           let button = user.children.first {
-          sender = AccessibilityTracker.attr(button, "AXTitle") as? String ?? ""
-        }
+        sender = Self.sender(part, id: id)
       }
     }
     heading = sender
@@ -153,7 +168,10 @@ private struct DiscordPost {
 private struct DiscordSource {
   var profile: (element: AXUIElement, name: String)?
   var posts: [DiscordPost] = []
-  var media = IndexSet()
+  /// Rows which the text markers cannot confirm: attachments, and sent posts without readable text.
+  var direct = IndexSet()
+  /// The row above the page whose label names the sender of the first rows.
+  var leader: (row: AXUIElement, identifier: String, id: String, name: String)?
 }
 
 /// Text markers sometimes omit a Discord attachment or a formatted message.
@@ -171,6 +189,8 @@ private struct DiscordRevision: @unchecked Sendable {
   private let account: AXUIElement
   private let name: SHA256.Digest
   private let posts: [Post]
+  // Its text was never read, so the markers cannot vouch for this row's label.
+  private let leader: (row: AXUIElement, identifier: String, id: String, name: SHA256.Digest)?
 
   private static func digest(_ string: String) -> SHA256.Digest { SHA256.hash(data: Data(string.utf8)) }
 
@@ -178,6 +198,7 @@ private struct DiscordRevision: @unchecked Sendable {
     guard let profile = source.profile else { return nil }
     account = profile.element
     name = Self.digest(profile.name)
+    leader = source.leader.map { ($0.row, $0.identifier, $0.id, Self.digest($0.name)) }
     posts = gaps.map {
       let original = source.posts[$0]
       return Post(row: original.row, identifier: original.identifier, id: original.id,
@@ -188,6 +209,12 @@ private struct DiscordRevision: @unchecked Sendable {
   func matches() -> Bool {
     guard let current = AccessibilityTracker.attr(account, "AXValue") as? String, Self.digest(current) == name else {
       return false
+    }
+    if let leader {
+      let row = Node(leader.row)
+      guard row.identifier == leader.identifier,
+            case .sender(let fresh)? = DiscordPost.label(of: row, id: leader.id),
+            Self.digest(fresh) == leader.name else { return false }
     }
     for saved in posts {
       guard !Task.isCancelled else { return false }
@@ -223,7 +250,7 @@ private struct TranscriptRevision: @unchecked Sendable {
 
   init?(_ list: Node, messages: [ChatMessage], source: DiscordSource?) {
     guard let text = Self.content(list.element),
-          let gaps = ConversationReader.markerGaps(text, messages: messages, media: source?.media ?? []) else { return nil }
+          let gaps = ConversationReader.markerGaps(text, messages: messages, media: source?.direct ?? []) else { return nil }
     if let source {
       guard source.posts.count == messages.count, let revision = DiscordRevision(source, gaps: gaps) else { return nil }
       discord = revision
@@ -375,8 +402,68 @@ struct ConversationReader: Sendable {
     return .participant(name)
   }
 
-  // A media-only post has no message-content node. Inspect only the matching
-  // accessories subtree. Reactions, reply previews and file names are not posts.
+  /// The sender label of one row. An empty name could not be read.
+  enum DiscordLabel: Equatable { case continuation, sender(String) }
+
+  /// A row above the page, reduced to sender metadata.
+  struct DiscordHeader: Equatable {
+    let id: String
+    let sentAt: Date
+    let label: DiscordLabel
+  }
+
+  static let discordGroupLookback = 16
+  /// Limit inherited names to adjacent posts close together in chronological order.
+  static let discordGroupInterval: TimeInterval = 480
+
+  /// The first row read can continue a group whose label is outside the window or scrolled
+  /// out of view. `above` holds the rows directly before it, nearest first, and is consumed
+  /// only up to the label. Anything except an unbroken run of this channel's posts ends
+  /// the search without a sender: a divider, an unreadable row or label, or a longer pause.
+  static func discordGroupLeader(above: some Sequence<DiscordHeader?>, first: Date) -> (offset: Int, id: String, name: String)? {
+    var next = first
+    for (offset, row) in above.prefix(discordGroupLookback).enumerated() {
+      guard let row, (0...discordGroupInterval).contains(next.timeIntervalSince(row.sentAt)) else { return nil }
+      if case .sender(let name) = row.label { return name.isEmpty ? nil : (offset, row.id, name) }
+      next = row.sentAt
+    }
+    return nil
+  }
+
+  /// Stream the selected rows in order. A missing article, divider, omitted row
+  /// or timestamp discontinuity means a continuation has no reliable author.
+  struct DiscordGroup {
+    let profile: String?
+    let settings: ConversationPreferences
+    var author: ChatMessage.Author = .unknown
+    private var previous: (index: Int, date: Date)?
+
+    init(profile: String?, settings: ConversationPreferences) {
+      self.profile = profile
+      self.settings = settings
+    }
+
+    mutating func read(_ row: (label: DiscordLabel, hasText: Bool)?, index: Int, sentAt: Date)
+        -> (author: ChatMessage.Author, keep: Bool) {
+      defer { previous = (index, sentAt) }
+      guard let row else {
+        author = .unknown
+        return (.unknown, false)
+      }
+      if case .sender(let name) = row.label {
+        author = discordAuthor(name, profile: profile, settings: settings)
+      } else if let previous, index != previous.index + 1 ||
+                  !(0...discordGroupInterval).contains(sentAt.timeIntervalSince(previous.date)) {
+        author = .unknown
+      }
+      // A sticker, file or pending upload with no readable text still answers
+      // the previous post when the sender is confirmed as the current user.
+      return (author, row.hasText || author == .me)
+    }
+  }
+
+  // For media-only posts use the matching accessories subtree. Reactions,
+  // reply previews and file names do not establish a message body.
   static func mediaType(role: String, description: String, width: CGFloat) -> ChatMessage.Media? {
     guard width >= 48 else { return nil }
     if role == "AXButton" {
@@ -502,45 +589,61 @@ struct ConversationReader: Sendable {
     var source = DiscordSource(profile: discordProfile())
     var regions = MessageRegions()
     var rows: [ChatMessage] = []
-    var author = ChatMessage.Author.unknown
     var matched = false
-    var previous: (node: Node, id: String, sentAt: Date, visible: Bool)?
-    var candidates: [(node: Node, id: String, sentAt: Date, visible: Bool)] = []
+    typealias Candidate = (index: Int, node: Node, id: String, sentAt: Date, visible: Bool)
+    var previous: Candidate?
+    var candidates: [Candidate] = []
     let cutoff = dates.now.addingTimeInterval(-anchor.settings.window)
-    for element in list.children.suffix(limit) {
+    let children = list.children
+    for index in children.indices.suffix(limit) {
       if Task.isCancelled { return unavailable }
-      let row = Node(element)
+      let row = Node(children[index])
       guard let info = MessageTimestamps.discordID(row.identifier, inChannel: channel) else { continue }
       matched = true
       let visible = row.frame.height > 1 && row.frame.intersects(list.frame)
       if anchor.settings.window == 0 && !visible { continue }
       if anchor.settings.window > 0 && info.sentAt < cutoff {
-        previous = (row, info.id, info.sentAt, visible)
+        previous = (index, row, info.id, info.sentAt, visible)
         continue
       }
       // Keep a preceding label for split sensitive values. The history filter
       // removes this out-of-window row after cross-message redaction.
       if let previous, candidates.isEmpty { candidates.append(previous) }
-      candidates.append((row, info.id, info.sentAt, visible))
+      candidates.append((index, row, info.id, info.sentAt, visible))
     }
-    for info in candidates {
+    let profile = source.profile?.name
+    var group = DiscordGroup(profile: profile, settings: anchor.settings)
+    for (offset, info) in candidates.enumerated() {
       if Task.isCancelled { return unavailable }
       guard let post = DiscordPost(info.node, id: info.id) else {
+        _ = group.read(nil, index: info.index, sentAt: info.sentAt)
         if collectRegions { regions.record(row: info.node.frame, body: nil, author: .unknown) }
-        author = .unknown
         continue
       }
-      if let name = post.heading {
-        author = Self.discordAuthor(name, profile: source.profile?.name, settings: anchor.settings)
+      // Only the first row can inherit a label from outside the selected page.
+      if offset == 0, post.heading == nil, profile != nil || !anchor.settings.discordDisplayNames.isEmpty {
+        let above = children[..<info.index].reversed().lazy.map { element -> DiscordHeader? in
+          guard !Task.isCancelled else { return nil }
+          let row = Node(element)
+          guard let prior = MessageTimestamps.discordID(row.identifier, inChannel: channel),
+                let label = DiscordPost.label(of: row, id: prior.id) else { return nil }
+          return DiscordHeader(id: prior.id, sentAt: prior.sentAt, label: label)
+        }
+        if let leader = Self.discordGroupLeader(above: above, first: info.sentAt) {
+          group.author = Self.discordAuthor(leader.name, profile: profile, settings: anchor.settings)
+          source.leader = (children[info.index - 1 - leader.offset], "chat-messages-" + channel + "-" + leader.id,
+                           leader.id, leader.name)
+        }
       }
+      let sender = group.read((post.heading.map(DiscordLabel.sender) ?? .continuation, !post.text.isEmpty),
+                              index: info.index, sentAt: info.sentAt)
       if collectRegions, info.visible {
-        regions.record(row: info.node.frame, body: post.text.isEmpty ? nil : post.bodyFrame, author: author)
+        regions.record(row: info.node.frame, body: post.text.isEmpty ? nil : post.bodyFrame, author: sender.author)
       }
-      // An outgoing media-only post also answers the previous message.
-      guard !post.text.isEmpty else { continue }
-      if post.media != nil { source.media.insert(rows.count) }
+      guard sender.keep else { continue }
+      if post.media != nil || post.text.isEmpty { source.direct.insert(rows.count) }
       source.posts.append(post)
-      rows.append(ChatMessage(post.text, author: author, sentAt: info.sentAt, id: info.id,
+      rows.append(ChatMessage(post.text, author: sender.author, sentAt: info.sentAt, id: info.id,
                               visible: info.visible, media: post.media))
     }
     // A pending route transition must never fall back to a screenshot of the previous channel.
