@@ -4,6 +4,7 @@ import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
+import os
 
 // Fictional text only. This executable has no window reader, keyboard tap or editor access.
 private struct Counts {
@@ -42,6 +43,7 @@ private struct Counts {
     var inputs = [String]()
     let verified: Bool
     let patch: CGImage
+    var onVerify: @Sendable () -> Void = {}
 
     init(count: Int, verified: Bool, model: CodexBackend?) {
         self.verified = verified
@@ -68,7 +70,10 @@ private struct Counts {
     }
 
     func page() -> ConversationPage {
-        if verified { return ConversationPage(messages: rows, verifyUnchanged: { true }) }
+        if verified {
+            let onVerify = self.onVerify
+            return ConversationPage(messages: rows, verifyUnchanged: { onVerify(); return true })
+        }
         return ConversationPage(messages: rows)
     }
 
@@ -172,6 +177,104 @@ private struct Counts {
         ("guess what happened", nil), ("is there room for one more?", nil)
     ]
 
+    private static let editors: [(name: String, bundle: String, app: String, title: String, url: String?, role: String,
+                                  label: String?, placeholder: String?)] = [
+        ("discord", "com.hnc.Discord", "Discord", "#weekend-plans | Example Server - Discord",
+         "https://discord.com/channels/100000000000000001/100000000000000002", "AXTextArea",
+         "Message #weekend-plans", "Message #weekend-plans"),
+        ("messages", "com.apple.MobileSMS", "Messages", "Sample Friend", nil, "AXTextField", "Message", "iMessage"),
+        ("instagram", "com.google.Chrome", "Google Chrome", "Instagram • Messages",
+         "https://www.instagram.com/direct/t/100000000000003/", "AXTextArea", "Message", "Message...")
+    ]
+
+    /// Repeat the notification and page check for an untouched composer. The
+    /// live field is rebuilt for each query like an Accessibility read. This
+    /// excludes the cost of actual Accessibility calls in either version.
+    @MainActor private static func measureEditors(check: Bool, soak: Bool) async throws {
+        @MainActor final class Tally { var focus = 0 }
+        let n = soak ? 20_000 : 2_000
+        for editor in editors {
+            let page = OSAllocatedUnfairLock(initialState: 0)
+            let id = UUID()
+            func field() -> FocusedComposerSnapshot {
+                // Do not let shared string storage make equality look free.
+                func fresh(_ text: String) -> String { String(decoding: Array(text.utf8), as: UTF8.self) }
+                return FocusedComposerSnapshot(
+                    focusToken: id, bundleIdentifier: fresh(editor.bundle), appName: fresh(editor.app),
+                    windowTitle: fresh(editor.title), browserURL: editor.url.map(fresh), windowID: 10,
+                    windowFrameAX: CGRect(x: 0, y: 0, width: 1200, height: 750),
+                    inputFrameAX: CGRect(x: 300, y: 700, width: 720, height: 34),
+                    contentFrameAX: CGRect(x: 260, y: 40, width: 940, height: 710),
+                    caretFrameAX: CGRect(x: 305, y: 710, width: 0, height: 15), axRole: fresh(editor.role),
+                    axDescription: editor.label.map(fresh), isSecureField: false, isEmpty: true,
+                    placeholderValue: editor.placeholder.map(fresh), processID: 42)
+            }
+            var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+            config.conversation.continueWhileTyping = true
+            let data = Replay(count: 56, verified: true, model: nil)
+            data.onVerify = { page.withLock { $0 += 1 } }
+            let tally = Tally()
+            let c = AutospeakCoordinator(config: config, backend: data, capturer: data, inserter: data)
+            c.focusRevalidator = { tally.focus += 1; return field() }
+            var publications = 0
+            let observer = c.objectWillChange.sink { publications += 1 }
+            defer { observer.cancel() }
+            await c.handleFocusUpdate(field())
+            await c.pollCaptureIfNeeded()
+            guard let token = c.activeDisplayedToken else {
+                throw NSError(domain: "editor/\(editor.name) has no reply", code: 12)
+            }
+            for _ in 0..<100 {
+                await c.handleFocusUpdate(field())
+                await c.pollCaptureIfNeeded()
+            }
+            let reads = data.reads, patches = data.patches, calls = data.calls, bytes = data.promptBytes
+            let focus = tally.focus, pages = page.withLock { $0 }, published = publications
+            var latencies = [Double]()
+            latencies.reserveCapacity(n)
+            let before = Counts()
+            for i in 1...n {
+                let start = DispatchTime.now().uptimeNanoseconds
+                await c.handleFocusUpdate(field())
+                await c.pollCaptureIfNeeded()
+                latencies.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+                guard c.activeDisplayedToken == token else {
+                    throw NSError(domain: "editor/\(editor.name) lost its Tab reply", code: 13)
+                }
+                if check, tally.focus - focus != 2 * i || page.withLock({ $0 }) - pages != i {
+                    throw NSError(domain: "editor/\(editor.name) missed a focus or page check", code: 6)
+                }
+            }
+            let after = Counts()
+            latencies.sort()
+            let stats: [String: Any] = [
+                "scenario": "editor/" + editor.name, "n": n, "rows": 56, "cpuMS": after.cpu - before.cpu,
+                "cpuUSPerCheck": (after.cpu - before.cpu) * 1000 / Double(n),
+                "ms50": latencies[(n - 1) / 2], "ms95": latencies[Int(ceil(Double(n) * 0.95)) - 1],
+                "msMean": latencies.reduce(0, +) / Double(n), "memBytes": after.footprint, "peakBytes": after.peak,
+                "writes": after.logicalWrites - before.logicalWrites, "wakeups": after.wakeups - before.wakeups,
+                "focusReads": tally.focus - focus, "pageChecks": page.withLock { $0 } - pages,
+                "reads": data.reads - reads, "patches": data.patches - patches, "requests": data.calls - calls,
+                "promptBytes": data.promptBytes - bytes, "publications": publications - published
+            ]
+            print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+            fflush(stdout)
+            if check {
+                func require(_ condition: Bool, _ detail: String) throws {
+                    if !condition { throw NSError(domain: "editor/\(editor.name) regression, \(detail)", code: 6) }
+                }
+                try require(data.reads == reads && data.patches == patches, "reread an unchanged page")
+                try require(data.calls == calls && data.promptBytes == bytes, "unexpected model traffic")
+                try require(publications == published, "published unchanged display state")
+                try require(latencies[Int(ceil(Double(n) * 0.95)) - 1] < 2, "slow p95")
+                try require(after.footprint < before.footprint + 16_777_216, "growing memory")
+            }
+            await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
+            guard data.inputs == [token.text] else { throw NSError(domain: "unexpected insertion", code: 3) }
+            c.clearMemory()
+        }
+    }
+
     static func snapshot(_ id: UUID, _ draft: String? = nil) -> FocusedComposerSnapshot {
         .init(focusToken: id, bundleIdentifier: "com.apple.MobileSMS", appName: "Messages", windowTitle: "Example",
               windowID: 10, windowFrameAX: CGRect(x: 0, y: 0, width: 1200, height: 750),
@@ -193,9 +296,9 @@ private struct Counts {
 
     @MainActor static func run() async throws {
         let args = CommandLine.arguments.dropFirst()
-        let known: Set<String> = ["--codex", "--novel", "--focused", "--mixed", "--check", "--soak", "--render", "--burst"]
+        let known: Set<String> = ["--codex", "--novel", "--focused", "--mixed", "--check", "--soak", "--render", "--burst", "--editor"]
         guard args.allSatisfy(known.contains),
-              args.filter({ ["--novel", "--mixed", "--render", "--burst"].contains($0) }).count <= 1 else {
+              args.filter({ ["--novel", "--mixed", "--render", "--burst", "--editor"].contains($0) }).count <= 1 else {
             throw NSError(domain: "Choose one workload and use only supported flags", code: 10)
         }
         let live = args.contains("--codex")
@@ -205,11 +308,16 @@ private struct Counts {
         let burst = args.contains("--burst")
         let check = args.contains("--check")
         let soak = args.contains("--soak")
-        guard !live || !(check || soak || burst || mixedOnly || args.contains("--render")) else {
+        guard !live || !(check || soak || burst || mixedOnly || args.contains("--render") || args.contains("--editor")) else {
             throw NSError(domain: "Only the default and novel replays support live requests", code: 5)
         }
         if args.contains("--render") {
             try measureRendering(check: check)
+            return
+        }
+        if args.contains("--editor") {
+            guard !focused else { throw NSError(domain: "--focused is for the default replay", code: 10) }
+            try await measureEditors(check: check, soak: soak)
             return
         }
         let cases = live ? [("model", 24, false)] : (focused || mixedOnly) ? [("stable", 24, false)] :

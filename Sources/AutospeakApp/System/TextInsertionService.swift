@@ -20,7 +20,7 @@ final class TextInsertionService: TextInserting {
   }
 
   func insertAndCheck(_ text: String, into snapshot: FocusedComposerSnapshot) async -> InsertionResult {
-    guard !isInserting else { return .failed }
+    guard !Task.isCancelled, !isInserting else { return .failed }
     isInserting = true
     defer { isInserting = false }
 
@@ -62,6 +62,7 @@ final class TextInsertionService: TextInserting {
       } else if let selection, selection.length != 0 {
         return .failed
       }
+      guard !Task.isCancelled, !IsSecureEventInputEnabled() else { return .failed }
       if let acceptedKey {
         guard snapshot.axRole == "AXTextArea", key == kAXSelectedTextAttribute,
               let selection, selection.length == 0,

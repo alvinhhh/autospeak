@@ -125,4 +125,92 @@ final class PrivacyGuardTests: XCTestCase {
         XCTAssertFalse(guarder.redactSensitivePatterns(in: multiline).contains("948271"))
         XCTAssertFalse(guarder.containsSensitivePatterns(in: "yo wanna grab ramen tonight at 7?"))
     }
+
+    /// Fields that decide eligibility but are not part of the focus identity
+    /// must be checked again even when the element and conversation are the same.
+    @MainActor func testSameFieldIsClassifiedAgainWhenAnyPrivacyPropertyChanges() async throws {
+        @MainActor final class Editor: WindowContextCapturing, TextInserting {
+            var inserts = 0
+            func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
+                .init(transcript: "", page: .init(messages: [.init("Which album is worth hearing?", author: .other, id: "1")]))
+            }
+            func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool { inserts += 1; return true }
+        }
+        let token = UUID()
+        func field(title: String = "Instagram", url: String = "https://www.instagram.com/direct/t/42/",
+                   app: String = "com.google.Chrome", role: String = "AXTextArea", subrole: String? = nil,
+                   label: String? = "Message", placeholder: String? = "Message...",
+                   secure: Bool = false, privateWindow: Bool = false) -> FocusedComposerSnapshot {
+            FocusedComposerSnapshot(focusToken: token, bundleIdentifier: app, appName: "Google Chrome",
+                windowTitle: title, browserURL: url, windowID: 7,
+                windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 700),
+                inputFrameAX: CGRect(x: 250, y: 640, width: 600, height: 40),
+                axRole: role, axSubrole: subrole, axDescription: label, isSecureField: secure,
+                isPrivateWindow: privateWindow, isEmpty: true, placeholderValue: placeholder, processID: 42)
+        }
+        let changed: [(String, FocusedComposerSnapshot)] = [
+            ("secure flag", field(secure: true)), ("secure role", field(role: "AXSecureTextField")),
+            ("secure subrole", field(subrole: "AXSecureTextField")), ("search subrole", field(subrole: "AXSearchField")),
+            ("role", field(role: "AXButton")), ("private window", field(privateWindow: true)),
+            ("description", field(label: "Password")), ("placeholder", field(placeholder: "Search")),
+            ("labels", field(label: nil, placeholder: nil)), ("title", field(title: "My Bank")),
+            ("route", field(url: "https://www.instagram.com/accounts/edit/")),
+            ("scheme", field(url: "http://www.instagram.com/direct/t/42/")), ("app", field(app: "com.example.editor"))
+        ]
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.excludedTitleKeywords = ["bank"]
+        func ready(_ live: @escaping @MainActor () -> FocusedComposerSnapshot?) async throws
+            -> (AutospeakCoordinator, Editor, DisplayedSuggestionToken) {
+            let editor = Editor()
+            let c = AutospeakCoordinator(config: config, backend: MockSuggestionBackend(), capturer: editor, inserter: editor)
+            c.focusRevalidator = live
+            await c.handleFocusUpdate(field())
+            await c.pollCaptureIfNeeded()
+            await c.handleFocusUpdate(field())
+            await c.pollCaptureIfNeeded()
+            return (c, editor, try XCTUnwrap(c.activeDisplayedToken))
+        }
+        for (name, altered) in changed {
+            var live = field()
+            for viaTab in [false, true] {
+                live = field()
+                let (c, editor, reply) = try await ready { live }
+                live = altered
+                if viaTab { await c.handleKeyEvent(.tab(modifiers: []), expectedToken: reply) }
+                else {
+                    await c.pollCaptureIfNeeded()
+                    XCTAssertNil(c.activeDisplayedToken, name)
+                    XCTAssertNil(c.activeSnapshot, name)
+                }
+                XCTAssertEqual(editor.inserts, 0, name)
+            }
+            live = field()
+            let (c, _, _) = try await ready { live }
+            await c.handleFocusUpdate(altered)
+            XCTAssertNil(c.activeSnapshot, name)
+            XCTAssertNil(c.activeApp, name)
+            XCTAssertNil(c.activeDisplayedToken, name)
+            await c.handleFocusUpdate(field())
+            XCTAssertEqual(c.activeApp, .instagram, name)
+        }
+
+        let settings: [(String, (inout AutospeakConfig) -> Void)] = [
+            ("paused", { $0.isEnabled = false }), ("app off", { $0.enabledApps.remove(.instagram) }),
+            ("app excluded", { $0.excludedBundleIDs.insert("com.google.Chrome") }),
+            ("browser off", { $0.enabledBrowserBundleIDs = [] }),
+            ("title excluded", { $0.excludedTitleKeywords.append("instagram") })
+        ]
+        for (name, change) in settings {
+            let (c, editor, reply) = try await ready { field() }
+            change(&c.config)
+            XCTAssertNil(c.activeSnapshot, name)
+            await c.handleKeyEvent(.tab(modifiers: []), expectedToken: reply)
+            await c.handleFocusUpdate(field())
+            XCTAssertNil(c.activeSnapshot, name)
+            XCTAssertNil(c.activeApp, name)
+            await c.pollCaptureIfNeeded()
+            XCTAssertNil(c.activeDisplayedToken, name)
+            XCTAssertEqual(editor.inserts, 0, name)
+        }
+    }
 }

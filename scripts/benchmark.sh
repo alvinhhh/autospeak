@@ -53,7 +53,13 @@ fi
 swiftc -O -parse-as-library -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
     Benchmarks/Replay.swift -o "$scratch/replay"
 "$scratch/replay" "$@"
-if [[ " $* " == *" --check "* && " $* " != *" --mixed "* && " $* " != *" --render "* && " $* " != *" --novel "* && " $* " != *" --burst "* ]]; then
+if [[ " $* " == *" --check "* && " $* " != *" --mixed "* && " $* " != *" --render "* && " $* " != *" --novel "* && " $* " != *" --burst "* &&
+      " $* " != *" --editor "* ]]; then
+  if [[ " $* " == *" --soak "* ]]; then
+    "$scratch/replay" --editor --check --soak
+  else
+    "$scratch/replay" --editor --check
+  fi
   "$scratch/replay" --burst --check
   "$scratch/replay" --mixed --check
   "$scratch/replay" --novel --check
