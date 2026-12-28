@@ -1,11 +1,25 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Metal
 import llama
 
 // In serving mode requests and replies are bounded JSON lines on the
 // parent's private pipes. The standalone runtime check never opens a model.
 private enum Failure: Error { case model, request, decode }
+
+// Some macOS guests expose a virtual Metal device that accepts compilation
+// but stalls on model evaluation. Select the CPU before backend registration.
+private func configureDevice() throws -> Bool {
+    var guest: Int32 = 0
+    var size = MemoryLayout.size(ofValue: guest)
+    let virtualMachine = sysctlbyname("kern.hv_vmm_present", &guest, &size, nil, 0) == 0 && guest != 0
+    if !virtualMachine, let device = MTLCreateSystemDefaultDevice(), !device.name.lowercased().contains("virtual") {
+        return true
+    }
+    guard setenv("GGML_METAL_DEVICES", "0", 1) == 0 else { throw Failure.model }
+    return false
+}
 
 private func checkedFile(_ path: String, digest: String) throws -> UnsafeMutablePointer<FILE> {
     let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
@@ -77,9 +91,9 @@ private final class Engine {
         return (fragment, matching)
     }
 
-    init(file: UnsafeMutablePointer<FILE>) throws {
+    init(file: UnsafeMutablePointer<FILE>, useMetal: Bool) throws {
         var options = llama_model_default_params()
-        options.n_gpu_layers = -1
+        options.n_gpu_layers = useMetal ? -1 : 0
         guard let model = llama_model_load_from_file_ptr(file, options),
               let vocab = llama_model_get_vocab(model) else { throw Failure.model }
         self.model = model
@@ -113,8 +127,9 @@ private final class Engine {
         options.n_batch = 512
         options.n_ubatch = 512
         options.n_outputs_max = UInt32(count)
-        options.n_threads = 4
-        options.n_threads_batch = 4
+        let threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
+        options.n_threads = threads
+        options.n_threads_batch = threads
         guard let context = llama_init_from_model(model, options) else { throw Failure.model }
         self.context = context
         guard llama_n_ctx_seq(context) >= length else { throw Failure.decode }
@@ -196,8 +211,15 @@ private final class Engine {
                   !logits || llama_batch_ext_set_output_logits(batch, index, true) else { throw Failure.decode }
             return index
         }
+        var lastProgress = ContinuousClock.now
         func evaluate() throws {
             guard llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0 else { throw Failure.decode }
+            // Report completed work only. A slow CPU can take longer on
+            // three continuations than on the initial batch of input.
+            if signalProgress, lastProgress.duration(to: .now) >= .seconds(4) {
+                try FileHandle.standardOutput.write(contentsOf: Data([0x16]))
+                lastProgress = .now
+            }
         }
         // Bound how long a change of chat or draft has to wait on a large
         // history. A normal short request can still run in a single batch.
@@ -212,11 +234,6 @@ private final class Engine {
                 _ = try add(input[i], position: Int32(i), sequence: 0, logits: i == input.count - 1)
             }
             try evaluate()
-            if signalProgress, end < input.count, end.isMultiple(of: 1024) {
-                // Only advance the inactivity timeout after real progress.
-                // Raw control bytes cannot occur in an encoded JSON string.
-                try FileHandle.standardOutput.write(contentsOf: Data([0x16]))
-            }
         }
 
         var completedPrefix = prefix
@@ -238,7 +255,7 @@ private final class Engine {
         }
 
         // Share one prompt evaluation. Decode three separate continuations in
-        // the same GPU batch and drop each sequence as soon as its reply ends.
+        // the same batch and drop each sequence as soon as its reply ends.
         for i in 0..<count {
             samplers.append(try sampler(i))
             if i != 0 { llama_memory_seq_cp(memory, 0, Int32(i), -1, -1) }
@@ -319,6 +336,7 @@ private func serve(_ engine: Engine, signalReady: Bool) throws {
 }
 
 private func run() throws {
+    let useMetal = try configureDevice()
     if CommandLine.arguments.dropFirst().first == "--check-runtime" {
         guard CommandLine.arguments.count == 2 else { throw Failure.request }
         llama_log_set({ _, _, _ in }, nil)
@@ -326,6 +344,7 @@ private func run() throws {
         defer { llama_backend_free() }
         guard let sampler = llama_sampler_init_greedy() else { throw Failure.model }
         llama_sampler_free(sampler)
+        print("Inference device selection: " + (useMetal ? "Metal" : "CPU"))
         return
     }
     let ready = CommandLine.arguments.count == 4 && CommandLine.arguments[3] == "--ready"
@@ -335,7 +354,7 @@ private func run() throws {
     llama_log_set({ _, _, _ in }, nil)
     llama_backend_init()
     defer { llama_backend_free() }
-    try serve(Engine(file: file), signalReady: ready)
+    try serve(Engine(file: file, useMetal: useMetal), signalReady: ready)
 }
 
 do { try run() } catch { exit(1) }

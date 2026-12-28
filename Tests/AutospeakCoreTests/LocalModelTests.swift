@@ -250,6 +250,20 @@ import XCTest
         XCTAssertEqual(launches.withLock { $0 }, 1)
     }
 
+    func testColdStartAndFirstReplyHaveSeparateInactivityBudgets() throws {
+        let script = #"""
+        sleep 0.35
+        printf '\006'
+        read -r line
+        sleep 0.35
+        printf '["first reply"]\n'
+        """#
+        let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                                          arguments: ["-c", script], timeout: .milliseconds(560),
+                                          waitsForReady: true)
+        XCTAssertEqual(try worker.exchange(Data("[]\n".utf8)), ["first reply"])
+    }
+
     func testWorkerAcceptsProgressOnlyBeforeACompleteReply() throws {
         let script = #"""
         read -r line

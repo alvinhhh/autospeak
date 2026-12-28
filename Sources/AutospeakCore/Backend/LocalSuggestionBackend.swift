@@ -160,13 +160,15 @@ final class LocalModelWorker {
             if awaitingReady {
                 guard n == 1, buffer[0] == 0x06 else { throw LocalModelFailure.inference }
                 awaitingReady = false
+                // Loading and verifying weights shouldn't use up the first
+                // reply's inactivity budget. Keep the overall deadline.
+                deadline = min(stop, ContinuousClock.now + timeout)
                 continue
             }
             let part = buffer[..<n]
             let data = bytes.isEmpty ? part.drop(while: { $0 == 0x16 }) : part
             if data.count != n, !interrupted {
-                // A long full-history prefill reports completed batches. A
-                // stalled worker or a cancelled draft still times out quickly.
+                // Only completed batches extend the inactivity deadline.
                 deadline = min(stop, ContinuousClock.now + timeout)
             }
             guard bytes.count + data.count <= 32_768 else { throw LocalModelFailure.inference }
