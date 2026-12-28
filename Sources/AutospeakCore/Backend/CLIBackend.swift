@@ -122,26 +122,48 @@ public final class CLIBackend: SuggestionBackend, Sendable {
     public func updateConfig(_ value: AutospeakConfig) { config.withLock { $0 = value } }
 
     public func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
+        try Task.checkCancellation()
         let cfg = config.withLock { $0 }
         guard cfg.isEnabled else { throw CancellationError() }
         let codex = CodexBackend(config: cfg)
         if cfg.provider == .codex { return try await codex.generateSuggestions(for: request) }
+
+        // Share the runner's one-day cap across the entire request, including Ollama's model check.
+        guard cfg.codexTimeoutSeconds.isFinite, cfg.codexTimeoutSeconds > 0 else { throw CLIError.timedOut }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(min(cfg.codexTimeoutSeconds, 86_400)))
         guard let executable = cfg.provider.executable(custom: cfg.providerExecutable) else {
+            try Task.checkCancellation()
             throw CLIError.unavailable(cfg.provider)
         }
         return try await codex.withRequestDirectory { directory in
+            @discardableResult
+            func remainingTime() throws -> TimeInterval {
+                try Task.checkCancellation()
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                guard remaining > .zero else { throw CLIError.timedOut }
+                return remaining / .seconds(1)
+            }
+
             let command = try TextInvocation(config: cfg, request: request, directory: directory)
             func invoke(_ arguments: [String], input: Data) async throws -> (Int32, Data?) {
                 let output = CLIOutput()
+                let timeout = try remainingTime()
+                let status: Int32
                 do {
-                    let result = try await FoundationCodexProcessRunner(textOutput: output).run(
+                    status = try await FoundationCodexProcessRunner(textOutput: output).run(
                         executable: executable, arguments: arguments, stdin: input, directory: directory,
-                        timeout: cfg.codexTimeoutSeconds)
-                    try Task.checkCancellation()
-                    return (result.status, output.data)
-                } catch is CancellationError { throw CancellationError() }
-                catch AutospeakError.codexTimedOut { throw CLIError.timedOut }
-                catch { throw CLIError.failed(cfg.provider) }
+                        timeout: timeout).status
+                } catch {
+                    try remainingTime()
+                    switch error {
+                    case is CancellationError: throw error
+                    case AutospeakError.codexTimedOut: throw CLIError.timedOut
+                    default: throw CLIError.failed(cfg.provider)
+                    }
+                }
+                // A process can exit before expiry while its pipes finish draining after it.
+                try remainingTime()
+                return (status, output.data)
             }
             if command.provider == .ollama, let model = command.model {
                 // An unknown name makes 'ollama run' initiate a download.
@@ -150,7 +172,9 @@ public final class CLIBackend: SuggestionBackend, Sendable {
             let (status, bytes) = try await invoke(command.arguments, input: command.input)
             guard status == 0 else { throw CLIError.failed(cfg.provider) }
             guard let bytes else { throw CLIError.invalid }
-            return try command.parse(bytes, config: cfg, request: request)
+            let bundle = try command.parse(bytes, config: cfg, request: request)
+            try remainingTime()
+            return bundle
         }
     }
 

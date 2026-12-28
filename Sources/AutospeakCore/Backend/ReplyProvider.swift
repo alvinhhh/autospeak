@@ -31,8 +31,7 @@ public enum ReplyProvider: String, CaseIterable, Codable, Sendable {
 
     public func acceptsModel(_ value: String?) -> Bool {
         guard let value, !value.isEmpty else { return !requiresModel }
-        return CodexModel.isValidID(value) && !value.hasPrefix("/") &&
-            !value.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
+        return CodexModel.isValidID(value)
     }
 
     func searchPaths(home: URL) -> [String] {

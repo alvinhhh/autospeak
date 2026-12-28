@@ -187,4 +187,62 @@ import XCTest
         do { _ = try await backend.generateSuggestions(for: request()); XCTFail() }
         catch CLIError.timedOut {}
     }
+
+    func testAlreadyCancelledRequestDoesNotReportExecutableError() async throws {
+        var config = AutospeakConfig()
+        config.provider = .claude
+        config.providerExecutable = "/missing/offline-cli"
+        let backend = CLIBackend(config: config)
+        do { _ = try await backend.generateSuggestions(for: request()); XCTFail("Missing CLI succeeded") }
+        catch CLIError.unavailable(.claude) {}
+
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await backend.generateSuggestions(for: request())
+        }
+        do { _ = try await task.value; XCTFail("Canceled request returned suggestions") }
+        catch is CancellationError {}
+        catch { XCTFail("Canceled request reported \(error)") }
+    }
+
+    func testOllamaPreflightAndGenerationShareRequestTimeout() async throws {
+        let cli = try fixture(#"""
+        if [ "$1" = show ]; then
+          sleep 0.6
+          exit 0
+        fi
+        test "$1" = run
+        : > "$0.started"
+        sleep 0.7
+        : > "$0.finished"
+        printf '%s\n' '{"suggestions":["too late"]}'
+        """#)
+        var config = AutospeakConfig()
+        config.provider = .ollama
+        config.providerModel = "offline-model"
+        config.providerExecutable = cli.path
+        config.codexTimeoutSeconds = 1
+        do {
+            _ = try await CLIBackend(config: config).generateSuggestions(for: request())
+            XCTFail("Preflight and generation exceeded the request timeout")
+        } catch CLIError.timedOut {}
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cli.path + ".started"), "Preflight must succeed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cli.path + ".finished"), "Generation got a fresh timeout")
+    }
+
+    func testInvalidTimeoutDoesNotLaunchPreflight() async throws {
+        let cli = try fixture(#": > "$0.started""#)
+        var config = AutospeakConfig()
+        config.provider = .ollama
+        config.providerModel = "offline-model"
+        config.providerExecutable = cli.path
+        for timeout in [0, -1, TimeInterval.nan, .infinity] {
+            config.codexTimeoutSeconds = timeout
+            do {
+                _ = try await CLIBackend(config: config).generateSuggestions(for: request())
+                XCTFail("Accepted invalid timeout \(timeout)")
+            } catch CLIError.timedOut {}
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cli.path + ".started"))
+    }
 }

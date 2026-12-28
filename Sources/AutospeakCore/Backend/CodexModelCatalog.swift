@@ -22,8 +22,9 @@ public struct CodexModel: Identifiable, Equatable, Sendable {
     public let speeds: [CodexSpeed]
 
     public static func isValidID(_ value: String) -> Bool {
-        !value.isEmpty && value.utf8.count <= 128 && !value.hasPrefix("-") &&
-            value.range(of: #"[^A-Za-z0-9._:/-]"#, options: .regularExpression) == nil
+        !value.isEmpty && value.utf8.count <= 128 && !value.hasPrefix("-") && !value.hasPrefix("/") &&
+            value.range(of: #"[^A-Za-z0-9._:/-]"#, options: .regularExpression) == nil &&
+            !value.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
     }
 
     public static func available() -> [CodexModel] {
@@ -43,13 +44,15 @@ public struct CodexModel: Identifiable, Equatable, Sendable {
 
     static func parse(_ data: Data) -> [CodexModel] {
         guard let cache = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rows = cache["models"] as? [[String: Any]] else { return [] }
+              let rows = cache["models"] as? [Any] else { return [] }
         var seen = Set<String>()
-        return rows.compactMap { row in
-            guard row["visibility"] as? String == "list",
+        return rows.compactMap { entry in
+            guard let row = entry as? [String: Any], row["visibility"] as? String == "list",
                   let id = row["slug"] as? String, isValidID(id), seen.insert(id).inserted else { return nil }
             let name = PromptSanitizer.sanitizeSingleLinePreserveEmoji(row["display_name"] as? String ?? id)
-            let tiers = (row["service_tiers"] as? [[String: Any]])?.compactMap { $0["id"] as? String } ?? []
+            let tiers = (row["service_tiers"] as? [Any] ?? []).compactMap {
+                ($0 as? [String: Any])?["id"] as? String
+            }
             return .init(id: id, name: name.isEmpty || name.count > 80 ? id : name,
                          speeds: CodexSpeed.allCases.filter { $0 == .standard || tiers.contains($0.rawValue) })
         }
