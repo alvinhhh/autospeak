@@ -5,44 +5,55 @@ cd "$(dirname "$0")/.."
 if [[ "$*" == "--idle" ]]; then
   exec swift Benchmarks/Idle.swift "$(pgrep -x AutospeakApp || true)"
 fi
+bundle="$PWD/dist/Autospeak.app"
+full=false
+if [[ " $* " == *" --full-offline "* ]]; then
+  case "$*" in
+    "--full-offline") set -- --check ;;
+    "--full-offline --soak") set -- --check --soak ;;
+    *) printf 'Usage: %s --full-offline [--soak]\n' "$0" >&2; exit 2 ;;
+  esac
+  full=true
+  codesign --verify --deep --strict "$bundle"
+  "$bundle/Contents/MacOS/AutospeakInference" --check-runtime >&2
+fi
+
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 swift build -c release --jobs 3 --target AutospeakCore -Xswiftc -Osize >&2
 bin=$(swift build -c release --show-bin-path)
-build_switching() {
-  swiftc -O -swift-version 6 -parse-as-library -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
-    Benchmarks/WorkerUsage.swift Benchmarks/Switching.swift -o "$scratch/switching"
+core=(-parse-as-library -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o)
+build_worker_test() {
+  swiftc -O -swift-version 6 "${core[@]}" Benchmarks/WorkerUsage.swift "Benchmarks/$1.swift" -o "$scratch/$1"
 }
-if [[ "$*" == "--wait" || "$*" == "--wait --check" ]]; then
-  swiftc -O -swift-version 6 -parse-as-library -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
-    Benchmarks/WorkerUsage.swift Benchmarks/Waiting.swift -o "$scratch/waiting"
-  "$scratch/waiting" "$@"
-  exit 0
-fi
-if [[ "${1:-}" == "--switching" ]]; then
-  bundle="$PWD/dist/Autospeak.app"
-  if [[ " $* " == *" --local "* ]]; then codesign --verify --deep --strict "$bundle"; fi
-  build_switching
-  "$scratch/switching" "$bundle" "$@"
-  exit 0
-fi
-if [[ "$*" == "--local" || "$*" == "--local --check" || "$*" == "--local --growth" || "$*" == "--local --growth --check" ]]; then
-  bundle="$PWD/dist/Autospeak.app"
-  codesign --verify --deep --strict "$bundle"
-  swiftc -O -swift-version 6 -parse-as-library -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
-    Benchmarks/WorkerUsage.swift Benchmarks/Local.swift -o "$scratch/local"
-  "$scratch/local" "$bundle" "$@"
-  exit 0
-fi
-if [[ "$*" == "--panel" || "$*" == "--panel-serial" || "$*" == "--panel --local" || "$*" == "--panel --local --check" ||
-      "$*" == "--panel --preview" || "$*" == "--panel --preview --check" ]]; then
-  swiftc -Osize -whole-module-optimization -swift-version 6 -parse-as-library \
-    -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
+build_panel() {
+  swiftc -Osize -whole-module-optimization -swift-version 6 "${core[@]}" \
     Sources/AutospeakApp/Overlay/GhostTextOverlayPanel.swift \
     Sources/AutospeakApp/Simulation/VisualSimulationHarness.swift \
     Benchmarks/Panel.swift -o "$scratch/panel"
+}
+if [[ "$*" == "--wait" || "$*" == "--wait --check" ]]; then
+  build_worker_test Waiting
+  "$scratch/Waiting" "$@"
+  exit 0
+fi
+if [[ "${1:-}" == "--switching" ]]; then
+  if [[ " $* " == *" --local "* ]]; then codesign --verify --deep --strict "$bundle"; fi
+  build_worker_test Switching
+  "$scratch/Switching" "$bundle" "$@"
+  exit 0
+fi
+if [[ "$*" == "--local" || "$*" == "--local --check" || "$*" == "--local --growth" || "$*" == "--local --growth --check" ]]; then
+  codesign --verify --deep --strict "$bundle"
+  build_worker_test Local
+  "$scratch/Local" "$bundle" "$@"
+  exit 0
+fi
+if [[ "$*" == "--panel" || "$*" == "--panel-serial" || "$*" == "--panel --local" || "$*" == "--panel --local --check" ||
+      "$*" == "--panel --preview --interval" || "$*" == "--panel --preview --interval --check" ||
+      "$*" == "--panel --preview" || "$*" == "--panel --preview --check" ]]; then
+  build_panel
   if [[ " $* " == *" --local "* || " $* " == *" --preview "* ]]; then
-    bundle="$PWD/dist/Autospeak.app"
     codesign --verify --deep --strict "$bundle"
     "$scratch/panel" "$@" "$bundle"
   else
@@ -50,8 +61,7 @@ if [[ "$*" == "--panel" || "$*" == "--panel-serial" || "$*" == "--panel --local"
   fi
   exit 0
 fi
-swiftc -O -parse-as-library -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
-    Benchmarks/Replay.swift -o "$scratch/replay"
+swiftc -O "${core[@]}" Benchmarks/Replay.swift -o "$scratch/replay"
 "$scratch/replay" "$@"
 if [[ " $* " == *" --check "* && " $* " != *" --mixed "* && " $* " != *" --render "* && " $* " != *" --novel "* && " $* " != *" --burst "* &&
       " $* " != *" --editor "* ]]; then
@@ -64,7 +74,23 @@ if [[ " $* " == *" --check "* && " $* " != *" --mixed "* && " $* " != *" --rende
   "$scratch/replay" --mixed --check
   "$scratch/replay" --novel --check
   "$scratch/replay" --render --check
-  build_switching
-  "$scratch/switching" --check
-  "$scratch/switching" --changing --check
+  build_worker_test Switching
+  "$scratch/Switching" --check
+  "$scratch/Switching" --changing --check
+fi
+
+if [[ "$full" == true ]]; then
+  build_worker_test Waiting
+  build_worker_test Local
+  build_panel
+  "$scratch/Waiting" --check
+  "$scratch/panel" --panel
+  "$scratch/panel" --panel-serial
+  "$scratch/panel" --panel --preview --check "$bundle"
+  "$scratch/panel" --panel --preview --interval --check "$bundle"
+  "$scratch/panel" --panel --local --check "$bundle"
+  "$scratch/Switching" "$bundle" --local --check
+  "$scratch/Switching" "$bundle" --changing --local --check
+  "$scratch/Local" "$bundle" --local --check
+  "$scratch/Local" "$bundle" --local --growth --check
 fi

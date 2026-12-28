@@ -253,7 +253,8 @@ struct ModelSettings: View {
       if !c.config.refreshesOnDevice {
         Divider()
         SettingSwitch("Temporary local replies",
-                      !canUseLocal ? "Requires the on-device model." : "Show an on-device suggestion while \(providerName) responds. Selecting it keeps that reply.",
+                      !canUseLocal ? "Requires the on-device model." :
+                        "Show an on-device reply while waiting for \(providerName). Press Tab to keep it and skip any request still queued.",
                       value: $c.config.temporaryLocalReplies)
           .disabled(!canUseLocal && !c.config.temporaryLocalReplies)
       }

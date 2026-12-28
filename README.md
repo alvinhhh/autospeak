@@ -50,7 +50,9 @@ Install, configure and sign into the chosen CLI separately. LLM plugins can expo
 
 The selected CLI handles **More Details** and follow-ups. For inline replies choose that CLI or **On this Mac**. Download the optional 731 MB LiquidAI model in Models to use on-device replies. When local replies are primary, the **Use [provider] for ⌥R** switch controls manual refresh. If off, Option–R returns to the textbox and refreshes locally even when Details is open. Previewing a cut-off reply with Tab makes no request.
 
-**Temporary local replies** is optional. When a CLI is handling an inline request, the on-device model can offer a reply first, including a completion for a draft. The CLI can replace it only while the editor, draft and conversation still match. Tab, Option–Tab or opening the full preview keeps the selected text. If the CLI fails, an already verified local reply can stay visible. Low Power Mode and high thermal pressure suppress this extra inference. This switch neither enables preparation across chats nor reduces the cost of a CLI request already sent.
+**Temporary local replies** lets the on-device model suggest a reply or draft completion while a CLI request waits or runs. In a chat with identified speakers, the preview can appear after the configured pause even if the CLI is still within its minimum interval. Autospeak checks the editor and reads the conversation again before starting a queued request. Tab, Option–Tab or opening the full preview keeps your choice and cancels a request that hasn’t started. A request already sent can still count toward your plan.
+
+The CLI can replace the preview only while the editor, draft and conversation still match. If the CLI fails, a verified preview can stay visible. Low Power Mode and high thermal pressure suppress this extra inference. Preparing replies in other chats is a separate option.
 
 **Local context** defaults to recent and relevant messages from the selected history. It keeps the latest incoming post separate and selects up to six earlier messages for context. **Full selected history** uses the available interval up to the app limits and the model’s 32,768-token window. The newest text takes priority when space runs out. Very long histories can take over a minute.
 
@@ -98,7 +100,9 @@ Autospeak’s own request files are temporary. Clearing memory cannot retract a 
 
 Run `./scripts/benchmark.sh --check --soak` to exercise the suggestion engine and renderer offline. Run `./scripts/benchmark.sh --idle` with the installed app running and a non-chat app in front to collect 90 seconds of macOS process counters. See [Benchmark results and methodology](Benchmarks/README.md) for workloads, measurements and the optional model test.
 
-Run `./scripts/benchmark.sh --panel --preview --check` with the local model installed to time temporary suggestions against a simulated three-second CLI. Run `./scripts/benchmark.sh --panel` to check the nonactivating panel outside the desktop. It verifies that alternating caret captures keep the same image and reply, then checks typing and insertion in fictional editors for all three apps.
+For all offline checks including the real local model, build the app with `./scripts/bundle-app.sh` and run `./scripts/benchmark.sh --full-offline --soak`. This requires the local model to be installed.
+
+Run `./scripts/benchmark.sh --panel --preview --check` with the local model installed to time temporary suggestions against a simulated three-second CLI. Add `--interval` before `--check` to test a quick follow-up during the minimum interval. Run `./scripts/benchmark.sh --panel` to check the nonactivating panel outside the desktop. It verifies that alternating caret captures keep the same image and reply, then checks typing and insertion in fictional editors for all three apps.
 
 ## Building locally
 

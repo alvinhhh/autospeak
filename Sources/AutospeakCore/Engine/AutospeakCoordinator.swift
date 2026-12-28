@@ -55,6 +55,8 @@ import Foundation
     }
     public private(set) var showingTemporaryReply = false
     private var previewTask: Task<Void, Never>?
+    private var waitingForProvider = false
+    private var unavailablePreviewHash: String?
     private var canUseDisplayedReplies: Bool {
         !isCheckingPage && !isInserting && (!isGenerating || showingTemporaryReply)
     }
@@ -162,13 +164,26 @@ import Foundation
     private var retryBackendAt = Date.distantPast
     private var retryLocalAt = Date.distantPast
     private var automaticRetryDate: Date { config.usesLocalModel ? retryLocalAt : retryBackendAt }
-    private var automaticTiming: AutospeakConfig {
+    var waitForProviderSlot: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+
+    /// A foreground preview has no CLI cost. It still waits for the selected
+    /// typing pause, and the primary request keeps its original start time.
+    private func automaticTiming(at now: Date, fingerprint: String) -> (timing: AutospeakConfig, providerDeadline: Date?) {
         var timing = config
         if timing.usesLocalModel {
             timing.minimumRequestIntervalSeconds = 0
             timing.debounceSeconds = config.conversation.localTypingDelay
+        } else if config.temporaryLocalReplies, localBackend != nil, unavailablePreviewHash != fingerprint,
+                  contextSummary?.isScreenText == false,
+                  now >= retryLocalAt {
+            let deadline = detector.nextProviderStart(config)
+            if deadline > now, deadline.timeIntervalSince(now) <= min(120, config.minimumRequestIntervalSeconds),
+               allowsLocalPreparation() {
+                timing.minimumRequestIntervalSeconds = 0
+                return (timing, deadline)
+            }
         }
-        return timing
+        return (timing, nil)
     }
     // Retain only the current reply candidates for a brief typing burst. A matching
     // prefix can be extended locally after the conversation is rechecked.
@@ -343,6 +358,7 @@ import Foundation
         cachedBundles.removeAll()
         cachedBundleOrder.removeAll()
         history = ConversationHistory()
+        unavailablePreviewHash = nil
         verifyCurrentPage = nil
         if personalMessageCount != 0 { personalMessageCount = 0 }
         if contextSummary != nil { contextSummary = nil }
@@ -443,6 +459,7 @@ import Foundation
         if newConversation {
             if preparationEnabled, let old, key(old) != key(snapshot) { prepareOnDeparture() }
             history = ConversationHistory()
+            unavailablePreviewHash = nil
             pendingSend = nil
             if personalMessageCount != 0 { personalMessageCount = 0 }
             if contextSummary != nil { contextSummary = nil }
@@ -478,16 +495,18 @@ import Foundation
     /// Consult only the current chat to decide when to read again. Nothing can
     /// be displayed, accepted or sent until that read verifies the actual draft.
     private func prepareDraftRead(_ snapshot: FocusedComposerSnapshot) {
-        guard config.conversation.automaticSuggestions, automaticTiming.debounceSeconds > 0,
+        guard config.conversation.automaticSuggestions,
               config.conversation.continueWhileTyping, contextSummary != nil,
               snapshot.canSuggestInline, let draft = snapshot.draft, !canReuseTypingCandidates else { return }
+        let now = clock()
         let hash = fingerprint(snapshot)
+        let timing = automaticTiming(at: now, fingerprint: hash).timing
+        guard timing.debounceSeconds > 0 else { return }
         let cacheKey = bundleCacheKey(for: snapshot, transcriptFingerprint: hash)
         guard cachedBundles[cacheKey] == nil,
               InstantSuggestions.suggest(in: history, draft: draft, config: config) == nil else { return }
-        let now = clock()
-        detector.beginDraft(hash, now: now, config: automaticTiming)
-        nextDraftRead = now.addingTimeInterval(min(automaticTiming.debounceSeconds, config.conversation.checkInterval))
+        detector.beginDraft(hash, now: now, config: timing)
+        nextDraftRead = now.addingTimeInterval(min(timing.debounceSeconds, config.conversation.checkInterval))
     }
 
     private func key(_ snapshot: FocusedComposerSnapshot) -> String {
@@ -613,6 +632,10 @@ import Foundation
         // only a completed check can make the fallback interactive.
         guard !isCapturing, isGhostVisible else { return }
         guard verified, !Task.isCancelled else {
+            if waitingForProvider {
+                resumePolling()
+                return
+            }
             revokeCurrentBundle()
             updateStatus()
             return
@@ -703,6 +726,7 @@ import Foundation
             prepared.observe(chat: chat, revision: history.latestIsOutgoing || history.checkedPage == nil ? nil : history.textFingerprint)
         }
         if dismissedFingerprint != hash { dismissedFingerprint = nil }
+        if unavailablePreviewHash != hash { unavailablePreviewHash = nil }
         if (transcript.isEmpty && snapshot.draft == nil) || (bundleTranscriptFingerprint != nil && bundleTranscriptFingerprint != hash) {
             detector.restartDebounce()
             revokeCurrentBundle()
@@ -872,6 +896,7 @@ import Foundation
             let cacheKey = bundleCacheKey(for: snapshot, transcriptFingerprint: normalizedFingerprint)
             var ticket: PreparedReplies.Ticket?
             var resumed: Task<SuggestionBundle, Error>?
+            var providerDeadline: Date?
             let hash: String
             if force {
                 awaitingDebounce = false
@@ -931,7 +956,9 @@ import Foundation
                 let convKey = key(snapshot)
                 let screenText = contextSummary?.isScreenText == true && snapshot.draft == nil
                 func evaluate() -> ChangeDecision {
-                    var timing = automaticTiming
+                    let schedule = automaticTiming(at: now, fingerprint: normalizedFingerprint)
+                    providerDeadline = schedule.providerDeadline
+                    var timing = schedule.timing
                     if screenText {
                         // A single OCR substitution shouldn't restart the timer on every read.
                         return detector.evaluateCapture(conversationKey: convKey, rawTranscript: transcript, now: now, config: timing)
@@ -987,6 +1014,19 @@ import Foundation
                 screenshotPNGData: png ? screenshot : nil
             )
             RuntimeDiagnostics.record("Coordinator", "Generating suggestions")
+            isGenerating = true
+            status = .generating(app)
+            if !onDevice, requireInlineTarget, config.temporaryLocalReplies,
+               force || unavailablePreviewHash != normalizedFingerprint {
+                startLocalPreview(request, snapshot: snapshot, fingerprint: normalizedFingerprint)
+            }
+            if let providerDeadline {
+                guard previewTask != nil else { resumePolling(); return }
+                guard let verified = try await revalidateDelayedRequest(snapshot, generation: generation,
+                    fingerprint: normalizedFingerprint, deadline: providerDeadline) else { return }
+                snapshot = verified
+                ticket = self.ticket(for: snapshot)
+            }
             let startedAt = clock()
             let provider: any SuggestionBackend
             if onDevice {
@@ -1000,11 +1040,6 @@ import Foundation
                     requestCount += 1
                 }
                 provider = backend
-            }
-            isGenerating = true
-            status = .generating(app)
-            if !onDevice, requireInlineTarget, config.temporaryLocalReplies {
-                startLocalPreview(request, snapshot: snapshot, fingerprint: normalizedFingerprint)
             }
             let generated: SuggestionBundle
             if let resumed {
@@ -1129,7 +1164,50 @@ import Foundation
         }
     }
 
+    /// Tab, Escape, an edit or a chat switch can cancel the wait without
+    /// starting a CLI. Never dispatch from a transcript captured before it.
+    private func revalidateDelayedRequest(_ snapshot: FocusedComposerSnapshot, generation: UInt64,
+                                          fingerprint hash: String, deadline: Date) async throws -> FocusedComposerSnapshot? {
+        waitingForProvider = true
+        let remaining = deadline.timeIntervalSince(clock())
+        if remaining > 0 { try await waitForProviderSlot(.seconds(remaining)) }
+        guard generation == currentGenerationID, !Task.isCancelled else { return nil }
+        waitingForProvider = false
+        guard let field = activeSnapshot, field.matchesComposer(snapshot) || field.focusesPreview(snapshot),
+              matchesLiveFocus(field, requireInlineTarget: true) else { clearMemory(); return nil }
+        pageCheck = .polling
+        let fresh: CapturedWindowContext
+        do {
+            fresh = try await recheckInlineText(for: field, generation: generation)
+        } catch AutospeakError.privacyBlocked {
+            if generation == currentGenerationID, !Task.isCancelled { clearMemory() }
+            return nil
+        }
+        guard generation == currentGenerationID, !Task.isCancelled else { return nil }
+        guard let current = activeSnapshot, current.matchesComposer(field) || current.focusesPreview(field),
+              matchesLiveFocus(current, requireInlineTarget: true) else {
+            clearMemory()
+            return nil
+        }
+        endCapture()
+        guard clock() >= deadline, fresh.page != nil, ingest(fresh, for: current) == hash, !waitingForIncoming(current) else {
+            detector.restartDebounce()
+            resumePolling()
+            return nil
+        }
+        return current
+    }
+
+    /// Without a usable preview, resume ordinary page polling until the
+    /// provider is due. An unannounced incoming message can then be detected.
+    private func resumePolling() {
+        revokeCurrentBundle()
+        invalidate()
+        awaitingDebounce = true
+    }
+
     private func stopLocalPreview() {
+        waitingForProvider = false
         previewTask?.cancel()
         previewTask = nil
     }
@@ -1158,6 +1236,12 @@ import Foundation
         previewTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, self.currentGenerationID == generation,
                   self.isGenerating, !self.isCapturing else { return }
+            defer {
+                if !Task.isCancelled, self.currentGenerationID == generation,
+                   self.waitingForProvider, !self.showingTemporaryReply {
+                    self.resumePolling()
+                }
+            }
             self.localModelRequestCount += 1
             let result: SuggestionBundle
             do {
@@ -1165,12 +1249,17 @@ import Foundation
             } catch {
                 if !Task.isCancelled && self.currentGenerationID == generation {
                     self.retryLocalAt = self.clock().addingTimeInterval(5)
+                    if self.waitingForProvider { self.unavailablePreviewHash = hash }
                 }
                 return
             }
             let bundle = snapshot.draft.map { DraftCompletion.continuations(result, after: $0) } ?? result
-            guard !Task.isCancelled, !bundle.suggestions.isEmpty, self.currentGenerationID == generation,
-                  self.isGenerating, !self.isCapturing, let field = self.activeSnapshot,
+            guard !Task.isCancelled, self.currentGenerationID == generation else { return }
+            guard !bundle.suggestions.isEmpty else {
+                if self.waitingForProvider { self.unavailablePreviewHash = hash }
+                return
+            }
+            guard self.isGenerating, !self.isCapturing, let field = self.activeSnapshot,
                   field.matchesComposer(snapshot) || field.focusesPreview(snapshot),
                   self.matchesLiveFocus(field, requireInlineTarget: true) else { return }
             let fresh: CapturedWindowContext?
@@ -1183,7 +1272,11 @@ import Foundation
                     try Task.checkCancellation()
                     fresh = try await self.capturer.recheckText(for: field)
                 }
-            } catch { return }
+            } catch {
+                if case AutospeakError.privacyBlocked = error, self.currentGenerationID == generation,
+                   !Task.isCancelled { self.clearMemory() }
+                return
+            }
             guard !Task.isCancelled, self.currentGenerationID == generation, self.isGenerating,
                   !self.isCapturing, self.activeSnapshot == field,
                   self.matchesLiveFocus(field, requireInlineTarget: true) else { return }

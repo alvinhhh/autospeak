@@ -134,7 +134,7 @@ struct SuggestionSettings: View {
               } else {
                 DelayRow("Pause before requests", $c.config.debounceSeconds, pauses)
               }
-              DelayRow("Minimum time between requests", $c.config.minimumRequestIntervalSeconds, [2, 3, 5, 10, 15, 30, 60, 120])
+              DelayRow("Minimum time between CLI requests", $c.config.minimumRequestIntervalSeconds, [2, 3, 5, 10, 15, 30, 60, 120])
             }
           }
         }.padding(.vertical, 13)

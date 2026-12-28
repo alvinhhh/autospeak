@@ -72,9 +72,12 @@ public struct ChangeDetector: Sendable {
         readyAt = earliestRequest(config)
     }
 
+    func nextProviderStart(_ config: AutospeakConfig) -> Date {
+        lastDispatch?.addingTimeInterval(config.minimumRequestIntervalSeconds) ?? .distantPast
+    }
+
     private func earliestRequest(_ config: AutospeakConfig) -> Date {
-        max(since.addingTimeInterval(config.debounceSeconds),
-            lastDispatch?.addingTimeInterval(config.minimumRequestIntervalSeconds) ?? .distantPast)
+        max(since.addingTimeInterval(config.debounceSeconds), nextProviderStart(config))
     }
 
     private mutating func decision(hash: String, key hashedKey: String, now: Date, config: AutospeakConfig) -> ChangeDecision {

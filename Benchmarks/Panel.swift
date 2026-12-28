@@ -6,7 +6,7 @@ import AutospeakCore
 // display. No accessibility, event taps, screen capture or account access.
 @MainActor private final class Editor: WindowContextCapturing, TextInserting {
     let patch: CGImage
-    let page: ConversationPage
+    var page: ConversationPage
     var prepare: (() -> Void)?
     var inserted: [String] = []
     var captures = 0
@@ -43,6 +43,20 @@ import AutospeakCore
     }
 }
 
+@MainActor private final class SimulatedCLI: SuggestionBackend {
+    let intervalTest: Bool
+    var starts: [UInt64] = []
+    init(intervalTest: Bool) { self.intervalTest = intervalTest }
+    func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
+        starts.append(DispatchTime.now().uptimeNanoseconds)
+        if intervalTest && starts.count == 1 {
+            return .init(suggestions: [.init(text: "what’s in the fridge?", tone: "")])
+        }
+        try await Task.sleep(for: .seconds(3))
+        return .init(suggestions: [.init(text: "i’d add some pickles", tone: "")])
+    }
+}
+
 @main @MainActor private struct PanelBenchmark {
     static func main() {
         let app = NSApplication.shared
@@ -68,6 +82,7 @@ import AutospeakCore
                                         scaleFactor: 2, isPrimary: true)
         let box = CGRect(x: origin + 270, y: 820, width: 640, height: 52)
         let temporary = CommandLine.arguments.contains("--preview")
+        let intervalTest = CommandLine.arguments.contains("--interval")
         let modelTest = CommandLine.arguments.contains("--local") || temporary
         var config = AutospeakConfig()
         config.conversation.continueWhileTyping = true
@@ -89,9 +104,8 @@ import AutospeakCore
                                  (.instagram, "com.google.Chrome", "Message...")] {
             let fixture = try Editor(app, label: label, target: modelTest
                 ? "What should I add to a grilled cheese sandwich?" : "want to grab lunch?")
-            let backend = temporary ? MockSuggestionBackend(simulatedDelayNanoseconds: 3_000_000_000) { _ in
-                .init(suggestions: [.init(text: "i’d add some pickles", tone: "")])
-            } : MockSuggestionBackend()
+            let cli = SimulatedCLI(intervalTest: intervalTest)
+            let backend: any SuggestionBackend = temporary ? cli : MockSuggestionBackend()
             let c = AutospeakCoordinator(config: config, backend: backend, localBackend: local,
                                          capturer: fixture, inserter: fixture)
             let focus = UUID()
@@ -120,7 +134,7 @@ import AutospeakCore
                 await c.handleFocusUpdate(snapshot)
                 if temporary {
                     if c.shouldPrewarmLocalModel { local?.prewarm() }
-                    try await checkPreview(c, editor: fixture, app: app, display: display, start: start)
+                    try await checkPreview(c, editor: fixture, app: app, display: display, opened: start, cli: cli)
                     break
                 }
                 await c.pollCaptureIfNeeded()
@@ -213,14 +227,32 @@ import AutospeakCore
     }
 
     static func checkPreview(_ c: AutospeakCoordinator, editor: Editor, app: SupportedChatApp,
-                             display: DisplayDescriptor, start: UInt64) async throws {
+                             display: DisplayDescriptor, opened: UInt64, cli: SimulatedCLI) async throws {
         let panel = GhostTextOverlayPanel()
         defer { panel.hide() }
+        if cli.intervalTest {
+            await c.pollCaptureIfNeeded()
+            guard cli.starts.count == 1, c.activeDisplayedToken != nil else {
+                throw AutospeakError.invalidGeometry("Could not set up the previous turn")
+            }
+            editor.page = .init(messages: editor.page.messages + [
+                .init("i have pickles or onions. which one would you choose?", author: .other, sentAt: Date(), id: "new")
+            ])
+        }
+        let start = cli.intervalTest ? DispatchTime.now().uptimeNanoseconds : opened
+        let originalCalls = c.requestCount, originalLocal = c.localModelRequestCount
         let (events, continuation) = AsyncStream<Void>.makeStream()
-        let subscription = c.$isGhostVisible.sink { if $0 { continuation.yield(()) } }
+        let subscription = c.$isGhostVisible.dropFirst().sink { if $0 { continuation.yield(()) } }
         defer { subscription.cancel() }
         let request = Task {
-            await c.pollCaptureIfNeeded()
+            await c.pollCaptureIfNeeded(incomingHint: true)
+            if c.awaitingDebounce {
+                let delay = max(0, c.nextRequestDate.timeIntervalSinceNow)
+                if delay <= 3 {
+                    try? await Task.sleep(for: .seconds(delay))
+                    if !Task.isCancelled { await c.pollCaptureIfNeeded() }
+                }
+            }
             continuation.finish()
         }
         defer { request.cancel() }
@@ -232,8 +264,8 @@ import AutospeakCore
         let preview = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         await request.value
         guard panel.isPresented, !c.showingTemporaryReply, !c.isBusy, let final = c.activeDisplayedToken,
-              final != initial, final.text == "i’d add some pickles", c.requestCount == 1,
-              c.localModelRequestCount == 1, c.preparedReplyCount == 0,
+              final != initial, final.text == "i’d add some pickles", c.requestCount == originalCalls + 1,
+              c.localModelRequestCount == originalLocal + 1, c.preparedReplyCount == 0,
               case .rendered(wasTruncated: false) = panel.show(c, displays: [display]) else {
             throw AutospeakError.invalidGeometry("Expected one replacement and no hidden interval")
         }
@@ -245,10 +277,23 @@ import AutospeakCore
         }
         await c.handleKeyEvent(.tab(modifiers: []), expectedToken: final)
         guard editor.inserted == [final.text] else { throw AutospeakError.invalidGeometry("Wrong draft after replacement") }
-        let result: [String: Any] = [
-            "scenario": "preview/" + app.rawValue, "simulatedReadMS": 50, "simulatedCLIMS": 3000,
+        var result: [String: Any] = [
+            "scenario": (cli.intervalTest ? "interval/" : "preview/") + app.rawValue,
+            "simulatedReadMS": cli.intervalTest ? 0 : 50, "simulatedCLIMS": 3000,
             "previewMS": preview, "finalMS": elapsed, "actualCLICalls": 0, "insertions": editor.inserted.count
         ]
+        if cli.intervalTest {
+            guard cli.starts.count == 2 else { throw AutospeakError.invalidGeometry("Unexpected provider calls") }
+            let gap = Double(cli.starts[1] - cli.starts[0]) / 1e6
+            let dispatch = Double(cli.starts[1] - start) / 1e6
+            result["minimumIntervalMS"] = 2000
+            result["providerGapMS"] = gap
+            result["dispatchMS"] = dispatch
+            // Allow a small offset between the request counter and mock backend entry.
+            guard gap >= 1995, !CommandLine.arguments.contains("--check") || preview < dispatch else {
+                throw AutospeakError.invalidGeometry("Provider interval or preview timing regressed")
+            }
+        }
         print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
         if CommandLine.arguments.contains("--check"), preview >= (app == .discord ? 2800 : 1500) {
             throw AutospeakError.invalidGeometry("Slow temporary reply")
