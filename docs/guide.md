@@ -1,0 +1,102 @@
+# Using Autospeak
+
+Click the speech bubble in the menu bar to open **Settings**, pause suggestions, or resume setup.
+
+## Shortcuts
+
+Click the message field. Autospeak suggests a reply to the last message it can identify from someone else. After you send a reply, Autospeak waits for the next incoming message.
+
+| Key | Action |
+| --- | --- |
+| <kbd>Tab</kbd> | Insert the suggestion as a draft. If it doesn’t fit, preview the full text first. |
+| <kbd>⌥ Tab</kbd> | Show the next suggestion. |
+| <kbd>Esc</kbd> | Dismiss a suggestion or cancel a pending one. |
+| <kbd>⌥ R</kbd> | Request a new reply. This also works after you’ve sent a message. |
+| <kbd>⌥ D</kbd> | Open or close More Details. |
+| <kbd>1</kbd>–<kbd>5</kbd> | Insert a numbered reply while More Details is open and the message field has focus. |
+
+**⌥** is the Option key. Try **Option–Tab** and **Tab** in the sample conversation during setup.
+
+## More Details
+
+Press **Option–D** for more replies. Use the question field to ask what a term means or suggest a different day for coffee. The selected [command-line tool](#command-line-tools) handles these requests, even when inline replies run locally.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/screenshots/details-dark.png">
+  <img src="../assets/screenshots/details-light.png" width="402" alt="More Details shows five replies to “Coffee tomorrow?” and a field for a follow-up question.">
+</picture>
+
+Clicking a reply previews it in Discord and Instagram and inserts it in Messages. To insert a long reply, read it in the panel and press its number in the message field. Previewing a clipped suggestion with **Tab** makes no new request.
+
+## Writing and timing
+
+Open **Settings → Suggestions**.
+
+- **Continue while typing** is off by default. Turn it on to get suggestions at the end of a single-line draft. The model can receive the draft. **Tab** appends the ending. Selecting text or moving the cursor back stops completion.
+- **Match my writing style** uses recent messages you wrote in the current chat to match length, capitalization, punctuation, and phrasing. Choose **Reply style** to set a tone or add custom instructions.
+- **Instant suggestions** can handle common greetings, thanks, and short endings without running a model. Custom styles require a model.
+- Turn off **Suggest automatically** to request replies with **Option–R**. Under **Timing**, change the typing delay or the minimum interval between automatic requests. Manual requests can bypass that interval.
+
+[Prepare recent replies](privacy.md#switching-chats) is a separate, opt-in setting for chats you leave.
+
+## Models
+
+Choose **Settings → Models → Inline replies** to switch between the local model and the configured tool.
+
+**On this Mac** uses [LiquidAI LFM2.5 1.2B Instruct](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF) (731 MB). The first reply can take several seconds while the model loads. It unloads after 90 seconds of inactivity. Autospeak won’t forward a failed local request to a cloud service.
+
+Under **Local context**, **Recent messages** includes up to six earlier messages alongside the latest incoming one. **Selected history** uses more of the [history window](privacy.md#message-history) and can take over a minute for long chats.
+
+To keep **Option–R** local, turn off the provider’s refresh switch (such as **Use Codex for ⌥R**). The menu bar will show **Refresh Locally**.
+
+### Command-line tools
+
+Install the tool and sign in if required. In **Settings → Models**, select **Command-line tool**, choose a model, and click **Apply**. Autospeak remembers each tool’s model and executable separately.
+
+| Tool | Executable | Model |
+| --- | --- | --- |
+| Codex | `codex` | Default, a listed model, or a custom ID |
+| [Claude Code](https://code.claude.com/docs/en/cli-reference) | `claude` | Default, an alias such as `sonnet`, or a model ID |
+| [Gemini CLI](https://geminicli.com/docs/cli/headless/) | `gemini` | Default or a model ID |
+| [GitHub Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | `copilot` | Default, `auto`, or a model ID |
+| [Ollama](https://docs.ollama.com/cli) | `ollama` | A name from `ollama list` |
+| [LM Studio](https://lmstudio.ai/docs/cli/local-models/chat) | `lms` | An identifier from `lms ls` |
+| [LLM](https://llm.datasette.io/en/stable/usage.html) | `llm` | An ID from `llm models`, including [plugins](https://llm.datasette.io/en/stable/plugins/directory.html) |
+
+If a tool is missing, expand **Executable** and choose the program itself. Autospeak checks ownership and permissions and skips shell aliases and startup scripts. Use the tool’s own sign-in or key store for credentials. **Check Sign-In** is available for Codex and Claude Code.
+
+Codex saves **Inline speed** per model. Fast and Ultrafast, where available, can use more of your plan allowance. More Details uses Standard.
+
+Turn on **Temporary local replies** for a local suggestion while the tool runs. The tool’s reply replaces it only if the chat and draft still match. Accepting the suggestion cancels a queued request. Requests already sent can still count toward your plan. Low Power Mode or high system temperature can disable previews.
+
+## Troubleshooting
+
+### Setup still asks for permission
+
+Check the installed copy under **System Settings → Privacy & Security**. If it’s missing, drag the icon from setup into the list. Click **Check Again** or **Quit & Reopen**.
+
+### No suggestion appears
+
+Check the menu bar for **Paused** and the app list in **Apps & Privacy**. Click the message field and press **Option–R**. For older messages, check the [history window](privacy.md#message-history).
+
+### Autospeak replies to your own Discord messages
+
+Add server nicknames under **Apps & Privacy → Discord nicknames → Other display names**. Names must match exactly. Autospeak can confuse two people with the same name.
+
+### The local model won’t load
+
+In **Settings → Models**, click **Verify**, then **Repair** if offered.
+
+### A suggestion disappears
+
+Switching chats, editing, or losing focus can hide a reply. To capture it in a screenshot, press **Command–Shift–4** and drag around the message field.
+
+### Autospeak couldn’t confirm insertion
+
+Check the draft before pasting. Discord can reformat emoji. If the reply is missing, use **Copy Last Suggestion** in the menu bar or **Copy Reply** in More Details before changing chats.
+
+## Updates
+
+To update, quit Autospeak from the menu bar, replace the copy in Applications, and reopen it. Settings and the local model stay in place.
+
+[Installation](../README.md#setup) · [Privacy](privacy.md) · [Report an issue](https://github.com/alvinhhh/autospeak/issues)

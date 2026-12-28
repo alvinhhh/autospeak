@@ -1,0 +1,38 @@
+# What Autospeak reads and shares
+
+To stop Autospeak from reading the active chat, choose **Pause Autospeak** in the menu bar. To exclude a conversation, add a keyword from its window title or URL under **Settings → Apps & Privacy → Excluded titles and URLs**. Some browsers don’t identify private windows.
+
+## Mac permissions
+
+| Permission | Purpose |
+| --- | --- |
+| Screen & System Audio Recording | Read text from the active window and match suggestions to the message field. Autospeak doesn’t record audio. |
+| Accessibility, called Device Control and Data Access on macOS 27 | Identify the active conversation, locate the message field, and insert accepted text. |
+
+## Message history
+
+Autospeak reads messages the active chat has already loaded, including messages above the visible part of the window. It doesn’t scroll, open other conversations, query private app databases, or fetch older messages from a server.
+
+**Settings → History** defaults to 24 hours and 16,000 characters. Choose **Visible only** or set a window from one minute to seven days. Autospeak considers up to 512 loaded messages and prioritizes the newest text. The app may expose fewer messages than you requested.
+
+Discord message IDs contain timestamps. Other apps may show one time for a group of messages or omit the date. By default, Autospeak counts undated visible messages from when it first saw them. Turn off **Include visible messages without timestamps** to skip them.
+
+Autospeak excludes messages it identifies as yours from the reply transcript. **Match my writing style** uses up to 40 outgoing messages to summarize patterns such as capitalization and punctuation. Autospeak can misidentify senders, especially if people share a display name. Additional websites you enable may supply text without sender labels.
+
+## What leaves the Mac
+
+- **On this Mac** processes inline replies locally after a separate model download. The model file lives in `~/Library/Application Support/Autospeak/Models`.
+- **Command-line tools** receive chat context, style instructions, and any draft or question needed for the request. A tool can send data to its provider, retain history, or run plugins. **More Details** and follow-ups use the tool even with local replies enabled. Check [manual refresh settings](guide.md#models) before pressing **Option–R**.
+- **Images** are optional for Codex in More Details when history is set to **Visible only**. If you enable **Include an image of incoming messages**, Autospeak copies identified incoming message regions, blanks the rest, and checks for sensitive text. Detection and redaction can miss information. Automatic requests and other providers use text only.
+
+## Switching chats
+
+While you’re in an app, Autospeak can reuse up to eight replies for five minutes if the conversation still matches. Draft completions expire after 30 seconds and apply only to the same message field. Switching apps clears this cache, active history, draft text, style information, and screen captures.
+
+**Prepare recent replies** is off by default. When enabled, a request can finish after you leave. The local model can also start a reply using messages already read. Autospeak doesn’t start a new command-line request or inspect an inactive chat in the background.
+
+Autospeak keeps prepared replies and message fingerprints for up to eight unanswered chats. They expire after five minutes or when the history window closes, whichever comes first. Autospeak checks the conversation again before showing a reply. A pending request may keep its input until it finishes or is cancelled.
+
+**Clear Memory** removes cached replies. It can’t retract data already sent to a provider. Preferences such as custom style instructions and Discord nicknames remain on the Mac.
+
+[Settings and shortcuts](guide.md) · [Install Autospeak](../README.md#setup)

@@ -5,12 +5,23 @@ For direct downloads outside the Mac App Store, share the **notarized disk image
 ## What recipients need
 
 - macOS 14 or later. The default image contains Apple silicon and Intel binaries for the app, inference helper and llama.cpp. Test the app on each Mac architecture you intend to support.
-- A configured [model provider](README.md#models) for CLI replies and More Details. Each person uses their own installation and account. The optional 731 MB on-device model downloads separately in setup or Settings → Models.
+- A configured [command-line tool](docs/guide.md#command-line-tools) for CLI replies and More Details. Each person uses their own installation and account. The optional 731 MB on-device model downloads separately in setup or Settings → Models.
 - Permission to control the editor and read the active window. Each person grants these in Setup. The disk image contains no accounts, message history, model weights or permissions from the build Mac.
 
-## Check the build locally
+## Build from source
 
 Use Xcode with a Swift 6 toolchain and the macOS command-line tools. The initial release uses Xcode 26.3. If an older `install_name_tool` rejects the helper’s `__LINKEDIT` layout, select Xcode 26.3 in Xcode → Settings → Locations. The first build needs the checksum-pinned llama.cpp framework, which SwiftPM can reuse from its cache.
+
+Run these commands from the repository root to build `dist/Autospeak.app` for the current Mac.
+
+~~~sh
+swift test
+./scripts/bundle-app.sh
+~~~
+
+To install the development build, quit Autospeak and run `./scripts/bundle-app.sh --install`. This replaces the copy in Applications. A change in signing identity can require granting permissions again. The model weights download separately. See the [llama.cpp license](LocalModel/Licenses/llama.cpp.txt) and [model license](LocalModel/Licenses/LiquidAI.txt).
+
+## Check the build locally
 
 ~~~sh
 swift test --jobs 3
@@ -34,6 +45,19 @@ preview_dir="$(mktemp -d)"
 AUTOSPEAK_INTERFACE_PREVIEWS="$preview_dir" swift test --filter 'InterfaceTests|InstallGuideTests'
 open "$preview_dir"
 ~~~
+
+For an offline check of the three message fields, render fictional chats in an empty directory.
+
+~~~sh
+swift build
+output="$(mktemp -d)"
+.build/debug/AutospeakApp --simulate-render "$output"
+open "$output"
+~~~
+
+The separate `--simulate-live` mode reads the active chat and uses canned replies. Tab inserts a real draft. To check emoji insertion, focus an empty Discord message field, press Option–R, then Option–Tab once, then Tab. Check that the draft appears once and More Details stays closed. Clear the draft without sending.
+
+See [Performance checks](Benchmarks/README.md) for the offline workloads, local model timings, and idle measurements.
 
 ## Set up Apple signing once
 
@@ -78,6 +102,6 @@ Select **Download and test the optional model** to check the full on-device path
 2. Check that setup opens paused. Try the example with Tab and Option–Tab, quit after granting screen access, and reopen. Check recovery when the other permission is denied. Select a model, confirm the app list, then enable suggestions. Verify the menu bar shortcut and test open at login in Settings → Setup. Review the [runtime](LocalModel/Licenses/llama.cpp.txt) and [model](LocalModel/Licenses/LiquidAI.txt) licenses for your distribution.
 3. Use a fictional conversation and an empty composer. Check Tab, Option–Tab, Escape, Backspace, app switches and an incoming message while a reply is pending. Test each CLI you intend to advertise with a test account before promising provider compatibility. Confirm the optional on-device download on a fresh installation.
 4. Quit, replace the app with the candidate and verify that an existing user’s settings survive. Keep the previous signed release for rollback. To roll back, quit Autospeak and replace the app in Applications with the earlier signed copy. Leave the user’s preferences and model directory in place.
-5. Share the verified release image and checksum over HTTPS or as release assets accessible to the intended recipients. A private repository requires repository access.
+5. Share the verified release image and checksum over HTTPS or as release assets accessible to the intended recipients. A private repository requires repository access. After publishing, update the [README](README.md) download and version links and check both while signed out.
 
 Also try opening the app directly from the disk image. **Show in Finder** should reveal the source and destination before any permission request. The guide should update after copying and close when the installed app opens. Check **Quit & Reopen** if macOS requires a restart after a permission change.
