@@ -276,14 +276,25 @@ enum InstantSuggestions {
             return [" a little later?", " another day?", " a different time?"]
         default: break
         }
-        if [.invitation, .timedInvitation].contains(intent),
-           ["how about ", "actually how about ", "what about ", "maybe we could ", "could we go ", "what if we "].contains(where: draft.hasPrefix),
-           draft.split(separator: " ").count >= 4,
-           !draft.hasSuffix(" instead"), !draft.contains("?") {
-            return [" instead?", " if that works for you?"]
-        }
-        return []
+        guard [.invitation, .timedInvitation].contains(intent), !draft.contains("?"),
+              let stem = proposalOpenings.first(where: draft.hasPrefix) else { return [] }
+        let words = draft.dropFirst(stem.count).split(separator: " ")
+        guard words.count >= (stem == "how about " || stem == "what about " ? 2 : 1),
+              let last = words.last, !unfinishedProposal.contains(last),
+              !"instead".hasPrefix(last), !words.contains("if"), !words.contains("instead") else { return [] }
+        return [" instead?", " if that works for you?"]
     }
+
+    private static let proposalOpenings = [
+        "how about ", "actually how about ", "what about ", "maybe we could ", "could we go ", "what if we "
+    ]
+
+    // The next word needs to complete the proposal before we can close it.
+    private static let unfinishedProposal: Set<Substring> = [
+        "a", "an", "the", "some", "another", "at", "to", "for", "with", "from", "on", "by", "near", "around",
+        "after", "before", "until", "about", "into", "and", "or", "but", "so", "my", "your", "our", "their", "just", "maybe",
+        "we", "they", "could", "should", "would", "can", "do", "did", "get", "take", "grab", "have", "try"
+    ]
 
     /// A repeated next phrase from this user's own messages can complete an unrelated draft.
     /// Require two occurrences and a two-word match. Never copy names, links or arbitrary content.
@@ -301,9 +312,18 @@ enum InstantSuggestions {
         // Count once per transcript, never while traversing each keystroke.
         var counts: [String: Int] = [:]
         for turn in turns.suffix(60) where turn.author == .me && turn.text.utf8.count <= 100 {
-            let line = turn.text.lowercased()
-            guard line.contains(" "), line.first?.isLetter == true,
-                  line.allSatisfy({ $0.isLetter || " ?!.".contains($0) }) else { continue }
+            // A second sentence can supply an answer to the first question. Learn only
+            // the initial wording, including its punctuation.
+            let message = turn.text.lowercased()
+            guard message.first?.isLetter == true,
+                  message.allSatisfy({ $0.isLetter || " ?!.".contains($0) }) else { continue }
+            var line = message
+            if let stop = message.firstIndex(where: { ".!?".contains($0) }) {
+                let end = message[stop...].prefix(while: { ".!?".contains($0) }).endIndex
+                guard end == message.endIndex || message[end] == " " else { continue }
+                line = String(message[..<end])
+            }
+            guard line.contains(" ") else { continue }
             counts[line, default: 0] += 1
         }
         return counts.filter { $0.value >= 2 }.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
@@ -321,8 +341,28 @@ enum InstantSuggestions {
             guard phrase.hasPrefix(fragment) else { return nil }
             let rest = phrase.dropFirst(fragment.count)
             guard !rest.isEmpty, rest.count <= 35, rest.split(separator: " ").count <= 5,
-                  rest.first == " " || (!space && rest.first?.isLetter == true) else { return nil }
+                  rest.first == " " || (!space && rest.first?.isLetter == true),
+                  isFamiliarWording(phrase, fragment: fragment, rest: rest) else { return nil }
             return String(rest)
         }
     }
+
+    // A recurring question can supply its usual wording. In a statement, the writer
+    // must start the answer themselves before we finish the word or add a short tail.
+    private static func isFamiliarWording(_ phrase: String, fragment: String, rest: Substring) -> Bool {
+        guard !rest.contains(" and i "), !rest.contains(" and we ") else { return false }
+        if questionOpenings.contains(where: fragment.hasPrefix)
+            || (fragment.hasPrefix("let me know") && followUps.contains(where: phrase.hasPrefix)) {
+            return true
+        }
+        let ending = rest.drop(while: \.isLetter).trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        return ending.isEmpty || ["again", "too", "later", "instead", "for me", "for us", "for you"].contains(ending)
+    }
+
+    private static let questionOpenings = [
+        "what ", "where ", "when ", "how ", "do ", "did ", "does ", "is ", "are ", "was ", "were ",
+        "can ", "could ", "would ", "have "
+    ]
+    private static let followUps = ["let me know what ", "let me know when ", "let me know how ",
+                                    "let me know where ", "let me know if "]
 }

@@ -259,12 +259,47 @@ final class InstantSuggestionsTests: XCTestCase {
         }
     }
 
+    func testHistoricalAgreementDoesNotDecideANewInvitation() {
+        var config = AutospeakConfig()
+        config.conversation.continueWhileTyping = true
+        let invitation = ChatMessage("want to grab dinner tomorrow?", author: .other)
+        for phrase in ["i think that sounds good", "i think that works for me", "i think we can go",
+                       "i think i like it", "i think that is good!", "i think we are free"] {
+            let mine = ChatMessage(phrase, author: .me)
+            let rows = [mine, mine, invitation]
+            XCTAssertEqual(context(rows, settings: config.conversation).familiarPhrases, [phrase])
+            for draft in ["I think", "I think ", "Well, I think", "I think that"] {
+                XCTAssertEqual(answer(rows, draft: draft, config: config),
+                               answer([invitation], draft: draft, config: config), "\(phrase) after \(draft)")
+            }
+        }
+    }
+
+    func testFamiliarQuestionDoesNotBringAlongAnOldAnswer() {
+        var config = AutospeakConfig()
+        config.conversation.continueWhileTyping = true
+        let incoming = ChatMessage("we have a few ideas", author: .other)
+        for phrase in ["where do we go? i like it?", "where do we go? i like it"] {
+            let mine = ChatMessage(phrase, author: .me)
+            let replies = answer([mine, mine, incoming], draft: "Where do we", config: config)
+            XCTAssertEqual(replies, ["Where do we go?"], phrase)
+        }
+        for phrase in ["where do we go and i go", "where do we go.example", "where do we go? [REDACTED]"] {
+            let joined = ChatMessage(phrase, author: .me)
+            XCTAssertTrue(answer([joined, joined, incoming], draft: "Where do we", config: config).isEmpty, phrase)
+        }
+    }
+
     func testFamiliarEndingsPreserveHarmlessStyleAndClaimsAlreadyInTheDraft() {
         var config = AutospeakConfig()
         config.conversation.continueWhileTyping = true
         let incoming = ChatMessage("want to grab dinner tomorrow?", author: .other)
         let cases = [
-            ("i think that sounds good", "I think", "I think that sounds good"),
+            ("i think that sounds good", "I think that sounds g", "I think that sounds good"),
+            ("i think that works for me", "I think that works", "I think that works for me"),
+            ("would that be good?", "Would that be", "Would that be good?"),
+            ("were you free?", "Were you", "Were you free?"),
+            ("was that the one?", "Was that", "Was that the one?"),
             ("i think i can be there later", "I think I can be there", "I think I can be there later"),
             ("where do we go?", "I can be there, where do", "I can be there, where do we go?"),
             ("where do we go?", "Not tonight but where do", "Not tonight but where do we go?"),
@@ -280,10 +315,11 @@ final class InstantSuggestionsTests: XCTestCase {
         var config = AutospeakConfig()
         config.conversation.continueWhileTyping = true
         let incoming = ChatMessage("want to grab dinner tomorrow?", author: .other)
-        let claim = ChatMessage("i think i can be there", author: .me)
-        let safe = ChatMessage("i think that sounds good", author: .me)
-        XCTAssertEqual(answer([claim, claim, safe, safe, incoming], draft: "I think", config: config),
-                       ["I think that sounds good"])
+        let claim = ChatMessage("let me know and i can go", author: .me)
+        let safe = ChatMessage("let me know when you are free", author: .me)
+        let matches = answer([claim, claim, safe, safe, incoming], draft: "Let me know", config: config)
+        XCTAssertEqual(matches.first, "Let me know when you are free")
+        XCTAssertFalse(matches.contains("Let me know and i can go"))
 
         let commitment = ChatMessage("let me know and i can be there", author: .me)
         let replies = answer([commitment, commitment, incoming], draft: "Let me know", config: config)
