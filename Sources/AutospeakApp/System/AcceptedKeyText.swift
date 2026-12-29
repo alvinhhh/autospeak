@@ -46,16 +46,27 @@ final class AcceptedKeyText: Sendable {
     state.withLock { if case .applied = $0 { return true }; return false }
   }
 
+  var wasRejected: Bool {
+    state.withLock { if case .finished = $0 { return true }; return false }
+  }
+
   func applyIfApproved(to event: CGEvent, stillCurrent: () -> Bool) -> Bool {
+    withApprovedEdit(to: event) { apply in stillCurrent() && apply() }
+  }
+
+  // Wait without holding the tap lock. The callback then checks focus, rewrites
+  // the event and records the matching release under one lock.
+  func withApprovedEdit(to event: CGEvent, _ perform: (_ apply: () -> Bool) -> Bool) -> Bool {
     guard let text = waitForText() else { return false }
-    let current = stillCurrent()
-    // This synchronous critical section keeps the CGEvent on the callback thread.
-    return state.withLockUnchecked { state in
-      guard case .applying = state else { return false }
-      let applied = current && DispatchTime.now() < deadline && Self.apply(text, to: event)
-      state = applied ? .applied : .finished
-      return applied
+    let applied = perform {
+      state.withLockUnchecked { state in
+        guard case .applying = state, DispatchTime.now() < deadline, Self.apply(text, to: event) else { return false }
+        state = .applied
+        return true
+      }
     }
+    if !applied { cancel() }
+    return applied
   }
 
   /// The callback holds no other locks while the user-initiated edit is being checked.
@@ -68,6 +79,12 @@ final class AcceptedKeyText: Sendable {
     }) else { return nil }
     let result = ready.wait(timeout: deadline)
     return state.withLock { state in
+      // A second waiter can time out after the first has claimed the edit.
+      // It must never invalidate an in-flight edit or erase its receipt.
+      switch state {
+      case .applying, .finished, .applied: return nil
+      case .waiting, .verified: break
+      }
       guard result == .success, DispatchTime.now() < deadline, case .verified(let value) = state else {
         state = .finished
         return nil
@@ -80,7 +97,7 @@ final class AcceptedKeyText: Sendable {
   static func apply(_ text: String, to event: CGEvent) -> Bool {
     guard canInsert(text), event.type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
           [48, 18, 19, 20, 21, 23].contains(event.getIntegerValueField(.keyboardEventKeycode)),
-          event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty
+          event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift, .maskSecondaryFn]).isEmpty
     else { return false }
     let units = Array(text.utf16)
     // Change the accepting key to a printable key. The editor receives one text

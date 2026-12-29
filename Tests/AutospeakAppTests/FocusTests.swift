@@ -3,6 +3,91 @@ import AutospeakCore
 @testable import AutospeakApp
 
 final class FocusTests: XCTestCase {
+    func testTickScheduleRetainsHeartbeatAcrossRepeatedScheduling() {
+        var schedule = MenuTickSchedule()
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        XCTAssertTrue(schedule.update(now: start, heartbeatInterval: 1.5, nextPoll: nil))
+        XCTAssertEqual(schedule.deadline, start.addingTimeInterval(1.5))
+        XCTAssertFalse(schedule.update(now: start.addingTimeInterval(0.5), heartbeatInterval: 1.5,
+                                       nextPoll: nil))
+        XCTAssertFalse(schedule.update(now: start.addingTimeInterval(1), heartbeatInterval: 1.5,
+                                       nextPoll: nil))
+        XCTAssertEqual(schedule.deadline, start.addingTimeInterval(1.5))
+    }
+
+    func testTickScheduleRetainsEarlierPollAndDoesNotRearmAnUnchangedDeadline() {
+        var schedule = MenuTickSchedule()
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        let poll = start.addingTimeInterval(0.4)
+        XCTAssertTrue(schedule.update(now: start, heartbeatInterval: 1.5, nextPoll: poll))
+        XCTAssertFalse(schedule.update(now: start.addingTimeInterval(0.1), heartbeatInterval: 1.5,
+                                       nextPoll: poll))
+        XCTAssertEqual(schedule.fireDate(now: start.addingTimeInterval(0.1)), poll)
+        let earlier = start.addingTimeInterval(0.2)
+        XCTAssertTrue(schedule.update(now: start.addingTimeInterval(0.1), heartbeatInterval: 1.5,
+                                      nextPoll: earlier))
+        XCTAssertEqual(schedule.deadline, earlier)
+    }
+
+    func testDelayedPollReplacesImmediateWakeupWithoutPostponingHeartbeat() {
+        var schedule = MenuTickSchedule()
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        XCTAssertTrue(schedule.update(now: start, heartbeatInterval: 1.5, nextPoll: .distantPast))
+        XCTAssertEqual(schedule.fireDate(now: start), start.addingTimeInterval(0.01))
+        let later = start.addingTimeInterval(0.05)
+        XCTAssertTrue(schedule.update(now: later, heartbeatInterval: 1.5,
+                                      nextPoll: start.addingTimeInterval(1)))
+        XCTAssertEqual(schedule.fireDate(now: later), start.addingTimeInterval(1))
+        XCTAssertTrue(schedule.update(now: later, heartbeatInterval: 1.5, nextPoll: .distantFuture))
+        XCTAssertEqual(schedule.deadline, start.addingTimeInterval(1.5))
+    }
+
+    func testOverduePollDoesNotKeepMovingItsMinimumWakeup() {
+        var schedule = MenuTickSchedule()
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        XCTAssertTrue(schedule.update(now: start, heartbeatInterval: 1.5, nextPoll: .distantPast))
+        XCTAssertFalse(schedule.update(now: start.addingTimeInterval(0.005), heartbeatInterval: 1.5,
+                                       nextPoll: .distantPast))
+    }
+
+    func testTickScheduleCanShortenPermissionHeartbeat() {
+        var schedule = MenuTickSchedule()
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        XCTAssertTrue(schedule.update(now: start, heartbeatInterval: 1.5, nextPoll: nil))
+        let changed = start.addingTimeInterval(0.1)
+        XCTAssertTrue(schedule.update(now: changed, heartbeatInterval: 0.6, nextPoll: nil))
+        XCTAssertEqual(schedule.deadline, changed.addingTimeInterval(0.6))
+        XCTAssertFalse(schedule.update(now: changed.addingTimeInterval(0.1), heartbeatInterval: 1.5,
+                                       nextPoll: nil))
+    }
+
+    func testTickScheduleConsumesOneShotBeforeSchedulingTheNextHeartbeat() {
+        var schedule = MenuTickSchedule()
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        XCTAssertTrue(schedule.update(now: start, heartbeatInterval: 1.5, nextPoll: nil))
+        schedule.consume()
+        XCTAssertNil(schedule.deadline)
+        XCTAssertNil(schedule.fireDate(now: start))
+        let fired = start.addingTimeInterval(1.5)
+        XCTAssertTrue(schedule.update(now: fired, heartbeatInterval: 1.5, nextPoll: nil))
+        XCTAssertEqual(schedule.deadline, fired.addingTimeInterval(1.5))
+    }
+
+    func testSuspendedTickScheduleCancelsAndCanResumeAtTheNormalMinimumDelay() {
+        var schedule = MenuTickSchedule()
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        XCTAssertTrue(schedule.update(now: start, heartbeatInterval: 1.5,
+                                      nextPoll: start.addingTimeInterval(0.2)))
+        XCTAssertTrue(schedule.update(now: start, heartbeatInterval: nil, nextPoll: .distantPast))
+        XCTAssertNil(schedule.deadline)
+        XCTAssertFalse(schedule.update(now: start, heartbeatInterval: nil, nextPoll: .distantPast))
+        let resumed = start.addingTimeInterval(10)
+        XCTAssertTrue(schedule.update(now: resumed, heartbeatInterval: 1.5, nextPoll: resumed))
+        XCTAssertEqual(schedule.fireDate(now: resumed), resumed.addingTimeInterval(0.01))
+        XCTAssertTrue(schedule.update(now: resumed, heartbeatInterval: 1.5, nextPoll: nil))
+        XCTAssertEqual(schedule.deadline, resumed.addingTimeInterval(1.5))
+    }
+
     func testDraftPresentationCoalescesRapidEditsOnlyInTheSameEditor() {
         var timing = DraftPresentationTiming()
         let start = ContinuousClock.now

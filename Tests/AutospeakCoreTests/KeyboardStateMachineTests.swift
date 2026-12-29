@@ -2,6 +2,42 @@ import XCTest
 @testable import AutospeakCore
 
 final class KeyboardStateMachineTests: XCTestCase {
+    func testEditingWithoutAGhostDisarmsDetailsBeforeAnotherNumber() {
+        for event: KeyboardStateMachine.KeyEvent in [
+            .otherPrintableOrEditingKey, .numberKey(4, modifiers: []),
+            .numberKey(1, modifiers: .function), .numberKey(2, modifiers: .shift)
+        ] {
+            var keys = KeyboardStateMachine()
+            keys.isAllowedContext = true
+            keys.canInsertInline = true
+            keys.isDetailsOpen = true
+            keys.suggestions = ["first", "second"]
+            let action = keys.handle(event)
+            XCTAssertEqual(action, .dismissGhostAndPassThrough)
+            XCTAssertFalse(action.consumesKey)
+            XCTAssertFalse(keys.isDetailsOpen)
+            XCTAssertEqual(keys.handle(.numberKey(1, modifiers: [])), .passThrough)
+        }
+    }
+
+    func testFunctionModifiedKeysRemainNativeAndDetailsAcceptanceIsSingleUse() {
+        var keys = KeyboardStateMachine()
+        keys.isAllowedContext = true
+        keys.canInsertInline = true
+        keys.suggestions = ["first", "second"]
+        for event: KeyboardStateMachine.KeyEvent in [
+            .tab(modifiers: .function), .tab(modifiers: [.function, .option]),
+            .keyD(modifiers: [.function, .option]), .keyR(modifiers: [.function, .option])
+        ] {
+            keys.isGhostVisible = true
+            XCTAssertFalse(keys.handle(event).consumesKey)
+        }
+        keys.isDetailsOpen = true
+        XCTAssertTrue(keys.handle(.numberKey(2, modifiers: [])).consumesKey)
+        XCTAssertFalse(keys.isDetailsOpen)
+        XCTAssertEqual(keys.handle(.numberKey(1, modifiers: [])), .passThrough)
+    }
+
     func testScreenshotShortcutsKeepTheDisplayedRowAndItsTruncationState() {
         for modifiers: KeyboardStateMachine.KeyModifiers in [[.command, .shift], [.command, .shift, .control]] {
             for number in 3...5 {

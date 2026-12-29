@@ -12,16 +12,41 @@ struct InterceptedKeyDelivery: Sendable {
 }
 
 private struct LockedTapSnapshot: Sendable {
+  struct HeldShortcut: Sendable {
+    var suppressedChord: KeyboardStateMachine.KeyEvent?
+    // An approved editor edit rewrites the down. Its release must match.
+    var replacementCode: Int64?
+  }
+
   var machine = KeyboardStateMachine()
+  weak var coordinator: AutospeakCoordinator?
   var expectedPID: Int32 = 0
+  var focusToken: UUID?
+  var awaitingSnapshot = false
   var frontmostPID: Int32 = 0
   var expectedBundle: String?
   var draftOrigin: AutospeakCoordinator.SendOrigin?
   var isBusy = false
   var usesEditorInput = false
+  var heldShortcuts: [Int64: HeldShortcut] = [:]
+  // A held key can outlive both permission to write and the editor's readback.
+  var approval: (key: AcceptedKeyText, generation: UInt64)?
+  var readback: AcceptedKeyText?
+  var pendingDismissal: UUID?
   var pointerCheck: (id: UUID, deadline: ContinuousClock.Instant)?
   /// All valid suggestion tokens for the current generation, indexed identically to `machine.suggestions`.
   var tokens: [DisplayedSuggestionToken] = []
+
+  func matchesDestination(target: Int64) -> Bool {
+    frontmostPID == expectedPID &&
+      KeyboardStateMachine.matchesDestination(target: target, expected: expectedPID, active: true)
+  }
+
+  mutating func disarmReplies() {
+    machine.isGhostVisible = false
+    machine.isDetailsOpen = false
+    tokens = []
+  }
 }
 
 /// AX queries and rendering may block the main run loop. Ordinary keystrokes must
@@ -71,33 +96,74 @@ final class TapState: Sendable {
   }
 
   @MainActor func update(_ c: AutospeakCoordinator, enabled: Bool, ghostRendered: Bool, isGhostTruncated: Bool,
-                         activeWorkspacePID: Int32, frontmostBundle: String?) {
-    let tokens = enabled ? c.currentDisplayedTokens : []
+                         activeWorkspacePID: Int32, frontmostBundle: String?,
+                         transitioningTo pending: FocusedComposerSnapshot? = nil) {
+    let field = pending ?? c.activeSnapshot
+    let focused = c.config.isEnabled && c.activeApp != nil && field?.hasKeyboardFocus == true &&
+      field?.isSecureField == false && field?.isPrivateWindow == false && !IsSecureEventInputEnabled()
+    let armed = enabled && pending == nil && focused
+    let tokens = armed ? c.currentDisplayedTokens : []
     var m = KeyboardStateMachine()
-    m.isAllowedContext = enabled && c.activeApp != nil && c.activeSnapshot?.hasKeyboardFocus == true && !IsSecureEventInputEnabled()
+    m.isAllowedContext = armed
     m.canInsertInline = c.activeSnapshot?.canSuggestInline == true
-    m.isGhostVisible = enabled && ghostRendered && c.isGhostVisible && !tokens.isEmpty
+    m.isGhostVisible = armed && ghostRendered && c.isGhostVisible && !tokens.isEmpty
     m.isGhostTruncated = isGhostTruncated
     m.isDetailsOpen = c.isDetailsOpen
     m.suggestions = tokens.map(\.text)
     m.selectedSuggestionIndex = c.selectedSuggestionIndex
     let machine = m
-    let pid = enabled ? (c.activeSnapshot?.processID ?? 0) : 0
-    let expectedBundle = c.activeSnapshot?.bundleIdentifier
+    let pid = field?.processID ?? 0
+    let expectedBundle = field?.bundleIdentifier
     let isBusy = c.isBusy || c.awaitingDebounce
     let draftOrigin = c.draftOrigin
     let usesEditorInput = c.usesEditorInput
+    let generation = c.currentGenerationID
     locked.withLock { snap in
-      if !enabled || pid != snap.expectedPID { snap.pointerCheck = nil }
+      let sameEditor = pid == snap.expectedPID && field?.focusToken == snap.focusToken
+      if !armed || !sameEditor { snap.pointerCheck = nil }
+      let frontmostPID = activeWorkspacePID == -1 && frontmostBundle == expectedBundle ? pid : activeWorkspacePID
+      // A queued render can also arrive disabled while the coordinator catches
+      // up. Keep only the keys already held in this exact editor.
+      let keepHeld = focused && sameEditor && frontmostPID == pid && (armed || pending != nil || snap.awaitingSnapshot)
+      snap.awaitingSnapshot = !armed && keepHeld
+      if !keepHeld { snap.heldShortcuts.removeAll() }
+      if !keepHeld || !armed || snap.approval?.generation != generation { snap.approval = nil }
+      if !sameEditor || !focused {
+        snap.readback = nil
+        snap.pendingDismissal = nil
+      }
       snap.machine = machine
+      snap.coordinator = c
       snap.expectedPID = pid
+      snap.focusToken = field?.focusToken
       snap.expectedBundle = expectedBundle
       snap.draftOrigin = draftOrigin
       snap.isBusy = isBusy
       snap.usesEditorInput = usesEditorInput
-      snap.frontmostPID = activeWorkspacePID == -1 && frontmostBundle == expectedBundle ? pid : activeWorkspacePID
+      snap.frontmostPID = frontmostPID
       snap.tokens = tokens
+      // A render queued before a host edit must not make the old rows usable
+      // again while the dismissal is still waiting for the main actor.
+      if snap.pendingDismissal != nil { snap.disarmReplies() }
     }
+  }
+
+  @MainActor fileprivate func deliverKey(_ delivery: InterceptedKeyDelivery, focus: UUID, dismissal: UUID?) async {
+    defer {
+      delivery.acceptedKey?.cancel()
+      locked.withLock { snap in
+        if let key = delivery.acceptedKey {
+          if snap.approval?.key === key { snap.approval = nil }
+          if snap.readback === key { snap.readback = nil }
+        }
+        if let dismissal, snap.pendingDismissal == dismissal { snap.pendingDismissal = nil }
+      }
+    }
+    // The tracker and coordinator can change editors on separate turns.
+    // Both must still identify the editor that received this key.
+    let coordinator = locked.withLock { $0.focusToken == focus ? $0.coordinator : nil }
+    guard coordinator?.activeSnapshot?.focusToken == focus else { return }
+    await deliver(delivery)
   }
 
   // A wheel gesture can generate dozens of events. Keep the panel in place,
@@ -167,15 +233,20 @@ final class TapState: Sendable {
       let id = app?.bundleIdentifier
       state?.locked.withLock { snapshot in
         snapshot.frontmostPID = pid == -1 && id == snapshot.expectedBundle ? snapshot.expectedPID : pid
-        if snapshot.frontmostPID != snapshot.expectedPID { snapshot.machine.isAllowedContext = false }
+        if snapshot.frontmostPID != snapshot.expectedPID {
+          snapshot.machine.isAllowedContext = false
+          snapshot.heldShortcuts.removeAll()
+        }
       }
     }
   }
 
-  func update(_ c: AutospeakCoordinator, enabled: Bool, ghostRendered: Bool, isGhostTruncated: Bool) {
+  func update(_ c: AutospeakCoordinator, enabled: Bool, ghostRendered: Bool, isGhostTruncated: Bool,
+              transitioningTo pending: FocusedComposerSnapshot? = nil) {
     let frontmost = NSWorkspace.shared.frontmostApplication
     state.update(c, enabled: enabled, ghostRendered: ghostRendered, isGhostTruncated: isGhostTruncated,
-                 activeWorkspacePID: frontmost?.processIdentifier ?? 0, frontmostBundle: frontmost?.bundleIdentifier)
+                 activeWorkspacePID: frontmost?.processIdentifier ?? 0, frontmostBundle: frontmost?.bundleIdentifier,
+                 transitioningTo: pending)
   }
 
   func canHandleShortcuts(for snapshot: FocusedComposerSnapshot) -> Bool {
@@ -190,7 +261,7 @@ final class TapState: Sendable {
 
   func start() {
     guard state.driver.withLock({ $0 == nil }) else { return }
-    let mask = [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel].reduce(
+    let mask = [CGEventType.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .scrollWheel].reduce(
       UInt64(0)
     ) { $0 | (1 << $1.rawValue) }
     guard
@@ -233,113 +304,149 @@ func handleKeyboardEvent(
   guard let context else { return original }
   let state = Unmanaged<TapState>.fromOpaque(context).takeUnretainedValue()
   if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+    // A release may have gone by while the tap was unavailable.
+    state.locked.withLock { $0.heldShortcuts.removeAll() }
     if let thread = state.driver.withLock({ $0 }) {
       CGEvent.tapEnable(tap: thread.port, enable: true)
       RuntimeDiagnostics.record("Keyboard", "Keyboard tap re-enabled")
     }
     return original
   }
-  if IsSecureEventInputEnabled() { return original }
+  if IsSecureEventInputEnabled() {
+    state.locked.withLock { $0.heldShortcuts.removeAll() }
+    return original
+  }
 
   let target = event.getIntegerValueField(.eventTargetUnixProcessID)
+  if type == .flagsChanged {
+    // A modifier can change and change back before the next repeat. Stop
+    // suppressing repeats, but still pair the release with its original down.
+    let flags = event.flags
+    state.locked.withLock { snap in
+      for (code, held) in snap.heldShortcuts where held.suppressedChord != keyDownAction(code, flags: flags) {
+        snap.heldShortcuts[code]?.suppressedChord = nil
+      }
+    }
+    return original
+  }
+  if type == .keyUp {
+    let code = event.getIntegerValueField(.keyboardEventKeycode)
+    let held = state.locked.withLock { snap -> LockedTapSnapshot.HeldShortcut? in
+      let press = snap.heldShortcuts.removeValue(forKey: code)
+      return snap.matchesDestination(target: target) ? press : nil
+    }
+    guard let held else { return original }
+    guard let replacement = held.replacementCode else { return nil }
+    event.setIntegerValueField(.keyboardEventKeycode, value: replacement)
+    var empty: UniChar = 0
+    event.keyboardSetUnicodeString(stringLength: 0, unicodeString: &empty)
+    return original
+  }
   let key = keyboardAction(for: event, type: type)
-  // Leave the rendered reply and its acceptance token intact. The screenshot
-  // shortcut needs no focus query, model request or work on the main thread.
-  if key.isScreenshotShortcut { return original }
   if key == .mouseClick || key == .scrollOrWindowMoved {
     state.pointerEvent(key, target: target)
     return original
   }
   let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+  let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+  // A native repeat can invalidate a reply, but must never trigger a shortcut
+  // or a second send when the coordinator rechecks the event asynchronously.
+  let input: KeyboardStateMachine.KeyEvent = isRepeat ? .otherPrintableOrEditingKey : key
 
   struct Decision {
     let action: KeyboardStateMachine.KeyAction
-    let truncated: Bool
+    let focus: UUID
+    var truncated: Bool
     var token: DisplayedSuggestionToken?
-    var editorPID: Int32?
+    var acceptedKey: AcceptedKeyText?
+    var dismissal: UUID?
     var sendOrigin: AutospeakCoordinator.SendOrigin?
     var ignoreRepeat = false
   }
   // Never call NSRunningApplication or AX inside the event tap.
   let outcome: Decision? =
     state.locked.withLock { snap in
-      guard snap.machine.isAllowedContext, snap.expectedPID > 0 else { return nil }
-      if snap.pointerCheck != nil, case .tab = key { return nil }
-      let isFrontmost = snap.frontmostPID == snap.expectedPID
-      guard isFrontmost, KeyboardStateMachine.matchesDestination(
-        target: target,
-        expected: snap.expectedPID,
-        active: target == 0 && type == .keyDown && isFrontmost
-      ) else { return nil }
-      let truncatedBefore = snap.machine.isGhostTruncated
-      let sendOrigin = key == .returnOrEnter && !isRepeat ? snap.draftOrigin : nil
-      let hadActiveWork = snap.machine.isGhostVisible || snap.isBusy
-      if isRepeat {
-        // Match without changing the selected row. A held refresh key must
-        // neither spend another request nor type an Option character.
-        var probe = snap.machine
-        switch probe.handle(key) {
-        case .consumeAndAcceptSuggestion, .consumeAndPreviewTruncated, .consumeAndCycleSuggestion,
-             .consumeAndToggleDetails, .consumeAndRefresh:
-          return Decision(action: .passThrough, truncated: false, ignoreRepeat: true)
-        case .passThrough, .dismissGhostAndPassThrough: break
-        }
+      guard snap.matchesDestination(target: target), let focus = snap.focusToken else {
+        snap.heldShortcuts[keyCode] = nil
+        return nil
       }
-      let action = snap.machine.handle(key)
+      // Only suppress the exact chord we intercepted, even across renders.
+      // A new down repairs a missed up. Releasing Option lets D/R type again.
+      if isRepeat, snap.heldShortcuts[keyCode]?.suppressedChord == key {
+        return Decision(action: .passThrough, focus: focus, truncated: false, ignoreRepeat: true)
+      }
+      // Resume native repeats, but still release a rewritten editor down.
+      if isRepeat, snap.heldShortcuts[keyCode]?.replacementCode != nil {
+        snap.heldShortcuts[keyCode]?.suppressedChord = nil
+      } else {
+        snap.heldShortcuts[keyCode] = nil
+      }
+      guard !key.isScreenshotShortcut,
+            snap.machine.isAllowedContext || (snap.awaitingSnapshot && snap.readback != nil) else { return nil }
+      if snap.pointerCheck != nil, case .tab = key { return nil }
+      let truncatedBefore = snap.machine.isGhostTruncated
+      let sendOrigin = input == .returnOrEnter ? snap.draftOrigin : nil
+      let hadActiveWork = snap.machine.isGhostVisible || snap.isBusy || snap.readback != nil
+      let action = snap.machine.handle(input)
+      var decision = Decision(action: action, focus: focus, truncated: truncatedBefore, sendOrigin: sendOrigin)
       switch action {
-      case .consumeAndAcceptSuggestion(let index, let text):
-        guard snap.tokens.indices.contains(index), snap.tokens[index].text == text else {
+      case .consumeAndAcceptSuggestion(let index, let text),
+           .consumeAndPreviewTruncated(let index, let text),
+           .consumeAndCycleSuggestion(let index, let text):
+        guard snap.tokens.indices.contains(index), snap.tokens[index].text == text,
+              snap.tokens[index].focusToken == snap.focusToken else {
           return nil
         }
-        let matchedToken = snap.tokens[index]
-        snap.tokens = []
-        return Decision(action: action, truncated: truncatedBefore, token: matchedToken,
-                        editorPID: snap.usesEditorInput ? snap.expectedPID : nil)
-      case .consumeAndPreviewTruncated(let index, let text):
-        guard snap.tokens.indices.contains(index), snap.tokens[index].text == text else {
-          return nil
+        decision.token = snap.tokens[index]
+        if case .consumeAndAcceptSuggestion = action, snap.usesEditorInput {
+          let key = AcceptedKeyText(processID: snap.expectedPID)
+          snap.approval = (key, snap.tokens[index].generationID)
+          decision.acceptedKey = key
         }
-        let token = snap.tokens[index]
+        if case .consumeAndCycleSuggestion = action { decision.truncated = true }
         snap.tokens = []
-        return Decision(action: action, truncated: truncatedBefore, token: token)
-      case .consumeAndCycleSuggestion(let index, _):
-        guard snap.tokens.indices.contains(index) else { return nil }
-        let token = snap.tokens[index]
-        snap.tokens = []
-        snap.machine.isGhostVisible = false
-        return Decision(action: action, truncated: true, token: token)
-      case .consumeAndToggleDetails, .consumeAndRefresh:
-        return Decision(action: action, truncated: truncatedBefore, sendOrigin: sendOrigin)
-      case .dismissGhostAndPassThrough:
-        snap.tokens = []
-        return Decision(action: action, truncated: truncatedBefore, sendOrigin: sendOrigin)
-      case .passThrough:
+      case .consumeAndToggleDetails, .consumeAndRefresh: break
+      case .dismissGhostAndPassThrough, .passThrough:
         // Observe a possible send even when draft completions are disabled.
         // Return still goes straight through to the host application.
-        guard hadActiveWork || sendOrigin != nil else { return nil }
-        return Decision(action: action, truncated: truncatedBefore, sendOrigin: sendOrigin)
+        guard action == .dismissGhostAndPassThrough || hadActiveWork || sendOrigin != nil else { return nil }
+        snap.disarmReplies()
+        let dismissal = UUID()
+        snap.pendingDismissal = dismissal
+        decision.dismissal = dismissal
       }
+      if action.consumesKey { snap.heldShortcuts[keyCode] = .init(suppressedChord: key) }
+      return decision
     }
 
   guard let outcome else { return original }
   if outcome.ignoreRepeat { return nil }
-  let acceptedKey = outcome.editorPID.map { AcceptedKeyText(processID: $0) }
+  let acceptedKey = outcome.acceptedKey
+  // A passed-through key must not turn into an acceptance if a row renders
+  // between this callback and the coordinator's main-actor delivery.
   let delivery = InterceptedKeyDelivery(
-    event: key,
+    event: outcome.action.consumesKey || input == .escape || input == .returnOrEnter ? input : .otherPrintableOrEditingKey,
     expectedToken: outcome.token,
     isGhostTruncated: outcome.truncated,
     acceptedKey: acceptedKey,
     sendOrigin: outcome.sendOrigin
   )
   Task { @MainActor in
-    defer { delivery.acceptedKey?.cancel() }
-    await state.deliver(delivery)
+    await state.deliverKey(delivery, focus: outcome.focus, dismissal: outcome.dismissal)
   }
   if let acceptedKey {
-    let applied = acceptedKey.applyIfApproved(to: event) {
-      !IsSecureEventInputEnabled() && state.locked.withLock { snapshot in
-        snapshot.machine.isAllowedContext && snapshot.pointerCheck == nil && snapshot.usesEditorInput &&
-          snapshot.expectedPID == acceptedKey.processID && snapshot.frontmostPID == acceptedKey.processID
+    let applied = acceptedKey.withApprovedEdit(to: event) { apply in
+      guard !IsSecureEventInputEnabled(), let token = outcome.token else { return false }
+      return state.locked.withLockUnchecked { snapshot in
+        guard snapshot.approval?.key === acceptedKey,
+              snapshot.machine.isAllowedContext, snapshot.pointerCheck == nil, snapshot.usesEditorInput,
+              snapshot.expectedPID == acceptedKey.processID, snapshot.matchesDestination(target: target),
+              snapshot.focusToken == token.focusToken, snapshot.heldShortcuts[keyCode]?.suppressedChord == key,
+              apply() else { return false }
+        snapshot.approval = nil
+        snapshot.readback = acceptedKey
+        snapshot.heldShortcuts[keyCode]?.replacementCode = event.getIntegerValueField(.keyboardEventKeycode)
+        return true
       }
     }
     guard applied else {
@@ -348,40 +455,34 @@ func handleKeyboardEvent(
     }
     return original
   }
-  switch outcome.action {
-  case .consumeAndAcceptSuggestion, .consumeAndPreviewTruncated, .consumeAndCycleSuggestion,
-    .consumeAndToggleDetails, .consumeAndRefresh:
+  if outcome.action.consumesKey {
     RuntimeDiagnostics.record("Shortcut", "Verified shortcut intercepted")
     return nil
-  default:
-    return original
   }
+  return original
 }
 
 func keyboardAction(for event: CGEvent, type: CGEventType) -> KeyboardStateMachine.KeyEvent {
-  let key: KeyboardStateMachine.KeyEvent
-  if type == .scrollWheel {
-    key = .scrollOrWindowMoved
-  } else if type != .keyDown {
-    key = .mouseClick
-  } else {
-    var mods: KeyboardStateMachine.KeyModifiers = []
-    if event.flags.contains(.maskAlternate) { mods.insert(.option) }
-    if event.flags.contains(.maskCommand) { mods.insert(.command) }
-    if event.flags.contains(.maskControl) { mods.insert(.control) }
-    if event.flags.contains(.maskShift) { mods.insert(.shift) }
-    switch event.getIntegerValueField(.keyboardEventKeycode) {
-    case 48: key = .tab(modifiers: mods)
-    case 2: key = .keyD(modifiers: mods)
-    case 15: key = .keyR(modifiers: mods)
-    case 18...21:
-      key = .numberKey(
-        Int(event.getIntegerValueField(.keyboardEventKeycode)) - 17, modifiers: mods)
-    case 23: key = .numberKey(5, modifiers: mods)
-    case 53: key = .escape
-    case 36, 76: key = mods.isEmpty ? .returnOrEnter : .otherPrintableOrEditingKey
-    default: key = .otherPrintableOrEditingKey
-    }
+  if type == .scrollWheel { return .scrollOrWindowMoved }
+  guard type == .keyDown else { return .mouseClick }
+  return keyDownAction(event.getIntegerValueField(.keyboardEventKeycode), flags: event.flags)
+}
+
+private func keyDownAction(_ code: Int64, flags: CGEventFlags) -> KeyboardStateMachine.KeyEvent {
+  var mods: KeyboardStateMachine.KeyModifiers = []
+  if flags.contains(.maskAlternate) { mods.insert(.option) }
+  if flags.contains(.maskCommand) { mods.insert(.command) }
+  if flags.contains(.maskControl) { mods.insert(.control) }
+  if flags.contains(.maskShift) { mods.insert(.shift) }
+  if flags.contains(.maskSecondaryFn) { mods.insert(.function) }
+  switch code {
+  case 48: return .tab(modifiers: mods)
+  case 2: return .keyD(modifiers: mods)
+  case 15: return .keyR(modifiers: mods)
+  case 18...21: return .numberKey(Int(code) - 17, modifiers: mods)
+  case 23: return .numberKey(5, modifiers: mods)
+  case 53: return .escape
+  case 36, 76: return mods.isEmpty ? .returnOrEnter : .otherPrintableOrEditingKey
+  default: return .otherPrintableOrEditingKey
   }
-  return key
 }

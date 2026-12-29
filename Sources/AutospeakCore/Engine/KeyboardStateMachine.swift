@@ -8,6 +8,7 @@ public struct KeyboardStateMachine: Sendable {
         public static let command = Self(rawValue: 2)
         public static let control = Self(rawValue: 4)
         public static let shift = Self(rawValue: 8)
+        public static let function = Self(rawValue: 16)
     }
 
     public enum KeyEvent: Equatable, Sendable {
@@ -30,6 +31,14 @@ public struct KeyboardStateMachine: Sendable {
         case consumeAndToggleDetails
         case consumeAndRefresh
         case dismissGhostAndPassThrough
+
+        public var consumesKey: Bool {
+            switch self {
+            case .passThrough, .dismissGhostAndPassThrough: return false
+            case .consumeAndAcceptSuggestion, .consumeAndPreviewTruncated, .consumeAndCycleSuggestion,
+                 .consumeAndToggleDetails, .consumeAndRefresh: return true
+            }
+        }
     }
 
     public var isAllowedContext = false
@@ -70,10 +79,16 @@ public struct KeyboardStateMachine: Sendable {
             isGhostVisible = false
             return .consumeAndCycleSuggestion(newIndex: selectedSuggestionIndex, text: suggestions[selectedSuggestionIndex])
         case .numberKey(let number, []) where isDetailsOpen && canInsertInline && (1...5).contains(number):
-            return accept(number - 1)
+            let action = accept(number - 1)
+            if action.consumesKey { return action }
+            // A number without a matching reply is ordinary typing.
+            fallthrough
         default:
-            guard isGhostVisible else { return .passThrough }
+            // Typing or deleting in the host also invalidates numbered replies
+            // when Details is open without an inline preview.
+            guard isGhostVisible || isDetailsOpen else { return .passThrough }
             isGhostVisible = false
+            isDetailsOpen = false
             return .dismissGhostAndPassThrough
         }
     }
@@ -81,6 +96,7 @@ public struct KeyboardStateMachine: Sendable {
     private mutating func accept(_ index: Int) -> KeyAction {
         guard suggestions.indices.contains(index), !suggestions[index].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .passThrough }
         isGhostVisible = false
+        isDetailsOpen = false
         return .consumeAndAcceptSuggestion(index: index, text: suggestions[index])
     }
 }

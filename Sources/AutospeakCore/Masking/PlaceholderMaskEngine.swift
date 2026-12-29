@@ -119,9 +119,9 @@ public struct PlaceholderMaskEngine: Sendable {
                 let p = row + x * 4
                 if p[0] == base.r && p[1] == base.g && p[2] == base.b { continue }
                 let delta = sign * (Int(p[0]) + Int(p[1]) + Int(p[2]) - Int(base.r) - Int(base.g) - Int(base.b)) / 3
-                // Emoji in a group name may be darker or more saturated than the label.
-                guard delta >= 6 || (uniformBackground && (abs(Int(p[0]) - Int(base.r)) >= 4
-                    || abs(Int(p[1]) - Int(base.g)) >= 4 || abs(Int(p[2]) - Int(base.b)) >= 4)) else { continue }
+                // On solid padding even faint antialiasing and dark emoji
+                // belong to the mask. Only the leading label supplies its color.
+                guard uniformBackground || delta >= 6 else { continue }
                 minX = min(x, minX); maxX = max(x, maxX)
                 minY = min(y, minY); maxY = max(y, maxY)
                 if x >= colorStart && x < colorEnd && delta >= 6 {
@@ -197,6 +197,11 @@ public struct PlaceholderMaskEngine: Sendable {
         } else if !compact, let caret = snapshot.caretFrameAX, box.contains(caret) {
             left = max(left, caret.maxX - box.minX + max(0, p.caretClearance))
         }
+        // The backing bitmap rounds its width up. A fractional clip can paint
+        // part of the last caret pixel or the first pixel of a side control.
+        let backingX = ceil(box.width * display.scaleFactor) / box.width
+        left = ceil(left * backingX) / backingX
+        right = floor(right * backingX) / backingX
         guard right > left else { throw AutospeakError.invalidGeometry("No space after caret") }
         // Web contenteditables may expose only the text line as their AX bounds.
         let inset = min(max(0, p.verticalInset), max(0, (box.height - p.fontSize - 2) / 2))
@@ -253,22 +258,26 @@ public struct PlaceholderMaskEngine: Sendable {
             // A long Discord name may fill even the usual background sample.
             // Check the padding above and below the line before sampling through it.
             var uniformBackground = false
-            if compact, !continuing, app == .discord, box.height >= fontSize * 1.8 {
-                let xs = (image.width / 10)..<(image.width - image.width / 10)
-                let upper = rowColor(sampled, y: image.height / 5, xs: xs)
-                let lower = rowColor(sampled, y: image.height * 4 / 5, xs: xs)
+            if !continuing, app == .discord, box.height >= fontSize * 1.8 {
+                // Some AX frames include the toolbar. Keep both the sample
+                // and the fallback mask inside the editable portion of those.
+                let first = min(image.width - 1, Int((left + text.width * 0.1) * sx))
+                let last = min(image.width, max(first + 1, Int((right - text.width * 0.1) * sx)))
+                let padding = image.height / 8
+                let upper = rowColor(sampled, y: padding, xs: first..<last)
+                let lower = rowColor(sampled, y: image.height - 1 - padding, xs: first..<last)
                 if upper == lower {
                     color = upper
                     strategy = .flatSolidColor
                     uniformBackground = true
-                    mask.size.width = box.width - left
+                    mask.size.width = (compact ? box.width : right) - left
                 }
             }
             if !uniformBackground {
                 (color, strategy) = try sampleInteriorBackground(sampled, in: region)
             }
             if compact, !continuing, let ink = measureInk(sampled, box: box, left: left, background: color,
-                                                         lineHeight: min(32, fontSize * 1.4),
+                                                         lineHeight: uniformBackground ? fontSize * 1.8 : min(32, fontSize * 1.4),
                                                          uniformBackground: uniformBackground) {
                 let pixel = 1 / display.scaleFactor
                 let end = min(app == .discord ? box.width : right, ink.bounds.maxX + 2)
@@ -416,44 +425,75 @@ public struct PlaceholderMaskEngine: Sendable {
             .init(kCTFontAttributeName as String): ComposerTypography.font(for: plan),
             .init(kCTForegroundColorAttributeName as String): plan.ghostTextColor.cgColor
         ]
-        func makeLine(_ string: String) -> CTLine {
-            CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: attrs))
+        typealias FittedLine = (line: CTLine, x: CGFloat, end: CGFloat)
+        func fit(_ string: String) -> FittedLine? {
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: attrs))
+            let advance = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            guard advance <= rect.width else { return nil }
+            let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+            var x = rect.minX
+            var end = x + advance
+            if CoordinateConverter.usable(ink) {
+                // A fallback font can paint beyond its advance. Keep the full
+                // advance for color emoji, which may have no outline at all.
+                if ink.minX < 0 {
+                    x += ceil(-ink.minX * sx) / sx
+                } else if !mask.isNull, rect.minX == 1, string.first?.isASCII == true,
+                          plan.app == .instagram || (plan.app == .discord && sx >= 2) {
+                    x -= min(plan.app == .discord ? 1 / sx : 1, floor(ink.minX * sx) / sx)
+                }
+                end = max(end, x + max(advance, ink.maxX))
+            }
+            guard end <= rect.maxX else { return nil }
+            return (line, x, end)
+        }
+        func truncatedPrefix(_ string: String) -> FittedLine? {
+            // Shape the logical prefix with its ellipsis. Cutting a visual
+            // run can retain the wrong end of bidi text or split a cluster.
+            let boundaries = Array(string.indices)
+            var low = 0, high = boundaries.count
+            var best: FittedLine?
+            while low < high {
+                let mid = low + (high - low) / 2
+                if let candidate = fit(String(string[..<boundaries[mid]]) + "…") {
+                    best = candidate
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            return best
+        }
+        func tabHint(after end: CGFloat) -> TabHint.Layout? {
+            // Fit height to the actual backing rows. At fractional scales
+            // the minimum key height can round just below 14 points, so
+            // retry on whole points with the same space and gap checks.
+            TabHint.layout(after: end, in: rect, scale: sy)
+                ?? TabHint.layout(after: end, in: rect, scale: 1)
         }
         let clean = DraftCompletion.cleanInsertion(ghostText, continuing: mask.isNull)
         var wasTruncated = false
         var didDrawText = false
         var tabHintFrame: CGRect?
         if !clean.isEmpty {
-            let full = makeLine(clean)
-            let fullWidth = CTLineGetTypographicBounds(full, nil, nil, nil)
-            // Use the EXACT same zero-slack width threshold for drawing and keyboard acceptance eligibility.
-            wasTruncated = fullWidth > Double(rect.width)
-            let lineToDraw: CTLine? = wasTruncated
-                ? CTLineCreateTruncatedLine(full, Double(rect.width), .end, makeLine("…"))
-                : full
-            if let visible = lineToDraw {
+            let full = fit(clean)
+            wasTruncated = full == nil
+            if let visible = full ?? truncatedPrefix(clean) {
                 var ascent: CGFloat = 0, descent: CGFloat = 0
-                _ = CTLineGetTypographicBounds(visible, &ascent, &descent, nil)
+                _ = CTLineGetTypographicBounds(visible.line, &ascent, &descent, nil)
                 let baseline = plan.baseline.flatMap { $0.isFinite && $0 > rect.minY && $0 < rect.maxY ? $0 : nil }
                     ?? rect.midY - (ascent - descent) / 2
-                var origin = rect.minX
-                // Use only the first glyph's available side bearing. Keep
-                // the caret transparent even when the line starts with emoji.
-                if !mask.isNull, rect.minX == 1, plan.app == .instagram || (plan.app == .discord && sx >= 2) {
-                    let bearing = CTLineGetBoundsWithOptions(visible, .useGlyphPathBounds).minX
-                    origin -= min(plan.app == .discord ? 1 / sx : 1, floor(max(0, bearing) * sx) / sx)
-                }
-                ctx.textPosition = CGPoint(x: origin, y: (baseline * sy).rounded() / sy)
+                ctx.textPosition = CGPoint(x: visible.x, y: (baseline * sy).rounded() / sy)
                 // Core Graphics can thicken strokes on the opaque mask while
                 // drawing lighter text over a transparent draft. Match the web
                 // editor's grayscale antialiasing in both cases.
                 if plan.app == .discord { ctx.setAllowsFontSmoothing(false) }
-                CTLineDraw(visible, ctx)
+                CTLineDraw(visible.line, ctx)
                 if plan.app == .discord { ctx.setAllowsFontSmoothing(true) }
                 didDrawText = true
-                if plan.showsTabHint, !wasTruncated,
-                   let hint = TabHint.layout(after: rect.minX + CGFloat(fullWidth), in: rect, scale: sx) {
-                    TabHint.draw(hint, in: ctx, background: plan.sampledBackgroundColor, scale: sx)
+                if plan.showsTabHint, !wasTruncated, let hint = tabHint(after: visible.end) {
+                    ctx.textMatrix = .identity
+                    TabHint.draw(hint, in: ctx, background: plan.sampledBackgroundColor, scale: sy)
                     tabHintFrame = hint.frame
                 }
             }

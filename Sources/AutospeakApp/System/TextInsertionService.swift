@@ -57,12 +57,15 @@ final class TextInsertionService: TextInserting {
       let selection = AccessibilityTracker.selection(field)
       if let draft = snapshot.draft {
         guard let selection, let live = AccessibilityTracker.attr(field, "AXValue") as? String,
-              AccessibilityTracker.draftText(live, selection: selection, web: snapshot.axRole == "AXTextArea") == draft
+              let current = AccessibilityTracker.draftText(live, selection: selection, web: snapshot.axRole == "AXTextArea"),
+              current.utf16.elementsEqual(draft.utf16)
         else { return .failed }
       } else if let selection, selection.length != 0 {
         return .failed
       }
-      guard !Task.isCancelled, !IsSecureEventInputEnabled() else { return .failed }
+      // Selection and value reads can block while focus moves within the
+      // same process. A PID check on the keyboard thread can't catch that.
+      guard Self.stillFocused(field) else { return .failed }
       if let acceptedKey {
         guard snapshot.axRole == "AXTextArea", key == kAXSelectedTextAttribute,
               let selection, selection.length == 0,
@@ -75,17 +78,20 @@ final class TextInsertionService: TextInserting {
         if Self.allowsFallback(after: status) { continue }
         guard status == .success || status == .cannotComplete else { break }
       }
-      let result = await Self.checkEdit(expected: expected, draft: snapshot.draft, key: acceptedKey,
-                                        allowNewline: snapshot.axRole == "AXTextArea") {
+      func readFocusedValue() -> String? {
         guard let live = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: false),
               CFEqual(live, field) else { return nil }
-        return AccessibilityTracker.attr(live, "AXValue") as? String ?? ""
+        let value = AccessibilityTracker.attr(live, "AXValue") as? String ?? ""
+        return Self.stillFocused(field) ? value : nil
       }
+      let result = await Self.checkEdit(expected: expected, draft: snapshot.draft, key: acceptedKey,
+                                        allowNewline: snapshot.axRole == "AXTextArea", read: readFocusedValue)
       switch result {
       case .verified:
         if key == kAXValueAttribute, let draft = snapshot.draft,
-           let after = AccessibilityTracker.selection(field), after.length == 0,
-           after.location == draft.utf16.count {
+           Self.shouldAdvanceCaret(draft: draft, expected: expected, read: readFocusedValue,
+                                   selection: { AccessibilityTracker.selection(field) }),
+           Self.stillFocused(field) {
           var end = CFRange(location: expected.utf16.count, length: 0)
           if let range = AXValueCreate(.cfRange, &end) {
             AXUIElementSetAttributeValue(field, "AXSelectedTextRange" as CFString, range)
@@ -110,24 +116,52 @@ final class TextInsertionService: TextInserting {
     status == .attributeUnsupported || status == .notImplemented || status == .illegalArgument
   }
 
+  private static func stillFocused(_ field: AXUIElement) -> Bool {
+    guard !Task.isCancelled, !IsSecureEventInputEnabled(),
+          let focused = AccessibilityTracker.element(
+            AccessibilityTracker.attr(AXUIElementCreateSystemWide(), "AXFocusedUIElement"))
+    else { return false }
+    return CFEqual(focused, field) && !Task.isCancelled && !IsSecureEventInputEnabled()
+  }
+
+  /// AXValue can leave the insertion point at the old end. Readback awaited
+  /// the host, so recheck the target and the exact UTF-16 offsets before moving it.
+  static func shouldAdvanceCaret(
+    draft: String, expected: String, read: () -> String?, selection: () -> CFRange?
+  ) -> Bool {
+    guard !Task.isCancelled, let value = read(), value.utf16.elementsEqual(expected.utf16),
+          let after = selection(), after.length == 0, after.location == draft.utf16.count
+    else { return false }
+    return !Task.isCancelled
+  }
+
   /// Rich editors can represent emoji with image labels and zero-width
   /// placeholders. Keep a changed value distinct from an exact match. Retry
   /// only the read, and stop immediately if the verified element goes away.
   static func checkEdit(
     expected: String, draft: String?, key: AcceptedKeyText?, allowNewline: Bool = true,
-    delays: [Duration] = [.milliseconds(30), .milliseconds(60), .milliseconds(120), .milliseconds(220)],
+    delays: [Duration]? = nil,
     read: () -> String?
   ) async -> InsertionResult {
-    for delay in delays {
-      do { try await Task.sleep(for: delay) } catch { return .failed }
-      guard key?.wasApplied != false else { continue }
-      guard let value = read() else { return .failed }
-      if value == expected || (allowNewline && value == expected + "\n") { return .verified }
-      if value == draft || value == (draft ?? "") + "\n" { continue }
-      if value.contains(where: { !$0.isWhitespace && $0 != "\u{feff}" && $0 != "\u{200b}" }) {
-        return .editorChanged
+    // Discord may still expose an empty line or the original draft while
+    // replacing emoji. Give applied keys one more read without resending.
+    var schedule: [Duration] = delays ?? [.milliseconds(30), .milliseconds(60), .milliseconds(120), .milliseconds(220)]
+    if delays == nil, key != nil { schedule.append(.milliseconds(350)) }
+    return await withTaskCancellationHandler {
+      for delay in schedule {
+        do { try await Task.sleep(for: delay) } catch { return .failed }
+        if key?.wasRejected == true { return .failed }
+        guard key?.wasApplied != false else { continue }
+        guard !Task.isCancelled, let value = read(), !Task.isCancelled else { return .failed }
+        if value == expected || (allowNewline && value == expected + "\n") { return .verified }
+        if value == draft || value == (draft ?? "") + "\n" { continue }
+        if value.contains(where: { !$0.isWhitespace && $0 != "\u{feff}" && $0 != "\u{200b}" }) {
+          return .editorChanged
+        }
       }
+      return .failed
+    } onCancel: {
+      key?.cancel()
     }
-    return .failed
   }
 }

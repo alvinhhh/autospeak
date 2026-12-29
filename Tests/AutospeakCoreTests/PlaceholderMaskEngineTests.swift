@@ -81,6 +81,59 @@ final class PlaceholderMaskEngineTests: XCTestCase {
         }
     }
 
+    func testShortFieldAtFractionalScaleKeepsWholeKeyAndProtectsAdjacentPixels() throws {
+        // Fourteen points is 21 or 18 backing rows. The independently
+        // rounded width must not shrink the key below the minimum height.
+        let cases: [(CGFloat, CGFloat, CGFloat?)] = [(1.5, 40, nil), (1.5, 52, 20), (1.5, 100, 40), (1.25, 100, 40)]
+        for draft in [nil, "maybe"] {
+            for (scale, space, keyWidth) in cases {
+                let width = (draft == nil ? 1 : 73) + space + 0.25
+                let plan = try compactPlan(.instagram, width: width, height: 14, scale: scale, draft: draft)
+                let result = try engine.renderOverlayImageDetailed(plan: plan, ghostText: "you")
+                XCTAssertFalse(result.wasTruncated)
+                XCTAssertTrue(result.didDrawText)
+                XCTAssertEqual(result.tabHintFrame?.width, keyWidth)
+                if let frame = result.tabHintFrame {
+                    XCTAssertEqual(frame.height, 14)
+                    XCTAssertTrue(plan.textRectLocal.contains(frame))
+                }
+                let image = result.image
+                let sx = CGFloat(image.width) / width
+                let first = Int(ceil((draft == nil ? 1 : 73) * sx))
+                let last = Int(floor((width - 2) * sx))
+                let data = try XCTUnwrap(image.dataProvider?.data) as Data
+                for y in 0..<image.height {
+                    let row = y * image.bytesPerRow
+                    XCTAssertTrue(data[row..<(row + first * 4)].allSatisfy { $0 == 0 })
+                    XCTAssertTrue(data[(row + last * 4)..<(row + image.width * 4)].allSatisfy { $0 == 0 })
+                }
+            }
+        }
+    }
+
+    func testTruncatedLineMatchesWholeLogicalPrefixWithEmojiAndMixedScripts() throws {
+        let font = ComposerTypography.font(for: try compactPlan(.discord))
+        for prefix in ["go 👩🏽‍💻", "明日👍🏾", "ok שלום"] {
+            let expected = prefix + "…"
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: expected, attributes: [
+                .init(kCTFontAttributeName as String): font
+            ]))
+            // Leave a few points, too little for the next family emoji.
+            let width = CGFloat(ceil(CTLineGetTypographicBounds(line, nil, nil, nil))) + 7
+            for scale: CGFloat in [1, 1.5, 2] {
+                let plan = try compactPlan(.discord, width: width, scale: scale)
+                let exact = try engine.renderOverlayImageDetailed(plan: plan, ghostText: expected)
+                let clipped = try engine.renderOverlayImageDetailed(plan: plan, ghostText: prefix + "👨‍👩‍👧‍👦 later")
+                XCTAssertFalse(exact.wasTruncated)
+                XCTAssertTrue(clipped.wasTruncated)
+                XCTAssertTrue(clipped.didDrawText)
+                XCTAssertNil(clipped.tabHintFrame)
+                XCTAssertEqual(try XCTUnwrap(clipped.image.dataProvider?.data) as Data,
+                               try XCTUnwrap(exact.image.dataProvider?.data) as Data)
+            }
+        }
+    }
+
     func testDiscordStyleStaysFixedAcrossTallChannelNamesAndTyping() throws {
         var plans: [GhostOverlayRenderPlan] = []
         for height in [20, 30, 38] {
@@ -185,9 +238,12 @@ final class PlaceholderMaskEngineTests: XCTestCase {
                 ctx.setFillColor(ink.cgColor)
                 ctx.fill(CGRect(x: 0, y: 16 * scale, width: scale, height: 24 * scale))
                 ctx.fill(CGRect(x: 2 * scale, y: 21 * scale, width: 110 * scale, height: 14 * scale))
-                // A gap, a dense group name across the usual sampling area, and a final ellipsis.
+                // Dense text across the sample, a tall accent above the
+                // usual label band and a faint edge in the final column.
                 ctx.fill(CGRect(x: 503 * scale, y: 21 * scale, width: 195 * scale, height: 14 * scale))
-                ctx.fill(CGRect(x: width - 9 * scale, y: 23 * scale, width: 9 * scale, height: 2 * scale))
+                ctx.fill(CGRect(x: 612 * scale, y: 40 * scale, width: 4 * scale, height: 2 * scale))
+                ctx.setFillColor(RGBA8Color(r: background.r + 2, g: background.g, b: background.b).cgColor)
+                ctx.fill(CGRect(x: width - scale, y: 23 * scale, width: scale, height: 2 * scale))
                 let patch = try XCTUnwrap(ctx.makeImage())
                 let plan = try compactPlan(.discord, width: 785, scale: CGFloat(scale), image: patch)
                 XCTAssertEqual(plan.maskRectLocal.maxX, 785)
@@ -197,12 +253,36 @@ final class PlaceholderMaskEngineTests: XCTestCase {
                 let merged = try engine.compositeOverlay(result.image, onto: patch, at: .zero)
                 let bytes = try XCTUnwrap(merged.dataProvider?.data) as Data
                 XCTAssertEqual(bytes[(28 * scale * width) * 4], ink.r)
-                for y in 20 * scale ..< 36 * scale {
+                for y in 13 * scale ..< 36 * scale {
                     let row = y * merged.bytesPerRow
                     let tail = stride(from: row + 500 * scale * 4, to: row + width * 4, by: 4)
                     XCTAssertTrue(tail.allSatisfy { bytes[$0] == background.r })
                 }
             }
+        }
+    }
+
+    func testDiscordToolbarFrameErasesBeyondProfileWidthWithoutPaintingControls() throws {
+        let clean = try scene(.discord, placeholder: false)
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 960, height: 80, bitsPerComponent: 8,
+            bytesPerRow: 3840, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+        ctx.draw(clean, in: CGRect(x: 0, y: 0, width: 960, height: 80))
+        ctx.setFillColor(RGBA8Color(r: 108, g: 109, b: 118).cgColor)
+        ctx.fill(CGRect(x: 44, y: 26, width: 676, height: 28))
+        let patch = try XCTUnwrap(ctx.makeImage())
+        let p = try plan(.discord, patch)
+        XCTAssertEqual(p.maskRectLocal.maxX, 360)
+        XCTAssertEqual(p.baseline, 14.5)
+        let overlay = try engine.renderOverlayImage(plan: p, ghostText: "ok", composerPatchImage: patch)
+        let merged = try engine.compositeOverlay(overlay, onto: patch, at: .zero)
+        let original = try XCTUnwrap(clean.dataProvider?.data) as Data
+        let actual = try XCTUnwrap(merged.dataProvider?.data) as Data
+        for y in 0..<80 {
+            let row = y * merged.bytesPerRow
+            XCTAssertEqual(actual[row..<(row + 22 * 4)], original[row..<(row + 22 * 4)])
+            let tail = (row + 280 * 4)..<(row + 960 * 4)
+            XCTAssertEqual(actual[tail], original[tail])
         }
     }
 

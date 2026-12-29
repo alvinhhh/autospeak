@@ -6,6 +6,7 @@ import AutospeakCore
 
 @MainActor private final class TestComposer: WindowContextCapturing, TextInserting {
   var accepted: AcceptedKeyText?
+  var failReadbackAfter: AsyncStream<Void>?
   var inserts: [String] = []
   var message = "What did you think of the show?"
 
@@ -17,6 +18,10 @@ import AutospeakCore
     if let accepted {
       guard accepted.authorize(text, processID: snapshot.processID) else { return false }
       // The web editor confirms the mutation only after the original key returns.
+      if let failReadbackAfter {
+        for await _ in failReadbackAfter {}
+        return false
+      }
       try? await Task.sleep(for: .milliseconds(30))
     }
     inserts.append(text)
@@ -25,42 +30,195 @@ import AutospeakCore
 }
 
 final class KeyboardInterceptorTests: XCTestCase {
-  @MainActor func testHoldingShortcutDoesNotRepeatRefreshOrChangeTheSelectedReply() async throws {
+  // Exercise the callback with in-memory fixtures. Never install a tap or post a key.
+  private static func key(_ state: TapState, _ code: CGKeyCode, _ type: CGEventType = .keyDown,
+                          flags: CGEventFlags = [], repeated: Bool = false, pid: Int64 = 47) throws -> Int64? {
+    let proxy = try XCTUnwrap(OpaquePointer(bitPattern: 1))
+    let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: type != .keyUp))
+    event.flags = flags
+    event.setIntegerValueField(.eventTargetUnixProcessID, value: pid)
+    event.setIntegerValueField(.keyboardEventAutorepeat, value: repeated ? 1 : 0)
+    let result = handleKeyboardEvent(proxy, type, event, Unmanaged.passUnretained(state).toOpaque())
+    guard let result else { return nil }
+    XCTAssertTrue(result.takeUnretainedValue() === event)
+    XCTAssertEqual(event.flags, flags)
+    return event.getIntegerValueField(.keyboardEventKeycode)
+  }
+
+  @MainActor private static func nativeComposer() async throws
+    -> (AutospeakCoordinator, TestComposer, FocusedComposerSnapshot) {
     try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     let field = FocusedComposerSnapshot(
       bundleIdentifier: "com.apple.MobileSMS", appName: "Messages", windowTitle: "Chat",
       windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650),
       inputFrameAX: CGRect(x: 100, y: 400, width: 620, height: 40),
-      axRole: "AXTextArea", isSecureField: false, isEmpty: true,
+      axRole: "AXTextField", isSecureField: false, isEmpty: true,
       placeholderValue: "iMessage", processID: 47)
     let editor = TestComposer()
     let c = AutospeakCoordinator(backend: MockSuggestionBackend(), capturer: editor, inserter: editor)
     await c.handleFocusUpdate(field)
+    return (c, editor, field)
+  }
+
+  @MainActor func testHoldingShortcutDoesNotRepeatRefreshOrChangeTheSelectedReply() async throws {
+    let (c, editor, field) = try await Self.nativeComposer()
     await c.handleKeyEvent(.keyR(modifiers: .option))
     let token = try XCTUnwrap(c.activeDisplayedToken)
     var deliveries = [InterceptedKeyDelivery]()
     let state = TapState { deliveries.append($0) }
-    let proxy = try XCTUnwrap(OpaquePointer(bitPattern: 1))
-    func press(_ code: CGKeyCode, flags: CGEventFlags, repeated: Bool, pid: Int64 = 47) throws -> Bool {
-      let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
-      event.flags = flags
-      event.setIntegerValueField(.eventTargetUnixProcessID, value: pid)
-      event.setIntegerValueField(.keyboardEventAutorepeat, value: repeated ? 1 : 0)
-      return handleKeyboardEvent(proxy, .keyDown, event, Unmanaged.passUnretained(state).toOpaque()) == nil
+    func render(_ visible: Bool) {
+      state.update(c, enabled: true, ghostRendered: visible, isGhostTruncated: false,
+                   activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
     }
-    state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
-                 activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
-    for code: CGKeyCode in [2, 15, 48] {
-      XCTAssertFalse(try press(code, flags: .maskAlternate, repeated: true, pid: 48))
-      XCTAssertTrue(try press(code, flags: .maskAlternate, repeated: true))
-    }
-    XCTAssertTrue(try press(48, flags: [], repeated: true))
-    XCTAssertTrue(try press(48, flags: [], repeated: false))
-    try await Task.sleep(for: .milliseconds(25))
-    XCTAssertEqual(deliveries.map(\.event), [.tab(modifiers: [])])
-    XCTAssertEqual(deliveries.first?.expectedToken, token)
+    render(true)
+    XCTAssertNil(try Self.key(state, 48))
+    render(false)
+    XCTAssertNil(try Self.key(state, 48, repeated: true))
+    // A second held key and another render must not lose the first press.
+    XCTAssertNil(try Self.key(state, 15, flags: .maskAlternate))
+    render(true)
+    XCTAssertNil(try Self.key(state, 15, flags: .maskAlternate, repeated: true))
+    XCTAssertNil(try Self.key(state, 48, repeated: true))
+    XCTAssertNil(try Self.key(state, 15, .keyUp))
+    XCTAssertNil(try Self.key(state, 48, .keyUp, flags: .maskShift, pid: 0))
+    XCTAssertEqual(try Self.key(state, 48, .keyUp), 48)
+    render(false)
+    XCTAssertEqual(try Self.key(state, 48, repeated: true), 48)
+    for _ in 0..<100 where deliveries.count < 2 { try await Task.sleep(for: .milliseconds(2)) }
+    XCTAssertEqual(deliveries.count, 2)
+    XCTAssertEqual(deliveries.filter { $0.event == .keyR(modifiers: .option) }.count, 1)
+    XCTAssertEqual(deliveries.first { $0.event == .tab(modifiers: []) }?.expectedToken, token)
     XCTAssertTrue(editor.inserts.isEmpty)
   }
+
+  @MainActor func testNativeRepeatsAndChangedModifiersCannotBecomeShortcuts() async throws {
+    let (c, _, field) = try await Self.nativeComposer()
+    await c.handleKeyEvent(.keyR(modifiers: .option))
+    XCTAssertNotNil(c.activeDisplayedToken)
+    var deliveries = [InterceptedKeyDelivery]()
+    let state = TapState { deliveries.append($0) }
+    func render(_ visible: Bool, frontmost: Int32 = 47) {
+      state.update(c, enabled: true, ghostRendered: visible, isGhostTruncated: false,
+                   activeWorkspacePID: frontmost, frontmostBundle: field.bundleIdentifier)
+    }
+    render(false)
+    XCTAssertEqual(try Self.key(state, 48), 48)
+    render(true)
+    XCTAssertEqual(try Self.key(state, 48, repeated: true), 48)
+    XCTAssertEqual(try Self.key(state, 48, .keyUp), 48)
+    for code: CGKeyCode in [2, 15] {
+      XCTAssertEqual(try Self.key(state, code, flags: .maskAlternate, repeated: true), Int64(code))
+      XCTAssertEqual(try Self.key(state, code, flags: [.maskAlternate, .maskSecondaryFn]), Int64(code))
+      XCTAssertNil(try Self.key(state, code, flags: .maskAlternate))
+      XCTAssertEqual(try Self.key(state, code, repeated: true), Int64(code))
+      XCTAssertEqual(try Self.key(state, code, .keyUp), Int64(code))
+    }
+    // Missed releases must not steal a new native press, even across tap interruptions.
+    XCTAssertNil(try Self.key(state, 2, flags: .maskAlternate))
+    XCTAssertEqual(try Self.key(state, 2), 2)
+    XCTAssertEqual(try Self.key(state, 2, .keyUp), 2)
+    for interruption: CGEventType in [.tapDisabledByTimeout, .tapDisabledByUserInput] {
+      XCTAssertNil(try Self.key(state, 15, flags: .maskAlternate))
+      _ = try Self.key(state, 15, interruption)
+      XCTAssertEqual(try Self.key(state, 15, flags: .maskAlternate, repeated: true), 15)
+      XCTAssertEqual(try Self.key(state, 15, .keyUp), 15)
+    }
+    XCTAssertNil(try Self.key(state, 2, flags: .maskAlternate))
+    XCTAssertEqual(try Self.key(state, 2, .keyUp, pid: 48), 2)
+    XCTAssertNil(try Self.key(state, 2, flags: .maskAlternate))
+    render(false, frontmost: 48)
+    render(false)
+    XCTAssertEqual(try Self.key(state, 2, .keyUp), 2)
+    for _ in 0..<100 where deliveries.count < 8 { try await Task.sleep(for: .milliseconds(2)) }
+    XCTAssertEqual(deliveries.filter { $0.event == .keyD(modifiers: .option) }.count, 4)
+    XCTAssertEqual(deliveries.filter { $0.event == .keyR(modifiers: .option) }.count, 3)
+    XCTAssertTrue(deliveries.allSatisfy { $0.expectedToken == nil && $0.acceptedKey == nil })
+    XCTAssertFalse(deliveries.contains { $0.event == .tab(modifiers: []) })
+  }
+
+  @MainActor func testDeletingWithDetailsOpenDisarmsNumbersWithoutInterceptingEditing() async throws {
+    let (c, _, field) = try await Self.nativeComposer()
+    await c.handleKeyEvent(.keyD(modifiers: .option))
+    XCTAssertTrue(c.isDetailsOpen)
+    XCTAssertFalse(c.currentDisplayedTokens.isEmpty)
+    var deliveries = [InterceptedKeyDelivery]()
+    var acknowledged = XCTestExpectation(description: "Edit delivered")
+    let state = TapState {
+      deliveries.append($0)
+      if $0.event == .otherPrintableOrEditingKey { acknowledged.fulfill() }
+    }
+    @MainActor func waitForEdit() async {
+      let result = await XCTWaiter.fulfillment(of: [acknowledged], timeout: 1)
+      XCTAssertEqual(result, .completed)
+      acknowledged = XCTestExpectation(description: "Edit delivered")
+    }
+    func render() {
+      state.update(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+                   activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+    }
+    for code: CGKeyCode in [51, 117] {
+      for flags: CGEventFlags in [[], .maskAlternate, .maskCommand, .maskShift, .maskControl, .maskSecondaryFn] {
+        render()
+        XCTAssertEqual(try Self.key(state, code, flags: flags), Int64(code))
+        // Replay the stale Details render before the main actor can dismiss it.
+        render()
+        XCTAssertEqual(try Self.key(state, code, flags: flags, repeated: true), Int64(code))
+        XCTAssertEqual(try Self.key(state, code, .keyUp, flags: flags), Int64(code))
+        render()
+        XCTAssertEqual(try Self.key(state, 18), 18)
+        XCTAssertEqual(try Self.key(state, 18, .keyUp), 18)
+        await waitForEdit()
+      }
+    }
+    render()
+    XCTAssertEqual(try Self.key(state, 18, repeated: true), 18)
+    XCTAssertEqual(try Self.key(state, 18, .keyUp), 18)
+    await waitForEdit()
+    render()
+    XCTAssertNil(try Self.key(state, 18))
+    XCTAssertNil(try Self.key(state, 18, repeated: true))
+    XCTAssertEqual(try Self.key(state, 51), 51)
+    XCTAssertEqual(try Self.key(state, 51, .keyUp), 51)
+    XCTAssertNil(try Self.key(state, 18, .keyUp))
+    for _ in 0..<100 where deliveries.count < 14 { try await Task.sleep(for: .milliseconds(2)) }
+    XCTAssertEqual(deliveries.compactMap(\.expectedToken), [try XCTUnwrap(c.currentDisplayedTokens.first)])
+    XCTAssertEqual(deliveries.filter { $0.event == .otherPrintableOrEditingKey }.count, 13)
+  }
+
+  @MainActor func testQueuedShortcutsAndEditsStayInTheirOriginalEditor() async throws {
+    let (first, _, a) = try await Self.nativeComposer()
+    let (second, _, b) = try await Self.nativeComposer()
+    XCTAssertNotEqual(a.focusToken, b.focusToken)
+    await first.handleKeyEvent(.keyD(modifiers: .option))
+    XCTAssertTrue(first.isDetailsOpen)
+    let received = XCTestExpectation(description: "Both off-screen shortcuts reached the second editor")
+    received.expectedFulfillmentCount = 2
+    received.assertForOverFulfill = true
+    var events: [KeyboardStateMachine.KeyEvent] = []
+    let state = TapState { delivery in
+      events.append(delivery.event)
+      received.fulfill()
+    }
+    func queueShortcuts(_ c: AutospeakCoordinator) throws {
+      state.update(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+                   activeWorkspacePID: 47, frontmostBundle: a.bundleIdentifier)
+      for code: CGKeyCode in [15, 2] {
+        XCTAssertNil(try Self.key(state, code, flags: .maskAlternate))
+        XCTAssertNil(try Self.key(state, code, .keyUp))
+      }
+    }
+    // Switch the tap to another editor with the same PID before yielding.
+    try queueShortcuts(first)
+    XCTAssertEqual(try Self.key(state, 51), 51)
+    try queueShortcuts(second)
+    let result = await XCTWaiter.fulfillment(of: [received], timeout: 1)
+    XCTAssertEqual(result, .completed)
+    XCTAssertEqual(events.count, 2)
+    XCTAssertTrue(events.contains(.keyD(modifiers: .option)))
+    XCTAssertTrue(events.contains(.keyR(modifiers: .option)))
+    XCTAssertEqual(second.activeSnapshot?.focusToken, b.focusToken)
+  }
+
   @MainActor func testReturnObservesOnlyTheActiveDraftAndAlwaysPassesThrough() async throws {
     try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     let field = FocusedComposerSnapshot(
@@ -119,6 +277,197 @@ final class KeyboardInterceptorTests: XCTestCase {
       delivered.keyboardGetUnicodeString(maxStringLength: chars.count, actualStringLength: &length, unicodeString: &chars)
       return (delivered.getIntegerValueField(.keyboardEventKeycode), String(decoding: chars.prefix(length), as: UTF16.self))
     }.value
+  }
+
+  private static func discordField(focus: UUID = UUID(), draft: String? = nil) -> FocusedComposerSnapshot {
+    .init(focusToken: focus, bundleIdentifier: "com.hnc.Discord", appName: "Discord", windowTitle: "Chat",
+          browserURL: "https://discord.com/channels/1/2",
+          windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650),
+          inputFrameAX: CGRect(x: 100, y: 400, width: 620, height: 40),
+          axRole: "AXTextArea", isSecureField: false, isEmpty: draft == nil, draft: draft,
+          placeholderValue: "Message", processID: 47)
+  }
+
+  @MainActor func testBackspaceAfterRewrittenTabDismissesBeforeAnyBusyRender() async throws {
+    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
+    let field = Self.discordField()
+    let editor = TestComposer()
+    let readback = AsyncStream<Void>.makeStream()
+    defer { readback.continuation.finish() }
+    editor.failReadbackAfter = readback.stream
+    let c = AutospeakCoordinator(config: AutospeakConfig(debounceSeconds: 0), backend: MockSuggestionBackend(),
+                                 capturer: editor, inserter: editor)
+    c.focusRevalidator = { field }
+    await c.handleFocusUpdate(field)
+    await c.pollCaptureIfNeeded()
+    let token = try XCTUnwrap(c.activeDisplayedToken)
+    XCTAssertFalse(c.isBusy)
+    let deleted = XCTestExpectation(description: "Backspace dismissed the pending insertion")
+    let finished = XCTestExpectation(description: "Editor reported an empty readback")
+    let state = TapState { delivery in
+      if let key = delivery.acceptedKey { editor.accepted = key }
+      await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken, via: editor)
+      switch delivery.event {
+      case .otherPrintableOrEditingKey: deleted.fulfill()
+      case .tab: finished.fulfill()
+      default: XCTFail("Unexpected key")
+      }
+    }
+    state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
+                 activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+    let down = await Self.tab(state, target: 47)
+    XCTAssertEqual(down?.text, token.text)
+    XCTAssertTrue(c.isBusy)
+    // The user can release Tab before deleting. No render has told the tap
+    // that the coordinator is still waiting for the editor to confirm the text.
+    XCTAssertEqual(try Self.key(state, 48, .keyUp), 0)
+    XCTAssertEqual(try Self.key(state, 51), 51)
+    XCTAssertEqual(try Self.key(state, 51, .keyUp), 51)
+    let dismissal = await XCTWaiter.fulfillment(of: [deleted], timeout: 1)
+    XCTAssertEqual(dismissal, .completed)
+    XCTAssertNotEqual(c.currentGenerationID, token.generationID)
+    readback.continuation.finish()
+    let result = await XCTWaiter.fulfillment(of: [finished], timeout: 1)
+    XCTAssertEqual(result, .completed)
+    XCTAssertFalse(c.isBusy)
+    XCTAssertFalse(c.isDetailsOpen)
+    XCTAssertNil(c.pendingManualCopyReply)
+  }
+
+  @MainActor func testLateTabApprovalCannotFollowAnotherChatInTheSameProcess() async throws {
+    try await checkLateApproval(sameEditor: false, transition: false)
+  }
+
+  @MainActor func testLateTabApprovalCannotFollowAnEditedDraftAfterRearming() async throws {
+    for transition in [true, false] {
+      try await checkLateApproval(sameEditor: true, transition: transition)
+    }
+  }
+
+  @MainActor private func checkLateApproval(sameEditor: Bool, transition: Bool) async throws {
+    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
+    let first = Self.discordField()
+    let second = sameEditor ? Self.discordField(focus: first.focusToken, draft: "oops") : Self.discordField()
+    let editor = TestComposer()
+    let c = AutospeakCoordinator(config: AutospeakConfig(debounceSeconds: 0), backend: MockSuggestionBackend(),
+                                 capturer: editor, inserter: editor)
+    await c.handleFocusUpdate(first)
+    await c.pollCaptureIfNeeded()
+    let token = try XCTUnwrap(c.activeDisplayedToken)
+    let delivered = XCTestExpectation(description: "Waiting for the original Tab approval")
+    let finish = AsyncStream<Void>.makeStream()
+    defer { finish.continuation.finish() }
+    let state = TapState { delivery in
+      XCTAssertEqual(delivery.expectedToken, token)
+      editor.accepted = delivery.acceptedKey
+      delivered.fulfill()
+      // Keep the delivery alive so cancellation cannot mask a stale approval.
+      for await _ in finish.stream {}
+    }
+    func render() {
+      state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
+                   activeWorkspacePID: 47, frontmostBundle: first.bundleIdentifier)
+    }
+    render()
+    async let tab = Self.tab(state, target: 47)
+    let result = await XCTWaiter.fulfillment(of: [delivered], timeout: 1)
+    XCTAssertEqual(result, .completed)
+    let gate = try XCTUnwrap(editor.accepted)
+    if transition {
+      state.update(c, enabled: false, ghostRendered: false, isGhostTruncated: false,
+                   activeWorkspacePID: 47, frontmostBundle: first.bundleIdentifier, transitioningTo: second)
+    }
+    await c.handleFocusUpdate(second)
+    XCTAssertTrue(c.usesEditorInput)
+    XCTAssertEqual(c.activeSnapshot?.focusToken, second.focusToken)
+    XCTAssertEqual(c.activeSnapshot?.draft, second.draft)
+    XCTAssertNotEqual(c.currentGenerationID, token.generationID)
+    render()
+    XCTAssertTrue(gate.authorize(token.text, processID: first.processID))
+    let output = await tab
+    XCTAssertNil(output)
+    XCTAssertTrue(gate.wasRejected)
+    XCTAssertFalse(gate.wasApplied)
+    // A rejected down was consumed. In its own editor its matching repeat
+    // and release must still be swallowed without ever rewriting the key.
+    XCTAssertEqual(try Self.key(state, 48, repeated: true), sameEditor ? nil : 48)
+    XCTAssertEqual(try Self.key(state, 48, .keyUp), sameEditor ? nil : 48)
+  }
+
+  @MainActor func testEditedSnapshotKeepsTheRewrittenTabUntilRelease() async throws {
+    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
+    for releaseDuringUpdate in [true, false] {
+      let field = Self.discordField()
+      let editor = TestComposer()
+      let c = AutospeakCoordinator(config: AutospeakConfig(debounceSeconds: 0), backend: MockSuggestionBackend(),
+                                   capturer: editor, inserter: editor)
+      c.focusRevalidator = { field }
+      await c.handleFocusUpdate(field)
+      await c.pollCaptureIfNeeded()
+      let token = try XCTUnwrap(c.activeDisplayedToken)
+      let state = TapState { delivery in
+        editor.accepted = delivery.acceptedKey
+        await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken, via: editor)
+      }
+      func render(enabled: Bool, pending: FocusedComposerSnapshot? = nil) {
+        state.update(c, enabled: enabled, ghostRendered: enabled, isGhostTruncated: false,
+                     activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier, transitioningTo: pending)
+      }
+      render(enabled: true)
+      let down = await Self.tab(state, target: 47)
+      XCTAssertEqual(down?.code, 0)
+      XCTAssertEqual(down?.text, token.text)
+      let edited = Self.discordField(focus: field.focusToken, draft: token.text)
+      render(enabled: false, pending: edited)
+      // A queued render can run before the coordinator receives the edit.
+      render(enabled: false)
+      XCTAssertNil(try Self.key(state, 48, repeated: true))
+      XCTAssertEqual(try Self.key(state, 15, flags: .maskAlternate), 15)
+      XCTAssertEqual(try Self.key(state, 15, .keyUp), 15)
+      for code: CGKeyCode in [51, 117, 53] {
+        XCTAssertEqual(try Self.key(state, code), Int64(code))
+        XCTAssertEqual(try Self.key(state, code, .keyUp), Int64(code))
+      }
+      if !releaseDuringUpdate {
+        await c.handleFocusUpdate(edited)
+        render(enabled: true)
+        XCTAssertNil(try Self.key(state, 48, repeated: true))
+        XCTAssertEqual(try Self.key(state, 48, flags: .maskShift, repeated: true), 48)
+        XCTAssertEqual(try Self.key(state, 48, repeated: true), 48)
+      }
+      XCTAssertEqual(try Self.key(state, 48, .keyUp, pid: 0), 0)
+      XCTAssertEqual(try Self.key(state, 48, .keyUp), 48)
+    }
+  }
+
+  @MainActor func testSnapshotTransitionStopsHoldingShortcutsOnSwitchOrInterruption() async throws {
+    let (c, _, field) = try await Self.nativeComposer()
+    let state = TapState { _ in }
+    func render(_ pending: FocusedComposerSnapshot? = nil) {
+      state.update(c, enabled: pending == nil, ghostRendered: false, isGhostTruncated: false,
+                   activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier, transitioningTo: pending)
+    }
+    for interruption: CGEventType? in [nil, .tapDisabledByTimeout, .tapDisabledByUserInput] {
+      render()
+      XCTAssertNil(try Self.key(state, 15, flags: .maskAlternate))
+      render(field)
+      XCTAssertNil(try Self.key(state, 15, flags: .maskAlternate, repeated: true))
+      if let interruption {
+        _ = try Self.key(state, 15, interruption)
+      } else {
+        let (_, _, anotherChat) = try await Self.nativeComposer()
+        render(anotherChat)
+      }
+      XCTAssertEqual(try Self.key(state, 15, flags: .maskAlternate, repeated: true), 15)
+      XCTAssertEqual(try Self.key(state, 15, .keyUp), 15)
+    }
+    render()
+    XCTAssertNil(try Self.key(state, 15, flags: .maskAlternate))
+    render(field)
+    XCTAssertEqual(try Self.key(state, 58, .flagsChanged), 58)
+    XCTAssertEqual(try Self.key(state, 58, .flagsChanged, flags: .maskAlternate), 58)
+    XCTAssertEqual(try Self.key(state, 15, flags: .maskAlternate, repeated: true), 15)
+    XCTAssertEqual(try Self.key(state, 15, .keyUp), 15)
   }
 
   @MainActor func testScreenshotSelectionPassesThroughAndKeepsOnlyTheVerifiedReply() async throws {
@@ -276,8 +625,19 @@ final class KeyboardInterceptorTests: XCTestCase {
         } else {
           XCTAssertNil(first)
         }
+        XCTAssertNil(try Self.key(state, 48, repeated: true))
+        if role == "AXTextArea", draft != nil {
+          XCTAssertEqual(try Self.key(state, 48, flags: .maskShift, repeated: true), 48)
+        }
+        let released = try Self.key(state, 48, .keyUp)
+        if role == "AXTextArea" {
+          XCTAssertEqual(released, 0)
+        } else {
+          XCTAssertNil(released)
+        }
         let duplicate = await Self.tab(state, target: 47)
         XCTAssertEqual(duplicate?.code, 48)
+        XCTAssertEqual(try Self.key(state, 48, .keyUp), 48)
         for _ in 0..<100 where editor.inserts.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
         XCTAssertEqual(editor.inserts, [text])
         XCTAssertFalse(c.isGhostVisible)
@@ -428,8 +788,10 @@ final class KeyboardInterceptorTests: XCTestCase {
       XCTAssertEqual(key.getIntegerValueField(.keyboardEventKeycode), Int64(code))
     }
     let tab = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true))
-    tab.flags = .maskCommand
-    XCTAssertFalse(AcceptedKeyText.apply("test", to: tab))
+    for flags: CGEventFlags in [.maskCommand, .maskControl, .maskAlternate, .maskShift, .maskSecondaryFn] {
+      tab.flags = flags
+      XCTAssertFalse(AcceptedKeyText.apply("test", to: tab))
+    }
     tab.flags = []
     XCTAssertFalse(AcceptedKeyText.apply("a\nb", to: tab))
     tab.setIntegerValueField(.keyboardEventAutorepeat, value: 1)

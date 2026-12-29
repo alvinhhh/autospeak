@@ -40,6 +40,34 @@ struct DraftPresentationTiming {
   }
 }
 
+struct MenuTickSchedule {
+  private(set) var deadline: Date?
+  private var heartbeat: Date?
+
+  /// Retain the heartbeat until a tick consumes it. Poll deadlines can move in either direction.
+  mutating func update(now: Date, heartbeatInterval: TimeInterval?, nextPoll: Date?) -> Bool {
+    let previous = deadline
+    guard let heartbeatInterval else {
+      consume()
+      return previous != nil
+    }
+    let limit = now.addingTimeInterval(heartbeatInterval)
+    let heartbeat = min(self.heartbeat ?? limit, limit)
+    self.heartbeat = heartbeat
+    deadline = min(heartbeat, nextPoll ?? .distantFuture)
+    return deadline != previous
+  }
+
+  func fireDate(now: Date) -> Date? {
+    deadline.map { max($0, now.addingTimeInterval(0.01)) }
+  }
+
+  mutating func consume() {
+    deadline = nil
+    heartbeat = nil
+  }
+}
+
 @MainActor final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate, NSApplicationDelegate {
   let capture: ScreenCaptureService
   private var overlay: GhostTextOverlayPanel?
@@ -105,6 +133,7 @@ struct DraftPresentationTiming {
   private var settings: NSWindow?
   private var session: SettingsSession?
   private var timer: Timer?
+  private var tickSchedule = MenuTickSchedule()
   private var draftTiming = DraftPresentationTiming()
   private var deferredRender: Task<Void, Never>?
   private var latest: FocusedComposerSnapshot? {
@@ -231,7 +260,8 @@ struct DraftPresentationTiming {
       // Leave a recovery check even if a Tab insertion is still finishing.
       self.pollNumber &+= 1
       self.nextPoll = Date().addingTimeInterval(self.c.config.conversation.checkInterval)
-      self.keyboard.update(self.c, enabled: false, ghostRendered: false, isGhostTruncated: false)
+      self.keyboard.update(self.c, enabled: false, ghostRendered: false, isGhostTruncated: false,
+                           transitioningTo: snapshot)
       if !keepPreview {
         self.lastRenderResult = .hidden
         self.lastRender = nil
@@ -309,6 +339,7 @@ struct DraftPresentationTiming {
       permissionDrag?.dismiss()
       timer?.invalidate()
       timer = nil
+      tickSchedule.consume()
       tracking = false
       tracker.stop()
       dropFocus(appSwitch: false)
@@ -370,19 +401,29 @@ struct DraftPresentationTiming {
   }
 
   private func scheduleTick() {
-    timer?.invalidate()
-    timer = nil
-    guard suspendedUntil.isEmpty else { return }
+    let now = Date()
     let waitingOnPermission = permissionState.contains(false) && (guide != nil || settings != nil || c.config.isEnabled)
-    guard waitingOnPermission || (tracking && latest != nil) else { return }
+    let active = suspendedUntil.isEmpty && (waitingOnPermission || (tracking && latest != nil))
     let canPoll = latest?.canSuggestInline == true && (!c.isBusy || c.showingTemporaryReply && !c.isCheckingPage) && !c.isDetailsOpen &&
       c.needsInlineCheck
-    let delay = canPoll ? min(1.5, max(0.01, nextPoll.timeIntervalSinceNow))
-      : (guide?.stage.permission != nil ? 0.6 : 1.5)
-    timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-      MainActor.assumeIsolated { self?.tick() }
+    let heartbeatInterval = canPoll || guide?.stage.permission == nil ? 1.5 : 0.6
+    guard tickSchedule.update(now: now, heartbeatInterval: active ? heartbeatInterval : nil,
+                              nextPoll: canPoll ? nextPoll : nil) else { return }
+    timer?.invalidate()
+    timer = nil
+    guard let fireDate = tickSchedule.fireDate(now: now) else { return }
+    let timer = Timer(fire: fireDate, interval: 0, repeats: false) { [weak self] fired in
+      let firedID = ObjectIdentifier(fired)
+      MainActor.assumeIsolated {
+        guard let self, self.timer.map(ObjectIdentifier.init) == firedID else { return }
+        self.timer = nil
+        self.tickSchedule.consume()
+        self.tick()
+      }
     }
-    timer?.tolerance = min(0.075, delay * 0.05)
+    timer.tolerance = min(0.075, fireDate.timeIntervalSince(now) * 0.05)
+    self.timer = timer
+    RunLoop.main.add(timer, forMode: .default)
   }
 
   private func tick() {
@@ -431,6 +472,8 @@ struct DraftPresentationTiming {
         }
       }
     } else if Date() >= nextPoll && !c.isBusy && !c.isDetailsOpen {
+      // Reserve the retry before queuing work so this tick does not schedule another immediate poll.
+      nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
       Task { [weak self] in await self?.poll() }
     }
   }
