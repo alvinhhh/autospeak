@@ -177,6 +177,7 @@ struct ConversationHistory {
         var firstSeen: Date
         var exceedsStyleBudget = false
         var hiddenLabel: PrivacyGuard.TrailingLabel?
+        var possibleCode: SplitMask?
 
         var alignmentKey: AlignmentKey {
             hasStableID ? .stable(key) : .anonymous(key, media)
@@ -205,6 +206,15 @@ struct ConversationHistory {
             text = part as String
         }
 
+        mutating func rememberEnding(of value: String) {
+            hiddenLabel = PrivacyGuard.trailingLabel(in: value)
+            guard hiddenLabel == nil, possibleCode == nil,
+                  let range = PrivacyGuard.possibleCodeSuffix(in: value),
+                  range.length <= originalUTF16Length else { return }
+            if concealedBody == nil { concealedBody = SHA256.hash(data: Data(value.utf8)) }
+            possibleCode = SplitMask(range, in: value, originalLocation: originalUTF16Length - range.length)
+        }
+
         // Only dated rows strictly before the next overlap can be carried
         // forward. Other rows still need alignment, age and split masks.
         // A settings change clears the history before using a different limit.
@@ -227,7 +237,7 @@ struct ConversationHistory {
             } else {
                 exceedsStyleBudget = canCarry && author == .me
                 if exceedsStyleBudget, hiddenLabel == nil {
-                    hiddenLabel = PrivacyGuard.trailingLabel(in: text)
+                    rememberEnding(of: text)
                 }
                 text = ""
             }
@@ -288,10 +298,19 @@ struct ConversationHistory {
 
         func matches(_ text: String, length: Int, id: String?) -> Set<SplitMask> {
             var found: Set<SplitMask> = []
+            func include(_ range: NSRange, matching digests: Set<SHA256.Digest>) {
+                let mask = SplitMask(range, in: text)
+                guard digests.contains(mask.digest) else { return }
+                // A longer number can share a known code's last digits,
+                // even without changing the code's absolute offset.
+                if NSMaxRange(range) == length, range.location > 0,
+                   let start = Range(range, in: text)?.lowerBound,
+                   text[start].isNumber, text[..<start].last?.isNumber == true { return }
+                found.insert(mask)
+            }
             if let candidates = byID[id] {
                 for (range, digests) in candidates where NSMaxRange(range) <= length {
-                    let mask = SplitMask(range, in: text)
-                    if digests.contains(mask.digest) { found.insert(mask) }
+                    include(range, matching: digests)
                 }
             }
             // Editing the beginning of a post can move a code at
@@ -300,8 +319,7 @@ struct ConversationHistory {
                 for (size, digests) in endings where size <= length {
                     let range = NSRange(location: length - size, length: size)
                     if let checked = byID[id]?[range], digests.isSubset(of: checked) { continue }
-                    let mask = SplitMask(range, in: text)
-                    if digests.contains(mask.digest) { found.insert(mask) }
+                    include(range, matching: digests)
                 }
             }
             // If IDs appear or disappear, restore even partial masks only
@@ -553,6 +571,11 @@ struct ConversationHistory {
                     // The value can also come first ("123456 is your code").
                     scan.insert(last.text, at: 0)
                     precedingRow = index
+                } else if last.possibleCode != nil {
+                    // Only a fingerprint survived. Use a stand-in to test
+                    // the next row for a label, never as model input.
+                    scan.insert("000000", at: 0)
+                    precedingRow = index
                 }
             } else if !recentMasks.isEmpty,
                       let first = incoming.first(where: { !$0.wasEmpty }), first.hasStableID,
@@ -574,15 +597,16 @@ struct ConversationHistory {
             // Compaction or a previous redaction may have moved the value
             // in the retained text. A restored row uses the original bounds.
             let originalLength = prefix[index].originalUTF16Length
-            if part.length <= originalLength {
-                let location = originalLength - part.length
-                let mask = SplitMask(part, in: text, originalLocation: location)
+            if part.length <= originalLength || prefix[index].possibleCode != nil {
+                let mask = prefix[index].possibleCode ??
+                    SplitMask(part, in: text, originalLocation: originalLength - part.length)
                 let id = prefix[index].hasStableID ? prefix[index].key : nil
                 if prefix[index].masks.insert(mask).inserted {
                     recentMasks.append(.init(id: id, mask: mask, label: nil, length: originalLength,
                                              body: prefix[index].bodyDigest))
                 }
             }
+            prefix[index].possibleCode = nil
             prefix[index].hiddenLabel = PrivacyGuard.trailingLabel(in: text)
             prefix[index].redact(IndexSet(integersIn: part.location..<NSMaxRange(part)))
         }
@@ -629,7 +653,11 @@ struct ConversationHistory {
             incoming[index].masks = masks
             if incoming[index].text.isEmpty || !indices.isEmpty {
                 if !onlyVisible, incoming[index].sentAt != nil, index < incoming.count - 1 {
-                    incoming[index].hiddenLabel = PrivacyGuard.trailingLabel(in: text)
+                    if incoming[index].text.isEmpty {
+                        incoming[index].rememberEnding(of: text)
+                    } else {
+                        incoming[index].hiddenLabel = PrivacyGuard.trailingLabel(in: text)
+                    }
                 }
                 incoming[index].redact(indices)
             }

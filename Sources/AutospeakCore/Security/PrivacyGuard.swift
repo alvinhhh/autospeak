@@ -277,6 +277,19 @@ public struct PrivacyGuard: Sendable {
         return isolatedCode.firstMatch(in: value, range: NSRange(location: 0, length: value.utf16.count)) != nil
     }
 
+    // Before dropping a row, identify the suffix that a later "is your
+    // login code" could protect. Use the same scanner for grouped digits,
+    // word boundaries and invisible characters as the live transcript.
+    static func possibleCodeSuffix(in text: String) -> NSRange? {
+        guard let last = text.unicodeScalars.last,
+              CharacterSet.decimalDigits.contains(last) || Features.invisible(last) else { return nil }
+        let probe = text + "\nis your login code"
+        let length = text.utf16.count
+        guard let match = PrivacyGuard().sensitiveRanges(in: probe).last,
+              match.location < length, NSMaxRange(match) == probe.utf16.count else { return nil }
+        return NSRange(location: match.location, length: length - match.location)
+    }
+
     private static let rules: [Rule] = [
         // PEM private key headers/blocks
         Rule(#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"#, requires: .pem),
