@@ -179,6 +179,137 @@ final class LongRedactionTests: XCTestCase {
         }
     }
 
+    func testUnicodeWordBoundariesMatchInShortAndLongText() {
+        let cases: [(prefix: String, candidate: String, suffix: String, matches: Bool)] = [
+            ("é", "password: fictional", "", false),
+            ("密", "Bearer fictionalStageToken", "", false),
+            ("e\u{301}", "OTP: 2468", "", false),
+            ("\u{203F}", "password: fictional", "", false),
+            ("", "OTP: 2468", "é", false),
+            ("", "2468 is your pin", "密", false),
+            ("🎭", "OTP: 2468", " 🪴", true),
+            ("é:", "password: 'fictional'", " 🌿", true),
+            // The original form has a boundary that disappears when cleaned.
+            ("draft\u{0}", "OTP: 2468", " after rehearsal.", true)
+        ]
+        for item in cases {
+            let ranges = item.matches
+                ? [NSRange(location: item.prefix.utf16.count, length: item.candidate.utf16.count)] : []
+            let redacted = item.prefix + (item.matches ? "[REDACTED]" : item.candidate) + item.suffix
+            assertShortAndLongRedaction(
+                item.prefix + item.candidate + item.suffix,
+                ranges: ranges,
+                redacted: redacted
+            )
+        }
+    }
+
+    func testUnicodeCaseFoldingMatchesInShortAndLongText() {
+        // Long s and Kelvin sign fold to ASCII letters in ICU's label rules.
+        let samples = [
+            "paſſword: \"fictional café lantern\"",
+            "api Key = 'fictional 庭園 prop'",
+            "ſecurity code: 246810"
+        ]
+        for text in samples {
+            assertShortAndLongRedaction(
+                text,
+                ranges: [NSRange(location: 0, length: text.utf16.count)],
+                redacted: "[REDACTED]"
+            )
+        }
+    }
+
+    func testOverlappingHiddenValuesMatchInShortAndLongText() {
+        let samples = [
+            "pa\u{200B}ssword: se\u{2060}cret: api\u{200C}_key = \"Bearer fictionalStageToken\u{301}\"",
+            "pwd=pw\u{200B}d= \"fictional 🪴 prop\"",
+            "secret: O\u{200B}TP:\n𝟚𝟜\u{2060}𝟞𝟠"
+        ]
+        for text in samples {
+            assertShortAndLongRedaction(
+                text,
+                ranges: [NSRange(location: 0, length: text.utf16.count)],
+                redacted: "[REDACTED]"
+            )
+        }
+    }
+
+    func testAdjacentHiddenValuesRemainSeparateInShortAndLongText() {
+        let first = "pwd=\"fictional café\""
+        let second = "pw\u{200B}d=\"fictional 庭園\""
+        assertShortAndLongRedaction(
+            first + second,
+            ranges: [
+                NSRange(location: 0, length: first.utf16.count),
+                NSRange(location: first.utf16.count, length: second.utf16.count)
+            ],
+            redacted: "[REDACTED][REDACTED]"
+        )
+    }
+
+    func testCollidingScalarPropertiesDoNotHideCodesOrSplitValues() {
+        // Each visible character has the same low byte as a hidden character
+        // or decimal used below. Alternate which one reaches the lookup first.
+        let padding = String(repeating: "\u{300B}\u{0761}\u{0762}\u{0763}\u{0764} 🏮 ", count: 55)
+        let value = "pa\u{200B}ssword = \"café \u{300B} 授業\""
+        let code = "OTP: ١٢٣٤"
+        for lead in [padding, ""] {
+            let middle = " " + padding
+            let tail = " " + padding
+            assertRedaction(lead + value + middle + code + tail, ranges: [
+                NSRange(location: lead.utf16.count, length: value.utf16.count),
+                NSRange(location: (lead + value + middle).utf16.count, length: code.utf16.count)
+            ], redacted: lead + "[REDACTED]" + middle + "[REDACTED]" + tail)
+        }
+    }
+
+    func testMixedScriptAddressesKeepBoundariesOffsetsAndDenseFallback() {
+        let padding = String(repeating: "場景 🎭\t", count: 100)
+        let pairs = ["a@b.test,c@d.test", "雪a@b.test", "a@b.test雪", "a@b.test\u{301}",
+                     "a\u{2060}@b.test", "a@b.test\nb@c.test", "a@b.test\u{1F}b@c.test"]
+        let privacy = PrivacyGuard()
+        for pair in pairs {
+            let ranges = privacy.sensitiveRanges(in: pair)
+            let moved = ranges.map { NSRange(location: padding.utf16.count + $0.location, length: $0.length) }
+            assertRedaction(padding + pair, ranges: moved, redacted: padding + privacy.redactSensitivePatterns(in: pair))
+        }
+        let label = "a@b.test"
+        let item = "🎭 " + label + "\n"
+        let expected = (0..<96).map { NSRange(location: $0 * item.utf16.count + 3, length: label.utf16.count) }
+        assertRedaction(String(repeating: item, count: 96), ranges: expected,
+                        redacted: String(repeating: "🎭 [REDACTED]\n", count: 96))
+    }
+
+    func testOnlyHiddenASCIIControlsAreRemovedWhenRejoiningLabels() {
+        for scalar in Array(0...31) + [127] {
+            let label = "pa" + String(Unicode.Scalar(scalar)!) + "ssword: prop"
+            let visible = (9...13).contains(scalar)
+            let matches = visible ? [] : [NSRange(location: 0, length: label.utf16.count)]
+            assertShortAndLongRedaction(label, ranges: matches, redacted: visible ? label : "[REDACTED]")
+        }
+    }
+
+    private func assertShortAndLongRedaction(
+        _ text: String,
+        ranges: [NSRange],
+        redacted: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        assertRedaction(text, ranges: ranges, redacted: redacted, file: file, line: line)
+        let prefix = conversation + "🎭 庭園 cafe\u{301} مرحبا\n"
+        let suffix = "\n🪴 Return the fictional props after rehearsal."
+        let moved = ranges.map { NSRange(location: prefix.utf16.count + $0.location, length: $0.length) }
+        assertRedaction(
+            prefix + text + suffix,
+            ranges: moved,
+            redacted: prefix + redacted + suffix,
+            file: file,
+            line: line
+        )
+    }
+
     private func assertRedaction(
         _ text: String,
         ranges: [NSRange],
@@ -189,6 +320,11 @@ final class LongRedactionTests: XCTestCase {
         let guardrail = PrivacyGuard()
         XCTAssertEqual(guardrail.containsSensitivePatterns(in: text), !ranges.isEmpty, file: file, line: line)
         XCTAssertEqual(guardrail.sensitiveRanges(in: text), ranges, file: file, line: line)
-        XCTAssertEqual(guardrail.redactSensitivePatterns(in: text), redacted, file: file, line: line)
+        XCTAssertTrue(
+            guardrail.redactSensitivePatterns(in: text).utf8.elementsEqual(redacted.utf8),
+            "Redacted UTF-8 bytes differ",
+            file: file,
+            line: line
+        )
     }
 }

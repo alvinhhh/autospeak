@@ -32,7 +32,46 @@ public struct PrivacyGuard: Sendable {
                 || (properties.generalCategory == .control && !properties.isWhitespace)
         }
 
-        init(_ text: String) {
+        struct ScalarFacts {
+            let scalar: Unicode.Scalar
+            let invisible: Bool
+            let decimal: Bool
+            let alphabetic: Bool
+            let dash: Bool
+        }
+
+        // Unicode property lookups dominate long, mixed-script messages.
+        // Share them across the original and cleaned text for this scan only.
+        // Collisions replace a single entry and never share its properties.
+        struct Lookup {
+            private var slots: [ScalarFacts?] = []
+            private let reuse: Bool
+
+            init(_ text: String) { reuse = text.utf8.count >= 256 }
+
+            mutating func facts(_ scalar: Unicode.Scalar) -> ScalarFacts {
+                let index = Int(scalar.value & 255)
+                if !slots.isEmpty, let entry = slots[index], entry.scalar == scalar { return entry }
+                let entry = ScalarFacts(
+                    scalar: scalar,
+                    invisible: Features.invisible(scalar),
+                    decimal: CharacterSet.decimalDigits.contains(scalar),
+                    alphabetic: scalar.properties.isAlphabetic,
+                    dash: scalar.properties.generalCategory == .dashPunctuation
+                )
+                if reuse {
+                    if slots.isEmpty { slots = [ScalarFacts?](repeating: nil, count: 256) }
+                    slots[index] = entry
+                }
+                return entry
+            }
+
+            mutating func hidden(_ scalar: Unicode.Scalar) -> Bool {
+                scalar.isASCII || !reuse ? Features.invisible(scalar) : facts(scalar).invisible
+            }
+        }
+
+        init(_ text: String, lookup: inout Lookup) {
             var previous: Unicode.Scalar = " "
             var digits = 0
             for scalar in text.unicodeScalars {
@@ -53,20 +92,22 @@ public struct PrivacyGuard: Sendable {
                     if previous == "B" || previous == "b" { hasBearerPrefix = true }
                 case "S", "s":
                     if previous == "I" || previous == "i" { hasSecretSeparator = true }
-                case " "..."~": break
+                case " "..."~", "\t"..."\r": break
+                case "\0"..."\u{8}", "\u{E}"..."\u{1F}", "\u{7F}": hasInvisible = true
                 default:
                     // A joiner or presentation selector after a pictograph cannot
                     // interrupt a label, token or number. Leave real emoji alone.
                     let emojiFormat = (scalar == "\u{200D}" || scalar == "\u{FE0F}" || scalar == "\u{FE0E}")
                         && !previous.isASCII && previous.properties.isEmoji
-                    if Self.invisible(scalar) && !emojiFormat { hasInvisible = true }
-                    if CharacterSet.decimalDigits.contains(scalar) { digits += 1 }
+                    let facts = lookup.facts(scalar)
+                    if facts.invisible && !emojiFormat { hasInvisible = true }
+                    if facts.decimal { digits += 1 }
                     // ICU supports Unicode case folding and non-ASCII dashes.
-                    if scalar.properties.isAlphabetic {
+                    if facts.alphabetic {
                         hasBearerPrefix = true
                         hasSecretSeparator = true
                     }
-                    if scalar.properties.generalCategory == .dashPunctuation { hasSecretSeparator = true }
+                    if facts.dash { hasSecretSeparator = true }
                 }
                 previous = scalar
             }
@@ -131,6 +172,31 @@ public struct PrivacyGuard: Sendable {
                 return regions
             } ?? nil
         }
+    }
+
+    // For mixed scripts byte offsets cannot be used as regex ranges. Keep
+    // every run containing @ intact, including non-ASCII word boundaries.
+    private static func scanAddresses(in text: String, length: Int, match: (NSRange) -> Bool) -> Bool {
+        let limit = min(4_096, text.utf8.count / 64)
+        var scanned = 0
+        var start = 0
+        var hasAtSign = false
+        for (i, unit) in text.utf16.enumerated() {
+            if unit <= 32 {
+                if hasAtSign {
+                    if match(NSRange(location: start, length: i - start)) { return true }
+                    scanned += 1
+                    hasAtSign = false
+                }
+                start = i + 1
+            } else if unit == 64 {
+                // Dense mentions make individual regex calls expensive.
+                // Resume at the first untested word to avoid duplicate matches.
+                if scanned >= limit { return match(NSRange(location: start, length: length - start)) }
+                hasAtSign = true
+            }
+        }
+        return hasAtSign && match(NSRange(location: start, length: length - start))
     }
 
     private struct Rule {
@@ -447,12 +513,12 @@ public struct PrivacyGuard: Sendable {
 
     // All offsets are UTF-16. Map just the disjoint matches, in order,
     // instead of keeping an offset for every character of the transcript.
-    private static func mapMatches(_ ranges: [NSRange], in text: String, emit: (NSRange) -> Void) {
+    private static func mapMatches(_ ranges: [NSRange], in text: String, lookup: inout Features.Lookup, emit: (NSRange) -> Void) {
         guard !ranges.isEmpty else { return }
         var source = 0, cleaned = 0, index = 0, start = 0
         for scalar in text.unicodeScalars {
             let width = scalar.utf16.count
-            if !Features.invisible(scalar) {
+            if !lookup.hidden(scalar) {
                 let match = ranges[index]
                 if match.location >= cleaned && match.location < cleaned + width {
                     start = source + (match.location - cleaned)
@@ -522,8 +588,12 @@ public struct PrivacyGuard: Sendable {
                         }
                         return false
                     }
-                    if case .atSign = rule.requires, let regions {
-                        if regions.addresses.contains(where: scanRange) { return true }
+                    if case .atSign = rule.requires, value.utf8.count >= 512 {
+                        if let regions {
+                            if regions.addresses.contains(where: scanRange) { return true }
+                        } else if Self.scanAddresses(in: value, length: full.length, match: scanRange) {
+                            return true
+                        }
                     } else if scanRange(full) {
                         return true
                     }
@@ -531,18 +601,19 @@ public struct PrivacyGuard: Sendable {
             }
             return false
         }
-        let features = Features(text)
+        var lookup = Features.Lookup(text)
+        let features = Features(text, lookup: &lookup)
         if search(text, features: features, onMatch: emit) { return true }
         guard features.hasInvisible else { return false }
 
         var cleaned = ""
         cleaned.reserveCapacity(text.utf8.count)
-        for scalar in text.unicodeScalars where !Features.invisible(scalar) {
+        for scalar in text.unicodeScalars where !lookup.hidden(scalar) {
             cleaned.unicodeScalars.append(scalar)
         }
         var matches: [NSRange] = []
-        if search(cleaned, features: Features(cleaned), onMatch: { matches.append($0) }) { return true }
-        Self.mapMatches(Self.merged(&matches), in: text, emit: emit)
+        if search(cleaned, features: Features(cleaned, lookup: &lookup), onMatch: { matches.append($0) }) { return true }
+        Self.mapMatches(Self.merged(&matches), in: text, lookup: &lookup, emit: emit)
         return false
     }
 }

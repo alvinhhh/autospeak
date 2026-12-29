@@ -35,6 +35,12 @@ private struct FixtureBuilder {
         utf16Count += length
     }
 
+    mutating func padMultilingual(toByteCount bytes: Int, hiddenScalars: Bool) {
+        let remaining = bytes - text.utf8.count
+        guard remaining >= 0 else { exit(2) }
+        plain(multilingualPadding(bytes: remaining, hiddenScalars: hiddenScalars))
+    }
+
     mutating func finish(bytes: Int) -> Fixture {
         let remaining = bytes - text.utf8.count
         // This also bounds the fixture corpus if its templates are extended.
@@ -150,6 +156,58 @@ private func unicodeFixture(_ index: Int) -> Fixture {
     return builder.finish(bytes: 2_048)
 }
 
+private func multilingualPadding(bytes: Int, hiddenScalars: Bool) -> String {
+    let marker = hiddenScalars ? "\u{2060}" : ""
+    // These emoji contain neither joiners nor presentation selectors, so the
+    // visible variant has no hidden scalars anywhere in its background.
+    let paragraph = "美咲: 庭園のベンチで花を眺めます。 ليلى: الحديقة هادئة قرب النافورة. Νεφέλη: Τα φύλλα είναι πράσινα. Mira: Café, cafe\u{0301}\(marker), 🌿 and 🧑🏽 beside the fictional cedar bench.\n"
+    let paragraphBytes = paragraph.utf8.count
+    var value = String(repeating: paragraph, count: bytes / paragraphBytes)
+    var remaining = bytes % paragraphBytes
+    // Preserve complete grapheme clusters while filling an exact byte budget.
+    for character in paragraph {
+        let width = character.utf8.count
+        guard width <= remaining else { break }
+        value.append(character)
+        remaining -= width
+    }
+    value += String(repeating: " ", count: remaining)
+    return value
+}
+
+private func multilingualFixture(_ index: Int, hiddenScalars: Bool, sparseSecrets: Bool) -> Fixture {
+    let suffix = letters(index)
+    let split = hiddenScalars ? "\u{200B}" : ""
+    let join = hiddenScalars ? "\u{2060}" : ""
+    let fragments = sparseSecrets ? [
+        "veri\(split)fication code:\t" + groupedDigits(200_000 + index * 73, variant: index),
+        "٦٥٤\(split)٣٢١ is your lo\(join)gin code",
+        "birch.\(suffix)\(split)@exam\(join)ple.invalid",
+        "api\(split)_key = \"fictional \(join)café 庭園 \(suffix)\""
+    ] : [
+        "The fi\(split)ctional cedar leaves are green, \(suffix).",
+        "庭園の花と lo\(join)tus leaves near the fountain.",
+        "Bi\(split)rch branches beside the canvas bag, \(suffix).",
+        "A pa\(split)per lantern, \(join)café notes and 庭園 sketches."
+    ]
+    var builder = FixtureBuilder()
+    builder.plain("美咲 🌿: Fictional garden exercise \(suffix).\n")
+    for (offset, fragment) in fragments.enumerated() {
+        // All four variants share byte size, placement and multilingual
+        // background; only the hidden scalars and prop fragments differ.
+        builder.padMultilingual(toByteCount: 1_024 + offset * 1_792, hiddenScalars: hiddenScalars)
+        builder.plain("\n美咲 🌱: (")
+        if sparseSecrets {
+            builder.sensitive(fragment)
+        } else {
+            builder.plain(fragment)
+        }
+        builder.plain("); return the fictional props after rehearsal.\n")
+    }
+    builder.padMultilingual(toByteCount: 8_192, hiddenScalars: hiddenScalars)
+    return builder.finish(bytes: 8_192)
+}
+
 private struct Usage {
     let cpuMS: Double
     let footprintBytes: UInt64
@@ -256,6 +314,26 @@ private enum RedactionBenchmark {
         } && passed
         passed = autoreleasepool {
             runScenario("unicode-invisible", count: 64, makeFixture: unicodeFixture)
+        } && passed
+        passed = autoreleasepool {
+            runScenario("ordinary-multilingual", count: 32) {
+                multilingualFixture($0, hiddenScalars: false, sparseSecrets: false)
+            }
+        } && passed
+        passed = autoreleasepool {
+            runScenario("ordinary-multilingual-invisible", count: 32) {
+                multilingualFixture($0, hiddenScalars: true, sparseSecrets: false)
+            }
+        } && passed
+        passed = autoreleasepool {
+            runScenario("sparse-multilingual", count: 32) {
+                multilingualFixture($0, hiddenScalars: false, sparseSecrets: true)
+            }
+        } && passed
+        passed = autoreleasepool {
+            runScenario("sparse-multilingual-invisible", count: 32) {
+                multilingualFixture($0, hiddenScalars: true, sparseSecrets: true)
+            }
         } && passed
         if CommandLine.arguments.contains("--check") && !passed { exit(1) }
     }
