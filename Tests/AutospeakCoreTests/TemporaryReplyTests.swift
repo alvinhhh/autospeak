@@ -1824,6 +1824,14 @@ final class TemporaryReplyTests: XCTestCase {
             XCTAssertEqual(c.preparedReplyCount, 0)
             await c.handleKeyEvent(.tab(modifiers: []), expectedToken: prior)
             XCTAssertTrue(chat.inserted.isEmpty)
+            if event == "same" {
+                chat.clock.withLock { $0.addTimeInterval(2) }
+                chat.current = chat.typing("prim")
+                await c.handleFocusUpdate(chat.current)
+                await c.pollCaptureIfNeeded()
+                XCTAssertEqual(c.activeGhostText, "ary 2")
+                XCTAssertEqual(chat.primary.calls, 1)
+            }
         }
     }
 }

@@ -480,13 +480,16 @@ private struct Counts {
             guard data.inputs == [token.text] else { throw NSError(domain: "unexpected insertion", code: 3) }
             c.clearMemory()
             try await measureTypingCandidates(name: editor.name, field: { field($0) }, check: check, soak: soak)
+            try await measureTypingCandidates(name: editor.name + "/draft", field: { field($0) }, check: check,
+                                              soak: soak, startingDraft: "After the café ☕️, ")
         }
     }
 
     /// Replay growing drafts against the original three verified replies.
     /// Only the last reply matches, so candidate reuse must visit all three.
     @MainActor private static func measureTypingCandidates(
-        name: String, field: @escaping (String?) -> FocusedComposerSnapshot, check: Bool, soak: Bool
+        name: String, field: @escaping (String?) -> FocusedComposerSnapshot, check: Bool, soak: Bool,
+        startingDraft: String? = nil
     ) async throws {
         func require(_ condition: Bool, _ detail: String) throws {
             if !condition { throw NSError(domain: "editor/typing-candidates/\(name), \(detail)", code: 6) }
@@ -499,38 +502,46 @@ private struct Counts {
             .init(text: "perhaps we should wait until the weekend to decide.", tone: "second"),
             .init(text: completion, tone: "last")
         ])
+        let beginning = startingDraft ?? ""
         let characters = Array(completion)
         let prefixes = (1..<characters.count).map {
-            (draft: String(characters.prefix($0)), suffix: String(characters.dropFirst($0)))
+            (draft: beginning + String(characters.prefix($0)), suffix: String(characters.dropFirst($0)))
         }
         // Expected endings come from grapheme boundaries, not the function being measured.
         for sample in prefixes {
             try require(DraftCompletion.canComplete(sample.draft), "ineligible fixture prefix")
             for (index, reply) in response.suggestions.enumerated() {
-                try require(DraftCompletion.suffix(of: reply.text, after: sample.draft) ==
+                try require(DraftCompletion.suffix(of: beginning + reply.text, after: sample.draft) ==
                             (index == 2 ? sample.suffix : nil), "incorrect fixture suffix")
             }
         }
-        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        var config = AutospeakConfig(minimumRequestIntervalSeconds: 0)
         config.conversation.continueWhileTyping = true
         config.conversation.instantSuggestions = false
         config.maxGhostTextCharacters = ReplySuggestion.maximumInsertionUTF16Count
         let data = Replay(count: 56, verified: true, model: nil)
-        data.fixedResponse = response
+        data.fixedResponse = .init(suggestions: response.suggestions.map {
+            ReplySuggestion(text: beginning + $0.text, tone: $0.tone)
+        })
         let page = OSAllocatedUnfairLock(initialState: (checks: 0, unchanged: true))
         data.onVerify = { page.withLock { $0.checks += 1; return $0.unchanged } }
-        // Keep candidate and history expiry outside this CPU workload.
-        let now = data.anchor
-        let c = AutospeakCoordinator(config: config, backend: data, capturer: data, inserter: data, clock: { now })
+        // Let the initial request observe the typing pause. Matching edits
+        // must be ready immediately, with no further advance of this clock.
+        let now = OSAllocatedUnfairLock(initialState: data.anchor)
+        let c = AutospeakCoordinator(config: config, backend: data, capturer: data, inserter: data,
+                                    clock: { now.withLock { $0 } })
         defer { c.clearMemory() }
-        var liveDraft: String?, focusReads = 0
+        var liveDraft = startingDraft, focusReads = 0
         c.focusRevalidator = { focusReads += 1; return field(liveDraft) }
         var publications = 0
         let observer = c.objectWillChange.sink { publications += 1 }
         defer { observer.cancel() }
-        await c.handleFocusUpdate(field(nil))
+        await c.handleFocusUpdate(field(liveDraft))
         await c.pollCaptureIfNeeded()
-        try require(data.calls == 1 && c.currentBundle?.suggestions == response.suggestions,
+        now.withLock { $0.addTimeInterval(1) }
+        await c.pollCaptureIfNeeded()
+        try require(data.calls == 1 && c.currentBundle?.suggestions.map(\.text) == response.suggestions.map(\.text) &&
+                    c.currentBundle?.suggestions.map(\.tone) == response.suggestions.map(\.tone),
                     "did not seed three verified candidates")
         guard let stale = c.activeDisplayedToken else {
             throw NSError(domain: "editor/typing-candidates/\(name) has no seed reply", code: 12)
@@ -541,7 +552,8 @@ private struct Counts {
             await c.pollCaptureIfNeeded()
         }
         func verifySuffix(_ expected: String) throws {
-            try require(c.activeDisplayedToken?.text == expected && c.activeGhostText == expected &&
+            try require(c.activeDisplayedToken?.text.utf8.elementsEqual(expected.utf8) == true &&
+                        c.activeGhostText?.utf8.elementsEqual(expected.utf8) == true &&
                         c.currentBundle?.suggestions.count == 1 && c.currentBundle?.suggestions.first?.tone == "last",
                         "lost the matching suffix")
         }
@@ -577,6 +589,7 @@ private struct Counts {
         }
         var stats: [String: Any] = [
             "scenario": "editor/typing-candidates/" + name, "n": n, "rows": 56,
+            "debounceSeconds": config.debounceSeconds,
             "candidates": 3, "matchingCandidate": 3, "prefixes": prefixes.count, "suffixChecks": n,
             "maxDraftUTF16": prefixes.last!.draft.utf16.count,
             "cpuMS": after.cpu - before.cpu, "cpuUSPerEdit": (after.cpu - before.cpu) * 1000 / Double(n),

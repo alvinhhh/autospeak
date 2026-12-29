@@ -1647,6 +1647,161 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertEqual(chat.inserts, [" movie instead?"])
     }
 
+    @MainActor func testDraftRepliesNeverSeedWordsDeletedFromTheirOriginalPrefix() async {
+        for reply in ["I can meet Friday after work", "I can meet Saturday", "I can meet Friday"] {
+            let chat = ChatFixture(), id = UUID()
+            chat.transcriptToReturn = "When can we meet?"
+            chat.modelReply = reply
+            chat.alternative = "I can meet Friday"
+            var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+            config.conversation.continueWhileTyping = true
+            config.conversation.instantSuggestions = false
+            let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+            await c.handleFocusUpdate(draftSnapshot("I can meet Friday", id: id))
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, 1)
+            XCTAssertEqual(c.activeGhostText, reply.hasSuffix("after work") ? " after work" : nil)
+            await c.handleFocusUpdate(draftSnapshot("I can meet", id: id))
+            XCTAssertFalse(c.canReuseTypingCandidates, reply)
+            chat.modelReply = "I can meet Monday"
+            chat.alternative = "I can meet"
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, 2, reply)
+            XCTAssertEqual(chat.requests.last?.draftPrefix, "I can meet")
+            XCTAssertEqual(c.activeGhostText, " Monday", reply)
+        }
+    }
+
+    @MainActor func testDraftReuseRequiresOriginalPrefixBytesDespiteEquivalentText() async {
+        for (original, edited) in [("café", "cafe\u{301}"), ("maybe  a", "maybe a")] {
+            let chat = ChatFixture(), id = UUID()
+            chat.transcriptToReturn = "What should we do?"
+            chat.modelReply = original + " by the river?"
+            chat.alternative = original
+            var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+            config.conversation.continueWhileTyping = true
+            config.conversation.instantSuggestions = false
+            let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+            await c.handleFocusUpdate(draftSnapshot(original, id: id))
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, " by the river?")
+            await c.handleFocusUpdate(draftSnapshot(edited, id: id))
+            XCTAssertFalse(c.canReuseTypingCandidates)
+            chat.modelReply = edited + " outside?"
+            chat.alternative = edited
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, 2)
+            XCTAssertTrue(chat.requests.last?.draftPrefix?.utf8.elementsEqual(edited.utf8) == true)
+            XCTAssertEqual(c.activeGhostText, " outside?")
+        }
+    }
+
+    @MainActor func testCorrectedDraftReusesEarlierVerifiedEndingsInTheirOriginalOrder() async throws {
+        let chat = ChatFixture(), id = UUID()
+        chat.transcriptToReturn = "What should we do?"
+        chat.modelReply = "maybe a movie instead?"
+        chat.alternative = "maybe a movie tomorrow?"
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.continueWhileTyping = true
+        config.conversation.instantSuggestions = false
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+        await c.handleFocusUpdate(draftSnapshot("maybe a", id: id))
+        await c.pollCaptureIfNeeded()
+        let old = try XCTUnwrap(c.activeDisplayedToken)
+        await c.handleFocusUpdate(draftSnapshot("maybe a movi", id: id))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.currentBundle?.suggestions.map(\.text), ["e instead?", "e tomorrow?"])
+        XCTAssertEqual(chat.requests.count, 1)
+        await c.handleFocusUpdate(draftSnapshot("maybe a movue", id: id))
+        chat.modelReply = "maybe a movue night?"
+        chat.alternative = "maybe a movue at home?"
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 2)
+        XCTAssertEqual(c.activeGhostText, " night?")
+        await c.handleFocusUpdate(draftSnapshot("maybe a movie", id: id))
+        XCTAssertTrue(c.canReuseTypingCandidates)
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 2)
+        XCTAssertEqual(c.currentBundle?.suggestions.map(\.text), [" instead?", " tomorrow?"])
+        XCTAssertEqual(c.activeGhostText, " instead?")
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: old)
+        XCTAssertTrue(chat.inserts.isEmpty)
+        XCTAssertEqual(c.activeGhostText, " instead?")
+    }
+
+    @MainActor func testEarlierDraftEndingsCannotCrossInvalidationBoundaries() async throws {
+        for boundary in ["escape", "idle escape", "queued escape", "restored before escape",
+                         "return", "failed refresh", "expiry", "field", "revision"] {
+            let time = OSAllocatedUnfairLock(initialState: Date())
+            let chat = ChatFixture()
+            var id = UUID()
+            chat.page = .init(messages: [.init("What should we do?", author: .other, id: "first")])
+            chat.modelReply = "maybe a movie instead?"
+            chat.alternative = "maybe a movie tomorrow?"
+            var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+            config.conversation.continueWhileTyping = true
+            config.conversation.instantSuggestions = false
+            let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat,
+                                         clock: { time.withLock { $0 } })
+            await c.handleFocusUpdate(draftSnapshot("maybe a", id: id))
+            await c.pollCaptureIfNeeded()
+            let seed = try XCTUnwrap(c.activeDisplayedToken)
+            await c.handleFocusUpdate(draftSnapshot("maybe a movue", id: id))
+            let idle = ["idle escape", "queued escape", "restored before escape"].contains(boundary)
+            chat.modelReply = idle ? "not an extension" : "maybe a movue night?"
+            chat.alternative = "maybe a movue"
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, 2, boundary)
+            if idle { XCTAssertNil(c.activeDisplayedToken) }
+            let session = c.detailsSession
+            let old = c.activeDisplayedToken ?? seed
+            switch boundary {
+            case "escape", "idle escape": await c.handleKeyEvent(.escape)
+            case "return": await c.handleKeyEvent(.returnOrEnter)
+            case "failed refresh":
+                chat.shouldFailNextRequest = true
+                await c.handleKeyEvent(.keyR(modifiers: .option))
+                XCTAssertNotNil(c.lastErrorMessage)
+                time.withLock { $0.addTimeInterval(5) }
+            case "field": id = UUID()
+            case "revision":
+                chat.page = .init(messages: [.init("What about tomorrow?", author: .other, id: "second")])
+            default: break
+            }
+            await c.handleFocusUpdate(draftSnapshot("maybe a movie", id: id))
+            if boundary == "queued escape" || boundary == "restored before escape" {
+                XCTAssertNotEqual(c.detailsSession, session)
+                if boundary == "restored before escape" {
+                    await c.pollCaptureIfNeeded()
+                    XCTAssertEqual(c.activeGhostText, " instead?")
+                }
+                let result = await c.handleKeyEvent(.escape, expectedDetailsSession: session)
+                XCTAssertEqual(result, .passThrough)
+                XCTAssertFalse(c.canReuseTypingCandidates)
+                XCTAssertNil(c.activeDisplayedToken)
+            }
+            if boundary == "expiry" {
+                XCTAssertTrue(c.canReuseTypingCandidates)
+                time.withLock { $0.addTimeInterval(31) }
+                XCTAssertFalse(c.canReuseTypingCandidates)
+            }
+            chat.modelReply = "maybe a movie outside?"
+            chat.alternative = "maybe a movie"
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, boundary == "failed refresh" ? 4 : 3, boundary)
+            XCTAssertEqual(chat.requests.last?.draftPrefix, "maybe a movie", boundary)
+            XCTAssertEqual(c.activeGhostText, " outside?", boundary)
+            if boundary == "queued escape" {
+                let fresh = try XCTUnwrap(c.activeDisplayedToken)
+                await c.handleKeyEvent(.escape, expectedDetailsSession: session)
+                XCTAssertEqual(c.activeDisplayedToken, fresh, "A delayed key cannot dismiss a newer reply")
+                XCTAssertTrue(c.canReuseTypingCandidates)
+            }
+            await c.handleKeyEvent(.tab(modifiers: []), expectedToken: old)
+            XCTAssertTrue(chat.inserts.isEmpty, boundary)
+        }
+    }
+
     @MainActor func testMovingVisibleCaretOnlyChangesItsPosition() async throws {
         let chat = ChatFixture()
         chat.transcriptToReturn = "What should we do?"

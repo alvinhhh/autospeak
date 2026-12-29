@@ -20,21 +20,28 @@ public enum DraftCompletion {
     struct Prefix {
         let original: String
         let text: String
-        let length: Int
         let endsInWhitespace: Bool
 
         init(_ draft: String) {
             original = draft
             text = PromptSanitizer.sanitizeSingleLinePreserveEmoji(draft)
-            length = text.count
             endsInWhitespace = PromptSanitizer.endsInSpace(draft)
         }
 
         func suffix(of completion: String) -> String? {
             guard !text.isEmpty else { return nil }
             let full = PromptSanitizer.sanitizeSingleLinePreserveEmoji(completion)
-            guard full.starts(with: text) else { return nil }
-            var tail = full.dropFirst(length)
+            // A byte match can end inside an emoji or combining sequence.
+            // Only use it at a grapheme boundary. Equivalent spellings such
+            // as precomposed and decomposed accents still match by character.
+            var tail: Substring
+            if let end = full.utf8.index(full.utf8.startIndex, offsetBy: text.utf8.count, limitedBy: full.utf8.endIndex),
+               full.utf8[..<end].elementsEqual(text.utf8), let boundary = String.Index(end, within: full) {
+                tail = full[boundary...]
+            } else {
+                guard full.starts(with: text) else { return nil }
+                tail = full.dropFirst(text.count)
+            }
             if endsInWhitespace {
                 guard tail.first?.isWhitespace == true else { return nil }
                 tail = tail.drop(while: \.isWhitespace)
@@ -74,15 +81,34 @@ public enum DraftCompletion {
         }
     }
 
-    static func continuations(_ bundle: SuggestionBundle, after draft: String) -> SuggestionBundle {
-        let prefix = Prefix(draft)
-        var seen = Set<String>()
-        let replies = bundle.suggestions.compactMap { item -> ReplySuggestion? in
-            guard let tail = prefix.suffix(of: item.text), seen.insert(tail).inserted else { return nil }
-            return ReplySuggestion(text: tail, tone: item.tone)
+    // Draft entries contain endings only. Join each one to the verified
+    // beginning as needed, without manufacturing intermediate suggestions.
+    struct Candidates {
+        let bundle: SuggestionBundle
+        let beginning: String
+        let prefix: Prefix
+
+        private func suffix(_ item: ReplySuggestion) -> String? {
+            prefix.suffix(of: beginning.isEmpty ? item.text : beginning + item.text)
         }
-        return SuggestionBundle(suggestions: replies, topicSummary: bundle.topicSummary,
-                                terms: bundle.terms, answerToUserQuestion: bundle.answerToUserQuestion)
+
+        var hasMatch: Bool {
+            bundle.suggestions.contains { suffix($0) != nil }
+        }
+
+        var continuations: SuggestionBundle {
+            var seen = Set<String>()
+            let replies = bundle.suggestions.compactMap { item -> ReplySuggestion? in
+                guard let tail = suffix(item), seen.insert(tail).inserted else { return nil }
+                return ReplySuggestion(text: tail, tone: item.tone)
+            }
+            return SuggestionBundle(suggestions: replies, topicSummary: bundle.topicSummary,
+                                    terms: bundle.terms, answerToUserQuestion: bundle.answerToUserQuestion)
+        }
+    }
+
+    static func continuations(_ bundle: SuggestionBundle, after draft: String) -> SuggestionBundle {
+        Candidates(bundle: bundle, beginning: "", prefix: Prefix(draft)).continuations
     }
 
     public static func cleanInsertion(_ text: String, continuing: Bool) -> String {

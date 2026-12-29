@@ -29,6 +29,26 @@ final class DraftCompletionTests: XCTestCase {
         XCTAssertEqual(DraftCompletion.suffix(of: "I\tcan\u{a0}help", after: "I can"), " help")
     }
 
+    func testSuffixPreservesExactTailBytesAcrossEquivalentPrefixes() {
+        let cases: [(String, String, String)] = [
+            ("café", "cafe\u{301} re\u{301}sumé", " re\u{301}sumé"),
+            ("cafe\u{301}", "café résumé", " résumé"),
+            ("👩‍💻", "👩‍💻 café", " café"),
+            ("🇺🇸", "🇺🇸 👍🏽", " 👍🏽"),
+            (" \tgo  now", "go\tnow  café", " café"),
+            ("\tgo  ", "go\t\t re\u{301}sumé", "re\u{301}sumé"),
+            ("a", "ab", "b"),
+            ("é", "éx", "x")
+        ]
+        for (draft, completion, expected) in cases {
+            guard let tail = DraftCompletion.suffix(of: completion, after: draft) else {
+                XCTFail("Missing suffix for \(draft)")
+                continue
+            }
+            XCTAssertEqual(Array(tail.utf8), Array(expected.utf8), draft)
+        }
+    }
+
     func testRewritesAndChangesToTheLastGraphemeAreRejected() {
         let cases = [
             ("u", "you can go"),
@@ -39,7 +59,9 @@ final class DraftCompletionTests: XCTestCase {
             ("I can ", "I can't wait"),
             ("a", "a\u{301}bc"),
             ("👍", "👍🏽 sounds good"),
-            ("👩", "👩‍💻 sounds good")
+            ("👩", "👩‍💻 sounds good"),
+            ("👩‍", "👩‍💻 sounds good"),
+            ("🇺", "🇺🇸 sounds good")
         ]
         for (draft, completion) in cases {
             XCTAssertNil(DraftCompletion.suffix(of: completion, after: draft), draft)
@@ -71,6 +93,13 @@ final class DraftCompletionTests: XCTestCase {
         }
         XCTAssertEqual(DraftCompletion.cleanInsertion("ering if", continuing: true), "ering if")
         XCTAssertEqual(DraftCompletion.cleanInsertion(" 👩‍💻\u{202e}\0", continuing: true), " 👩‍💻")
+    }
+
+    func testControlRemovalStillChecksTheOriginalRejoinedDraft() {
+        let tail = DraftCompletion.suffix(of: "okay café", after: "ok\0")
+        XCTAssertEqual(tail.map { Array($0.utf8) }, Array("ay café".utf8))
+        XCTAssertNil(DraftCompletion.suffix(of: "sk-secret1234567890 later",
+                                           after: "sk-secret1234567890\0"))
     }
 
     func testContinuationsDeduplicateSuffixesAndKeepBundleDetails() {

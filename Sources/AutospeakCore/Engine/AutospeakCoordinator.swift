@@ -249,9 +249,8 @@ import Foundation
         }
         return (timing, nil)
     }
-    // Retain only the current reply candidates for a brief typing burst. A matching
-    // prefix can be extended locally after the conversation is rechecked.
-    private var typingCandidates: (focus: UUID, transcript: String, responses: SuggestionBundle, expires: Date)?
+    // Try the current reply first. Earlier draft endings stay in the bounded cache.
+    private var typingCandidates: (focus: UUID, transcript: String, entry: Cached)?
     // One empty editor only. This avoids another window capture after Backspace.
     private var emptyAppearance: (snapshot: FocusedComposerSnapshot, patch: CGImage, expires: Date)?
     // Never retain a draft to match the appearance. The focus check above
@@ -259,6 +258,7 @@ import Foundation
     private var draftAppearance: (focus: UUID, window: CGRect, patch: CGImage, expires: Date)?
     private var transcript = ""
     private var bundleTranscriptFingerprint: String?
+    private var reusedDraftEpoch: UInt64?
     private var nextAllowedCaptureAt: Date = .distantPast
     private var nextDraftRead: Date = .distantPast
     private var activeOperationTask: Task<Void, Never>?
@@ -329,10 +329,39 @@ import Foundation
         localAlternatives?.exclude(choice)
     }
 
+    private struct DraftOrigin {
+        let focus: UUID
+        let bytes: Int
+        let input: String
+
+        // Never restore text that the user deleted from the original draft.
+        // Reconstruct the prefix from the live editor.
+        func prefix(in draft: String, revision: String) -> String? {
+            guard bytes <= draft.utf8.count,
+                  let boundary = String.Index(draft.utf8.index(draft.utf8.startIndex, offsetBy: bytes), within: draft)
+            else { return nil }
+            let prefix = String(draft[..<boundary])
+            guard ChangeDetector.fingerprint(revision + "\u{0}" + prefix) == input else { return nil }
+            return prefix
+        }
+    }
+
     private struct Cached {
         let bundle: SuggestionBundle
-        let expires: Date
-        let draftFocus: UUID?
+        var expires: Date
+        let draft: DraftOrigin?
+        let epoch: UInt64
+
+        func replies(extending text: String, revision: String) -> DraftCompletion.Candidates? {
+            let beginning: String
+            if let draft {
+                guard let prefix = draft.prefix(in: text, revision: revision) else { return nil }
+                beginning = prefix
+            } else {
+                beginning = ""
+            }
+            return .init(bundle: bundle, beginning: beginning, prefix: .init(text))
+        }
     }
     private var cachedBundles: [CacheKey: Cached] = [:]
     private var cachedBundleOrder: [CacheKey] = []
@@ -373,6 +402,7 @@ import Foundation
         if currentBundle != nil { currentBundle = nil }
         if bundleGenerationID != 0 { bundleGenerationID = 0 }
         bundleTranscriptFingerprint = nil
+        reusedDraftEpoch = nil
         if selectedSuggestionIndex != 0 { selectedSuggestionIndex = 0 }
         if isGhostVisible { isGhostVisible = false }
         if previewedTruncatedSuggestion != nil { previewedTruncatedSuggestion = nil }
@@ -551,13 +581,32 @@ import Foundation
         memoryClearEpoch &+= 1
     }
 
+    private func rememberTyping(_ cached: Cached, for snapshot: FocusedComposerSnapshot) {
+        guard config.conversation.continueWhileTyping else { return }
+        var entry = cached
+        entry.expires = min(entry.expires, clock().addingTimeInterval(30))
+        typingCandidates = (snapshot.focusToken, history.textFingerprint, entry)
+    }
+
+    private func clearDraftReplies(through epoch: UInt64 = .max) {
+        if let candidates = typingCandidates, candidates.entry.epoch <= epoch { typingCandidates = nil }
+        cachedBundleOrder.removeAll { key in
+            guard let cached = cachedBundles[key], cached.draft != nil, cached.epoch <= epoch else { return false }
+            cachedBundles.removeValue(forKey: key)
+            return true
+        }
+    }
+
     private func storeCachedBundle(_ bundle: SuggestionBundle, for cacheKey: CacheKey, snapshot: FocusedComposerSnapshot) {
+        typingCandidates = nil
         guard !bundle.suggestions.isEmpty else { return }
         // Draft entries contain only endings. Bind them to this exact field for a short edit burst.
-        let draftFocus = snapshot.draft == nil ? nil : snapshot.focusToken
-        cachedBundles[cacheKey] = Cached(bundle: .init(suggestions: bundle.suggestions),
-                                        expires: clock().addingTimeInterval(draftFocus == nil ? PreparedReplies.lifetime : 30),
-                                        draftFocus: draftFocus)
+        let draft = snapshot.draft.map { DraftOrigin(focus: snapshot.focusToken, bytes: $0.utf8.count, input: cacheKey.input) }
+        let entry = Cached(bundle: .init(suggestions: bundle.suggestions),
+                           expires: clock().addingTimeInterval(draft == nil ? PreparedReplies.lifetime : 30),
+                           draft: draft, epoch: memoryClearEpoch)
+        rememberTyping(entry, for: snapshot)
+        cachedBundles[cacheKey] = entry
         cachedBundleOrder.removeAll { $0 == cacheKey }
         cachedBundleOrder.append(cacheKey)
         while cachedBundleOrder.count > (underMemoryPressure ? 1 : Self.maxCachedBundles) {
@@ -678,11 +727,9 @@ import Foundation
             incomingTail = nil
             if personalMessageCount != 0 { personalMessageCount = 0 }
             if contextSummary != nil { contextSummary = nil }
-            typingCandidates = nil
+            clearDraftReplies()
             emptyAppearance = nil
             draftAppearance = nil
-            cachedBundles = cachedBundles.filter { $0.value.draftFocus == nil }
-            cachedBundleOrder.removeAll { cachedBundles[$0] == nil }
         }
         if changed { verifyCurrentPage = nil }
         activeSnapshot = snapshot
@@ -719,11 +766,12 @@ import Foundation
     private func prepareDraftRead(_ snapshot: FocusedComposerSnapshot) {
         guard config.conversation.automaticSuggestions,
               config.conversation.continueWhileTyping, contextSummary != nil,
-              snapshot.canSuggestInline, let draft = snapshot.draft, !canReuseTypingCandidates else { return }
+              snapshot.canSuggestInline, let draft = snapshot.draft,
+              (config.usesLocalModel ? config.conversation.localTypingDelay : config.debounceSeconds) > 0,
+              !canReuseTypingCandidates else { return }
         let now = clock()
         let hash = fingerprint(snapshot)
         let timing = automaticTiming(at: now, fingerprint: hash).timing
-        guard timing.debounceSeconds > 0 else { return }
         let cacheKey = bundleCacheKey(for: snapshot, transcriptFingerprint: hash)
         guard cachedBundles[cacheKey] == nil,
               InstantSuggestions.suggest(in: history, draft: draft, config: config) == nil else { return }
@@ -801,7 +849,7 @@ import Foundation
     public func pollCaptureIfNeeded(incomingHint: Bool = false) async {
         guard needsInlineCheck, !isBusy, !isDetailsOpen else { return }
         let now = clock()
-        if let expiry = typingCandidates?.expires, expiry < now { typingCandidates = nil }
+        if let expiry = typingCandidates?.entry.expires, expiry <= now { typingCandidates = nil }
         if let expiry = emptyAppearance?.expires, expiry < now { emptyAppearance = nil }
         if let expiry = draftAppearance?.expires, expiry < now { draftAppearance = nil }
         if cachedBundles.values.contains(where: { $0.expires <= now }) {
@@ -913,18 +961,34 @@ import Foundation
         return false
     }
 
-    private func typingReplies(for snapshot: FocusedComposerSnapshot) -> SuggestionBundle? {
+    private func typingReplies(for snapshot: FocusedComposerSnapshot) -> DraftCompletion.Candidates? {
         guard config.conversation.continueWhileTyping, let candidates = typingCandidates,
               candidates.focus == snapshot.focusToken, candidates.transcript == history.textFingerprint,
-              candidates.expires > clock() else { return nil }
-        return candidates.responses
+              candidates.entry.expires > clock(), let draft = snapshot.draft else { return nil }
+        return candidates.entry.replies(extending: draft, revision: candidates.transcript)
+    }
+
+    // A typo may have generated a different completion before it was corrected.
+    // Try the most recent matching draft without extending its original lifetime.
+    private func earlierEnding(for snapshot: FocusedComposerSnapshot, draft: String, now: Date)
+        -> (replies: DraftCompletion.Candidates, epoch: UInt64)? {
+        guard config.conversation.continueWhileTyping, !cachedBundleOrder.isEmpty else { return nil }
+        let revision = history.textFingerprint
+        let chat = conversationID(for: snapshot)
+        let active = typingCandidates?.entry.draft?.input
+        for key in cachedBundleOrder.reversed() where key.chat == chat && key.revision == revision && key.input != active {
+            guard let cached = cachedBundles[key], let origin = cached.draft, origin.focus == snapshot.focusToken,
+                  origin.bytes < draft.utf8.count, cached.expires > now,
+                  let replies = cached.replies(extending: draft, revision: revision) else { continue }
+            if replies.hasMatch { return (replies, cached.epoch) }
+        }
+        return nil
     }
 
     public var canReuseTypingCandidates: Bool {
-        guard let snapshot = activeSnapshot, let draft = snapshot.draft,
-              let replies = typingReplies(for: snapshot) else { return false }
-        let prefix = DraftCompletion.Prefix(draft)
-        return replies.suggestions.contains { prefix.suffix(of: $0.text) != nil }
+        guard let snapshot = activeSnapshot, let draft = snapshot.draft else { return false }
+        if typingReplies(for: snapshot)?.hasMatch == true { return true }
+        return earlierEnding(for: snapshot, draft: draft, now: clock()) != nil
     }
 
     private func fingerprint(_ snapshot: FocusedComposerSnapshot) -> String {
@@ -1076,7 +1140,8 @@ import Foundation
         return generation == detector.generationID && !Task.isCancelled && history.canReusePage(at: wallClock())
     }
 
-    private func display(_ bundle: SuggestionBundle, for snapshot: FocusedComposerSnapshot, hash: String, local: Bool) {
+    private func display(_ bundle: SuggestionBundle, for snapshot: FocusedComposerSnapshot, hash: String, local: Bool,
+                         reusedFrom epoch: UInt64? = nil) {
         activeOperationTask = nil
         if local {
             detector.invalidate()
@@ -1089,6 +1154,7 @@ import Foundation
         currentBundle = bundle
         bundleGenerationID = currentGenerationID
         bundleTranscriptFingerprint = hash
+        reusedDraftEpoch = epoch
         if selectedSuggestionIndex != 0 { selectedSuggestionIndex = 0 }
         isGhostVisible = snapshot.canSuggestInline && !bundle.suggestions.isEmpty
         if awaitingDebounce { awaitingDebounce = false }
@@ -1218,9 +1284,10 @@ import Foundation
                 if !force, requireInlineTarget, prior.ticket.expires > clock(),
                    let fresh = ticket(for: snapshot, restoringEditor: true), fresh.matches(prior.ticket),
                    prior.ticket.checkedPage == fresh.checkedPage {
-                    if config.conversation.continueWhileTyping {
-                        typingCandidates = (snapshot.focusToken, history.textFingerprint, prior.choices, clock().addingTimeInterval(30))
-                    }
+                    // The one-second ticket limits recovery, not subsequent
+                    // typing in the editor we have just verified.
+                    rememberTyping(.init(bundle: prior.choices, expires: .distantFuture, draft: nil,
+                                         epoch: memoryClearEpoch), for: snapshot)
                     display(prior.choices, for: snapshot, hash: normalizedFingerprint, local: true)
                     return
                 }
@@ -1246,7 +1313,6 @@ import Foundation
 
             try Task.checkCancellation()
             let now = clock()
-            let baseHash = history.textFingerprint
             let cacheKey = bundleCacheKey(for: snapshot, transcriptFingerprint: normalizedFingerprint)
             if requireInlineTarget && needsLocalRetry(snapshot, hash: normalizedFingerprint, force: force, now: now) {
                 if awaitingDebounce { awaitingDebounce = false }
@@ -1261,24 +1327,24 @@ import Foundation
                 awaitingDebounce = false
                 hash = normalizedFingerprint
             } else {
-                if let draft = snapshot.draft, let replies = typingReplies(for: snapshot) {
-                    let predictions = DraftCompletion.continuations(replies, after: draft)
+                if let replies = typingReplies(for: snapshot) {
+                    let predictions = replies.continuations
                     if !predictions.suggestions.isEmpty {
-                        display(predictions, for: snapshot, hash: normalizedFingerprint, local: true)
+                        display(predictions, for: snapshot, hash: normalizedFingerprint, local: true,
+                                reusedFrom: typingCandidates?.entry.epoch)
                         return
                     }
                 }
                 if let cached = cachedBundles[cacheKey], cached.expires > now,
-                   cached.draftFocus == (snapshot.draft == nil ? nil : snapshot.focusToken) {
-                    if config.conversation.continueWhileTyping {
-                        let response = snapshot.draft.map { prefix in
-                            SuggestionBundle(suggestions: cached.bundle.suggestions.map {
-                                ReplySuggestion(text: prefix + $0.text, tone: $0.tone)
-                            })
-                        } ?? cached.bundle
-                        typingCandidates = (snapshot.focusToken, baseHash, response, min(cached.expires, now.addingTimeInterval(30)))
-                    }
-                    display(cached.bundle, for: snapshot, hash: normalizedFingerprint, local: true)
+                   cached.draft?.focus == (snapshot.draft == nil ? nil : snapshot.focusToken) {
+                    rememberTyping(cached, for: snapshot)
+                    display(cached.bundle, for: snapshot, hash: normalizedFingerprint, local: true,
+                            reusedFrom: cached.draft == nil ? nil : cached.epoch)
+                    return
+                }
+                if let draft = snapshot.draft, let result = earlierEnding(for: snapshot, draft: draft, now: now) {
+                    display(result.replies.continuations, for: snapshot, hash: normalizedFingerprint, local: true,
+                            reusedFrom: result.epoch)
                     return
                 }
                 // Someone may have started typing while the host was settling.
@@ -1294,9 +1360,8 @@ import Foundation
                 if let lookup, let ready = prepared.ready(for: lookup) {
                     let suggestions = snapshot.draft.map { DraftCompletion.continuations(ready.replies, after: $0) } ?? ready.replies
                     if !suggestions.suggestions.isEmpty {
-                        if config.conversation.continueWhileTyping {
-                            typingCandidates = (snapshot.focusToken, baseHash, ready.replies, min(ready.expires, now.addingTimeInterval(30)))
-                        }
+                        rememberTyping(.init(bundle: ready.replies, expires: ready.expires, draft: nil,
+                                             epoch: memoryClearEpoch), for: snapshot)
                         preparedReplyCount += 1
                         display(suggestions, for: snapshot, hash: normalizedFingerprint, local: true)
                         return
@@ -1305,9 +1370,6 @@ import Foundation
                 if cacheKey != failedRefresh,
                    let response = InstantSuggestions.suggest(in: history, draft: snapshot.draft, config: config) {
                     let bundle = snapshot.draft.map { DraftCompletion.continuations(response, after: $0) } ?? response
-                    if config.conversation.continueWhileTyping {
-                        typingCandidates = (snapshot.focusToken, baseHash, response, now.addingTimeInterval(30))
-                    }
                     storeCachedBundle(bundle, for: cacheKey, snapshot: snapshot)
                     display(bundle, for: snapshot, hash: normalizedFingerprint, local: true)
                     return
@@ -1574,14 +1636,13 @@ import Foundation
                 // request finished without ever leaving the foreground.
                 if let ticket {
                     prepared.store(bundle, for: ticket)
+                    rememberTyping(.init(bundle: .init(suggestions: bundle.suggestions), expires: ticket.expires,
+                                         draft: nil, epoch: memoryClearEpoch),
+                                   for: snapshot)
                     if resumed != nil { preparedReplyCount += 1 }
                 } else {
                     storeCachedBundle(bundle, for: cacheKey, snapshot: snapshot)
                 }
-            }
-            if config.conversation.continueWhileTyping && mode == .ambientGhost {
-                let expires = min(ticket?.expires ?? .distantFuture, clock().addingTimeInterval(30))
-                typingCandidates = (snapshot.focusToken, baseHash, .init(suggestions: response.suggestions), expires)
             }
             RuntimeDiagnostics.record("Coordinator", "Suggestions received")
             display(bundle, for: snapshot, hash: normalizedFingerprint, local: false)
@@ -1799,6 +1860,7 @@ import Foundation
     private func showTemporaryReply(_ choices: [ReplySuggestion], fingerprint: String, generation: UInt64) {
         markDisplayed(choices.first)
         currentBundle = SuggestionBundle(suggestions: choices)
+        reusedDraftEpoch = nil
         bundleTranscriptFingerprint = fingerprint
         bundleGenerationID = generation
         if selectedSuggestionIndex != 0 { selectedSuggestionIndex = 0 }
@@ -2048,9 +2110,23 @@ import Foundation
         sendOrigin: SendOrigin? = nil,
         via edit: (any TextInserting)? = nil
     ) async -> KeyboardStateMachine.KeyAction {
-        if let expectedDetailsSession, expectedDetailsSession != detailsSession { return .passThrough }
+        if let session = expectedDetailsSession, session != detailsSession {
+            // The host can report the next edit before a passed-through Escape
+            // arrives. Retire only endings available at key-down, including
+            // one already restored by that edit. Leave newer work alone.
+            if event == .escape, !session.isOpen, !isDetailsOpen, session.revision == detailsRevision,
+               let focus = session.focus, focus == activeSnapshot?.focusToken {
+                clearDraftReplies(through: session.epoch)
+                if let reusedDraftEpoch, reusedDraftEpoch <= session.epoch {
+                    revokeCurrentBundle()
+                    updateStatus()
+                }
+            }
+            return .passThrough
+        }
         if let sendOrigin, sendOrigin.focus != activeSnapshot?.focusToken ||
             (sendOrigin.incoming != nil && sendOrigin.incoming != history.incomingID) { return .passThrough }
+        if event == .escape { clearDraftReplies() }
         if event == .returnOrEnter, let field = activeSnapshot, field.hasKeyboardFocus, !field.isEmpty || sendOrigin != nil {
             let confirmed = field.isEmpty && history.incomingID != nil
             let confirmBy = confirmed ? nil : clock().addingTimeInterval(3)
@@ -2067,7 +2143,7 @@ import Foundation
                 }
             }
             pendingSend = confirmBy.map { (history.incomingID, $0) }
-            typingCandidates = nil
+            clearDraftReplies()
         }
         var verifiedTab = false
         if case .tab = event, let expectedToken {
@@ -2150,7 +2226,6 @@ import Foundation
                     prepared.observe(chat: conversationID(for: field), revision: nil)
                     dismissedFingerprint = bundleTranscriptFingerprint ?? fingerprint(field)
                 }
-                typingCandidates = nil
             }
             dismiss()
         case .passThrough:

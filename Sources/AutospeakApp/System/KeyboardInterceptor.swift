@@ -185,7 +185,11 @@ final class TapState: Sendable {
     // Both must still identify the editor that received this key.
     let coordinator = locked.withLock { $0.focusToken == focus ? $0.coordinator : nil }
     guard coordinator?.activeSnapshot?.focusToken == focus else { return }
-    if let session = delivery.expectedDetailsSession, coordinator?.detailsSession != session { return }
+    if let session = delivery.expectedDetailsSession, coordinator?.detailsSession != session {
+      // Only the coordinator can tell whether a following edit reused a
+      // draft ending that Escape dismissed in this same field.
+      guard delivery.event == .escape, !session.isOpen, coordinator?.isDetailsOpen == false else { return }
+    }
     await deliver(delivery)
   }
 
@@ -466,6 +470,10 @@ func processKeyboardEvent(
         snap.tokens = []
       case .consumeAndToggleDetails, .consumeAndRefresh: break
       case .dismissGhostAndPassThrough, .passThrough:
+        // Escape can retire earlier draft endings even if the most recent
+        // edit produced no visible reply. It still belongs to the editor.
+        if input == .escape, action == .passThrough, !hadActiveWork,
+           snap.machine.isAllowedContext, snap.draftOrigin != nil { return decision }
         // Observe a possible send even when draft completions are disabled.
         // Return still goes straight through to the host application.
         guard action == .dismissGhostAndPassThrough || hadActiveWork || sendOrigin != nil else { return nil }

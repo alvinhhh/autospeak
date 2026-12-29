@@ -410,6 +410,7 @@ import Darwin
         var total = DraftQualityCounts()
         var requests = 0, setupRequests = 0, draftRequests = 0
         var errors = 0, attributionFailures = 0, quietAfterSendFailures = 0, tokenFailures = 0
+        var corrections = [Double](), recovered = 0, typoRequests = 0, correctionRequests = 0
         for client in [SupportedChatApp.discord, .messages, .instagram] {
             for sample in samples {
                 let focus = UUID()
@@ -448,6 +449,28 @@ import Darwin
                 counts.record(sample, suffix: suffix, milliseconds: ms)
                 groups[sample.kind] = counts
                 total.record(sample, suffix: suffix, milliseconds: ms)
+                // Pause on a mistyped letter long enough for inference, then
+                // correct it. Only the original ending should still match.
+                if sample.kind == .partialWord, let suffix, suffix.hasPrefix("dar"), let token {
+                    let beforeTypo = coordinator.localModelRequestCount
+                    await coordinator.handleFocusUpdate(field(focus, app: client, draft: sample.draft + "f"))
+                    await coordinator.pollCaptureIfNeeded()
+                    if coordinator.lastErrorMessage != nil { errors += 1 }
+                    let beforeCorrection = coordinator.localModelRequestCount
+                    typoRequests += beforeCorrection - beforeTypo
+                    let corrected = field(focus, app: client, draft: sample.draft + "d")
+                    let correctionStart = DispatchTime.now().uptimeNanoseconds
+                    await coordinator.handleFocusUpdate(corrected)
+                    if coordinator.activeDisplayedToken != nil { tokenFailures += 1 }
+                    await coordinator.pollCaptureIfNeeded()
+                    corrections.append(Double(DispatchTime.now().uptimeNanoseconds - correctionStart) / 1e6)
+                    correctionRequests += coordinator.localModelRequestCount - beforeCorrection
+                    if coordinator.lastErrorMessage != nil { errors += 1 }
+                    if let result = coordinator.activeDisplayedToken, result.focusToken == focus,
+                       result != token, result.text == coordinator.activeGhostText,
+                       result.text.utf8.elementsEqual(suffix.dropFirst().utf8) { recovered += 1 }
+                    await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
+                }
             }
         }
         for kind in DraftQualityKind.allCases {
@@ -471,9 +494,20 @@ import Darwin
         if let bytes = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]) {
             print(String(decoding: bytes, as: UTF8.self))
         }
+        let correctionStats: [String: Any] = [
+            "scenario": "local/quality/correction", "attempts": corrections.count,
+            "onDeviceRequests": typoRequests + correctionRequests,
+            "recovered": recovered, "typoRequests": typoRequests, "correctionRequests": correctionRequests,
+            "medianMs": percentile(corrections, 50), "p95Ms": percentile(corrections, 95)
+        ]
+        if let bytes = try? JSONSerialization.data(withJSONObject: correctionStats, options: [.sortedKeys]) {
+            print(String(decoding: bytes, as: UTF8.self))
+        }
         // Allow varied wording, but a silent editor cannot pass the benchmark.
         if CommandLine.arguments.contains("--check"),
            total.completions < 6 || total.structuralMistakes > 0 ||
+            corrections.isEmpty || recovered != corrections.count || typoRequests != corrections.count ||
+            correctionRequests != 0 ||
             DraftQualityKind.allCases.contains(where: { groups[$0, default: .init()].completions == 0 }) {
             return false
         }

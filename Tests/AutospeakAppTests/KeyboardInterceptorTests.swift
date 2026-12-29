@@ -521,6 +521,45 @@ final class KeyboardInterceptorTests: XCTestCase {
     XCTAssertEqual(second.activeSnapshot?.focusToken, b.focusToken)
   }
 
+  @MainActor func testIdleEscapeReachesTheDraftAndPassesThrough() async throws {
+    let focus = UUID()
+    func field(_ draft: String) -> FocusedComposerSnapshot {
+      .init(focusToken: focus, bundleIdentifier: "com.hnc.Discord", appName: "Discord", windowTitle: "Chat",
+            windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650),
+            inputFrameAX: CGRect(x: 100, y: 400, width: 620, height: 40),
+            caretFrameAX: nil, axRole: "AXTextArea", isSecureField: false, isEmpty: false,
+            draft: draft, placeholderValue: "Message", processID: 47)
+    }
+    let editor = TestComposer()
+    let c = AutospeakCoordinator(backend: MockSuggestionBackend(), capturer: editor, inserter: editor)
+    c.config.conversation.continueWhileTyping = true
+    for nextEdit in [false, true] {
+      let initial = field("maybe a movue")
+      await c.handleFocusUpdate(initial)
+      let session = c.detailsSession
+      let key = XCTestExpectation(description: "Dismiss cached draft endings")
+      key.assertForOverFulfill = true
+      let state = TapState { delivery in
+        XCTAssertEqual(delivery.event, .escape)
+        XCTAssertEqual(delivery.expectedDetailsSession, session)
+        XCTAssertNil(delivery.sendOrigin)
+        key.fulfill()
+      }
+      state.updateFixture(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+                          activeWorkspacePID: 47, frontmostBundle: initial.bundleIdentifier)
+      // The editor can advance before the tap's next render.
+      if nextEdit {
+        await c.handleFocusUpdate(field("maybe a movie"))
+        XCTAssertNotEqual(c.detailsSession, session)
+      }
+      XCTAssertEqual(try Self.key(state, 53), 53)
+      XCTAssertEqual(try Self.key(state, 53, .keyUp), 53)
+      let result = await XCTWaiter.fulfillment(of: [key], timeout: 1)
+      XCTAssertEqual(result, .completed)
+    }
+    XCTAssertTrue(editor.inserts.isEmpty)
+  }
+
   @MainActor func testReturnObservesOnlyTheActiveDraftAndAlwaysPassesThrough() async throws {
     let field = FocusedComposerSnapshot(
       bundleIdentifier: "com.hnc.Discord", appName: "Discord", windowTitle: "Chat",
