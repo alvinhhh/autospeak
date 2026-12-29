@@ -2,6 +2,15 @@
 # Replay fictional conversations. Only --codex enables real account usage.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ " $* " == *" --history "* ]]; then
+  for arg in "$@"; do
+    case "$arg" in
+      --history|--check|--soak) ;;
+      --codex) printf '%s\n' '--history supports offline replay only' >&2; exit 2 ;;
+      *) printf 'Usage: %s --history [--check] [--soak]\n' "$0" >&2; exit 2 ;;
+    esac
+  done
+fi
 if [[ "$*" == "--idle" ]]; then
   exec swift Benchmarks/Idle.swift "$(pgrep -x AutospeakApp || true)"
 fi
@@ -64,11 +73,13 @@ fi
 swiftc -O "${core[@]}" Benchmarks/Replay.swift -o "$scratch/replay"
 "$scratch/replay" "$@"
 if [[ " $* " == *" --check "* && " $* " != *" --mixed "* && " $* " != *" --render "* && " $* " != *" --novel "* && " $* " != *" --burst "* &&
-      " $* " != *" --editor "* ]]; then
+      " $* " != *" --editor "* && " $* " != *" --history "* ]]; then
   if [[ " $* " == *" --soak "* ]]; then
     "$scratch/replay" --editor --check --soak
+    "$scratch/replay" --history --check --soak
   else
     "$scratch/replay" --editor --check
+    "$scratch/replay" --history --check
   fi
   "$scratch/replay" --burst --check
   "$scratch/replay" --mixed --check

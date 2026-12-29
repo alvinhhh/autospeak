@@ -44,6 +44,7 @@ private struct Counts {
     let verified: Bool
     let patch: CGImage
     var onVerify: @Sendable () -> Void = {}
+    var onRequest: ((SuggestionRequest, String) throws -> Void)?
 
     init(count: Int, verified: Bool, model: CodexBackend?) {
         self.verified = verified
@@ -94,8 +95,10 @@ private struct Counts {
     }
 
     func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
+        let prompt = PromptSanitizer.buildPrompt(for: request, customStylePrompt: "")
+        try onRequest?(request, prompt)
         calls += 1
-        promptBytes += PromptSanitizer.buildPrompt(for: request, customStylePrompt: "").utf8.count
+        promptBytes += prompt.utf8.count
         if let backend {
             let result = try await backend.generateSuggestions(for: request)
             replies += result.suggestions.count
@@ -107,6 +110,136 @@ private struct Counts {
 }
 
 @main private struct Benchmark {
+    @MainActor private static func measureHistory(check: Bool, soak: Bool) async throws {
+        let rowBytes = 8_192, edits = 6
+        let codes = (0..<512).map { String(610_000 + $0) }
+        let editedCodes = (0..<edits).map { String(710_000 + $0) }
+        let email = "history-private@example.invalid"
+        let unit = "fictional   telescope\tplans "
+        let padding = String(repeating: unit, count: rowBytes / unit.utf8.count + 1)
+        func longRow(_ prefix: String, _ suffix: String) -> String {
+            prefix + String(padding.prefix(rowBytes - prefix.utf8.count - suffix.utf8.count - 1)) + suffix + "\u{1}"
+        }
+        func require(_ condition: Bool, _ detail: String) throws {
+            if !condition { throw NSError(domain: "history regression, \(detail)", code: 14) }
+        }
+        let data = Replay(count: 2, verified: false, model: nil)
+        func row(_ index: Int, _ text: String, _ author: ChatMessage.Author) -> ChatMessage {
+            ChatMessage(text, author: author, sentAt: data.anchor.addingTimeInterval(Double(index - 512)),
+                        id: "history-row-\(index)", visible: index >= 506)
+        }
+        data.rows = (0..<508).map { index in
+            let mine = index.isMultiple(of: 3)
+            return row(index, longRow(mine ? "own-post-only \(index) " : "incoming row \(index) ",
+                                      " login code: \(codes[index])"),
+                       mine ? .me : .participant("Synthetic Incoming \(index % 3)"))
+        }
+        var target = "How would you compare the telescope routes?"
+        data.rows += [
+            row(508, longRow("incoming label ", " login   \tcode:"), .participant("Synthetic Incoming 1")),
+            row(509, "  \(codes[509])\t\u{1}", .participant("Synthetic Incoming 1")),
+            row(510, "own-post-only recent note   \t\u{1}", .me),
+            row(511, "How   would\tyou compare the telescope routes?\u{1}", .participant("Synthetic Incoming 2"))
+        ]
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.contextCharacters = 500
+        let c = AutospeakCoordinator(config: config, backend: data, capturer: data, inserter: data)
+        defer { c.clearMemory() }
+        var inspected = 0, maxContext = 0
+        var requestFailure: Error?
+        data.onRequest = { request, prompt in
+            do {
+                // Delimiter UUIDs can coincidentally contain a synthetic six-digit code.
+                let payload = prompt.split(separator: "\n").filter { !$0.hasPrefix("<") }.joined(separator: "\n")
+                try require(request.contextCharacterLimit == 500 && request.ocrTranscript.count <= 500,
+                            "overbudget context")
+                try require(request.hasSpeakerLabels && request.screenshotPNGData == nil && request.draftPrefix == nil,
+                            "unexpected request shape")
+                try require(request.ocrTranscript.hasSuffix(target) && prompt.contains(target), "wrong reply target")
+                try require(request.ocrTranscript.contains("[REDACTED]"), "missing redaction")
+                if inspected == 0 {
+                    try require(request.ocrTranscript.contains("[Speaker 2] [REDACTED]"), "missing split-row redaction")
+                } else {
+                    try require(request.ocrTranscript.count == 500, "long target did not fill context budget")
+                }
+                for forbidden in codes + editedCodes + [email, "own-post-only", "Synthetic Incoming", "history-row-"] {
+                    try require(!request.ocrTranscript.contains(forbidden) && !payload.contains(forbidden),
+                                "private text, sender metadata or own post reached backend")
+                }
+                try require(!request.ocrTranscript.contains("  ") && !request.ocrTranscript.contains("\t") &&
+                            !request.ocrTranscript.contains("\u{1}"), "unsanitized context")
+                inspected += 1
+                maxContext = max(maxContext, request.ocrTranscript.count)
+            } catch {
+                requestFailure = error
+                throw error
+            }
+        }
+        func sample(_ name: String, times: Int, calls: Int, reads: Int, patches: Int,
+                    _ action: (Int) async throws -> Void) async throws {
+            let before = Counts(), priorCalls = data.calls, priorReads = data.reads, priorPatches = data.patches
+            let bytes = data.promptBytes, priorInspected = inspected
+            var latencies = [Double]()
+            latencies.reserveCapacity(times)
+            for index in 0..<times {
+                let start = DispatchTime.now().uptimeNanoseconds
+                try await action(index)
+                latencies.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+                if let requestFailure { throw requestFailure }
+                try require(c.activeDisplayedToken != nil, "missing displayed reply")
+            }
+            let after = Counts()
+            latencies.sort()
+            let stats: [String: Any] = [
+                "scenario": "history/" + name, "n": times, "rows": data.rows.count,
+                "sourceBytes": data.rows.reduce(0) { $0 + $1.text.utf8.count },
+                "rowBytes": rowBytes, "contextLimit": 500, "maxContextCharacters": maxContext,
+                "requests": data.calls - priorCalls, "inspectedRequests": inspected - priorInspected,
+                "reads": data.reads - priorReads, "patches": data.patches - priorPatches,
+                "promptBytes": data.promptBytes - bytes, "cpuMS": after.cpu - before.cpu,
+                "childCPUMS": after.childCPU - before.childCPU,
+                "ms50": latencies[(times - 1) / 2], "ms95": latencies[Int(ceil(Double(times) * 0.95)) - 1],
+                "msMean": latencies.reduce(0, +) / Double(times),
+                "memBytes": after.footprint, "peakBytes": after.peak,
+                "writes": after.logicalWrites - before.logicalWrites, "wakeups": after.wakeups - before.wakeups
+            ]
+            print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+            fflush(stdout)
+            if check {
+                try require(data.calls - priorCalls == calls && inspected - priorInspected == calls, "wrong backend call count")
+                try require(data.reads - priorReads == reads && data.patches - priorPatches == patches, "wrong capture count")
+                if calls == 0 { try require(data.promptBytes == bytes, "prompt traffic for unchanged history") }
+            }
+        }
+        let id = UUID(), polls = 20 * (soak ? 50 : 1)
+        try await sample("open", times: 1, calls: 1, reads: 1, patches: 1) { _ in
+            await c.handleFocusUpdate(snapshot(id))
+            await c.pollCaptureIfNeeded()
+        }
+        guard let original = c.activeDisplayedToken else { throw NSError(domain: "history has no reply", code: 14) }
+        try await sample("unchanged", times: polls, calls: 0, reads: polls, patches: 0) { _ in
+            await c.pollCaptureIfNeeded()
+            try require(c.activeDisplayedToken == original, "unchanged history replaced the reply")
+        }
+        try await sample("edit", times: edits, calls: edits, reads: edits * 2, patches: 0) { index in
+            target = "How would you revise the telescope schedule for revision \(index)?"
+            data.rows[511] = row(511, longRow("incoming edited row ", " contact \(email) login code: \(editedCodes[index]) \(target)"),
+                                 .participant("Synthetic Incoming 2"))
+            let previous = c.activeDisplayedToken
+            await c.pollCaptureIfNeeded()
+            try require(c.activeDisplayedToken != previous, "edited target reused a stale reply")
+        }
+        guard let edited = c.activeDisplayedToken else { throw NSError(domain: "history lost edited reply", code: 14) }
+        try await sample("edited-unchanged", times: polls, calls: 0, reads: polls, patches: 0) { _ in
+            await c.pollCaptureIfNeeded()
+            try require(c.activeDisplayedToken == edited, "unchanged edited history replaced the reply")
+        }
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: original)
+        try require(data.inputs.isEmpty, "accepted an obsolete reply")
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: edited)
+        try require(data.inputs == [edited.text], "incorrect insertion")
+    }
+
     static func measureRendering(check: Bool) throws {
         let engine = PlaceholderMaskEngine()
         let displays = [DisplayDescriptor(id: 1, appKitFrame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
@@ -296,9 +429,9 @@ private struct Counts {
 
     @MainActor static func run() async throws {
         let args = CommandLine.arguments.dropFirst()
-        let known: Set<String> = ["--codex", "--novel", "--focused", "--mixed", "--check", "--soak", "--render", "--burst", "--editor"]
+        let known: Set<String> = ["--codex", "--novel", "--focused", "--mixed", "--check", "--soak", "--render", "--burst", "--editor", "--history"]
         guard args.allSatisfy(known.contains),
-              args.filter({ ["--novel", "--mixed", "--render", "--burst", "--editor"].contains($0) }).count <= 1 else {
+              args.filter({ ["--novel", "--mixed", "--render", "--burst", "--editor", "--history"].contains($0) }).count <= 1 else {
             throw NSError(domain: "Choose one workload and use only supported flags", code: 10)
         }
         let live = args.contains("--codex")
@@ -308,8 +441,13 @@ private struct Counts {
         let burst = args.contains("--burst")
         let check = args.contains("--check")
         let soak = args.contains("--soak")
-        guard !live || !(check || soak || burst || mixedOnly || args.contains("--render") || args.contains("--editor")) else {
+        guard !live || !(check || soak || burst || mixedOnly || args.contains("--render") || args.contains("--editor") || args.contains("--history")) else {
             throw NSError(domain: "Only the default and novel replays support live requests", code: 5)
+        }
+        if args.contains("--history") {
+            guard !focused else { throw NSError(domain: "--focused is for the default replay", code: 10) }
+            try await measureHistory(check: check, soak: soak)
+            return
         }
         if args.contains("--render") {
             try measureRendering(check: check)

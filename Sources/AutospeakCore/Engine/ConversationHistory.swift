@@ -170,13 +170,14 @@ struct ConversationHistory {
     private struct Row {
         let key: String
         let hasStableID: Bool
-        let text: String
-        let concealedBody: SHA256.Digest?
+        var text: String
+        var concealedBody: SHA256.Digest?
         let author: ChatMessage.Author
         let sentAt: Date?
         let media: ChatMessage.Media?
         let masks: Set<SplitMask>
         var firstSeen: Date
+        var exceedsStyleBudget = false
 
         var alignmentKey: AlignmentKey {
             hasStableID ? .stable(key) : .anonymous(key, media)
@@ -194,10 +195,36 @@ struct ConversationHistory {
             !hasStableID || author == previous.author ||
                 (media == previous.media && bodyDigest == previous.bodyDigest)
         }
+
+        // Only dated rows strictly before the next overlap can be carried
+        // forward. Other rows still need alignment, age and split masks.
+        // A settings change clears the history before using a different limit.
+        mutating func compact(canCarry: Bool, limit: Int) {
+            guard !text.isEmpty else { return }
+            let tail: String.Index?
+            if canCarry {
+                guard text.utf8.count > limit,
+                      let start = text.index(text.endIndex, offsetBy: -(limit + 1), limitedBy: text.startIndex)
+                else { return }
+                tail = start
+            } else {
+                tail = nil
+            }
+            if hasStableID, concealedBody == nil { concealedBody = bodyDigest }
+            if let tail, author.isIncoming {
+                // Keep one extra character so the suffix can never become
+                // a complete turn when an overlapping message is shortened.
+                text = String(text[tail...])
+            } else {
+                exceedsStyleBudget = canCarry && author == .me
+                text = ""
+            }
+        }
     }
 
     static let rowLimit = 512
     private var rows: [Row] = []
+    var retainedRowTextBytes: Int { rows.reduce(0) { $0 + $1.text.utf8.count } }
     private var identity: String?
     private var lastScreenText: (hash: String, firstSeen: Date)?
     private var verifiedInterval: ClosedRange<Date>?
@@ -228,6 +255,10 @@ struct ConversationHistory {
 
     // Length-prefix every field. A chat message can contain any separator.
     private static func digest(_ page: ConversationPage) -> SHA256.Digest {
+        // Batch small fields but don't allocate another whole transcript for
+        // a page of long messages. Keep the exact same bytes and boundaries.
+        let blockSize = 64 * 1024
+        var hash = SHA256()
         var data: [UInt8] = []
         data.reserveCapacity(min(rowLimit, page.messages.count) * 96)
         @inline(__always) func number(_ value: UInt64) {
@@ -237,7 +268,15 @@ struct ConversationHistory {
             var value = value
             value.withUTF8 { bytes in
                 number(UInt64(bytes.count))
-                data.append(contentsOf: bytes)
+                if data.count + bytes.count >= blockSize {
+                    hash.update(data: data)
+                    data.removeAll(keepingCapacity: true)
+                }
+                if bytes.count >= blockSize {
+                    hash.update(bufferPointer: UnsafeRawBufferPointer(bytes))
+                } else {
+                    data.append(contentsOf: bytes)
+                }
             }
         }
         data.append(page.reachedReadLimit ? 1 : 0)
@@ -254,7 +293,8 @@ struct ConversationHistory {
             if let id = row.id { data.append(1); append(id) } else { data.append(0) }
             append(row.text)
         }
-        return SHA256.hash(data: data)
+        hash.update(data: data)
+        return hash.finalize()
     }
 
     func canReusePage(at date: Date) -> Bool {
@@ -262,11 +302,11 @@ struct ConversationHistory {
     }
 
     private static func uniquePositions(in page: [Row]) -> [AlignmentKey: Int] {
-        var positions: [AlignmentKey: Int] = [:]
-        var seen: Set<AlignmentKey> = []
+        var positions = Dictionary<AlignmentKey, Int>(minimumCapacity: page.count)
         for index in page.indices {
             let key = page[index].alignmentKey
-            positions[key] = seen.insert(key).inserted ? index : nil
+            // Keep duplicates marked even on the third occurrence.
+            if positions.updateValue(index, forKey: key) != nil { positions[key] = -1 }
         }
         return positions
     }
@@ -312,7 +352,7 @@ struct ConversationHistory {
         let previous = Self.uniquePositions(in: rows)
         let current = Self.uniquePositions(in: page)
         for (key, index) in current where index >= length {
-            if let old = previous[key], page[index].continuesObservation(of: rows[old]) {
+            if let old = previous[key], old >= 0, page[index].continuesObservation(of: rows[old]) {
                 page[index].firstSeen = rows[old].firstSeen
             }
         }
@@ -455,13 +495,28 @@ struct ConversationHistory {
                                   sentAt: message.sentAt, media: message.media, masks: masks, firstSeen: now))
         }
         let prefix = onlyVisible ? [] : reconcile(&incoming, cutoff: cutoff)
-        rows = prefix.isEmpty ? incoming : Array((prefix + incoming).suffix(Self.rowLimit))
-        let clear = sensitive.isEmpty && !rows.contains(where: { !$0.masks.isEmpty }) &&
+        var limited = page.reachedReadLimit || prefix.count + incoming.count > Self.rowLimit || page.messages.count > Self.rowLimit
+        if !prefix.isEmpty { incoming = Array((prefix + incoming).suffix(Self.rowLimit)) }
+        let clear = sensitive.isEmpty && !incoming.contains(where: { !$0.masks.isEmpty }) &&
             !page.reachedReadLimit && page.messages.count <= Self.rowLimit
         permitsDetailsImage = onlyVisible && clear
         checkedPage = clear && pageRows.last(where: withinWindow)?.author.isIncoming == true
             ? CheckedPage(digest: digest) : nil
-        let eligible = rows.filter { !$0.text.isEmpty && (onlyVisible || ($0.sentAt ?? $0.firstSeen) >= cutoff) }
+        let eligible = incoming.filter {
+            (!$0.text.isEmpty || $0.exceedsStyleBudget) && (onlyVisible || ($0.sentAt ?? $0.firstSeen) >= cutoff)
+        }
+        if onlyVisible {
+            // No alignment is performed in this mode. Only split masks
+            // have a use beyond the current page.
+            incoming.removeAll { $0.masks.isEmpty }
+            for index in incoming.indices { incoming[index].text = "" }
+        } else {
+            for index in incoming.indices {
+                let carry = index < incoming.count - 1 && incoming[index].sentAt != nil
+                incoming[index].compact(canCarry: carry, limit: limit)
+            }
+        }
+        rows = incoming
         var participants: [String: Int] = [:]
         var parts: [String] = []
         var kept: [Turn] = []
@@ -469,7 +524,6 @@ struct ConversationHistory {
         var sampleBudget = limit
         var left = limit
         var targetKey: String?
-        var limited = page.reachedReadLimit || page.messages.count > Self.rowLimit || prefix.count + incoming.count > Self.rowLimit
         var hasUndated = false
         for row in eligible.reversed() {
             let speaker: String
@@ -477,6 +531,7 @@ struct ConversationHistory {
             case .me:
                 // Keep style samples local. An outgoing post, even a very
                 // long one, must never push the reply target out of the chat.
+                if row.exceedsStyleBudget { sampleBudget = -1; continue }
                 if settings.matchMyStyle, sampleBudget >= row.text.count, samples.count < 60 {
                     samples.append(Turn(text: row.text, author: .me))
                 }

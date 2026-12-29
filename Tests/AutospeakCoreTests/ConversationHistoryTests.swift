@@ -227,6 +227,14 @@ final class ConversationHistoryTests: XCTestCase {
         XCTAssertFalse(result.text.contains("login code"))
         XCTAssertEqual(result.summary.messageCount, ConversationHistory.rowLimit)
         XCTAssertTrue(result.summary.limited)
+        XCTAssertEqual(history.retainedRowTextBytes, 0)
+        // After dropping the label, the stored split mask must still protect
+        // the value even though no undated body survives in the alignment rows.
+        let rest = ConversationPage(messages: Array(rows.dropFirst()))
+        let next = history.read(.init(transcript: "", page: rest), identity: "chat", now: now, settings: .init())
+        XCTAssertEqual(next.text, result.text)
+        XCTAssertNil(history.checkedPage)
+        XCTAssertEqual(history.retainedRowTextBytes, 0)
     }
 
     func testIncompletePagesDoNotCertifyAbsenceOfSensitiveText() {

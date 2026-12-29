@@ -30,6 +30,28 @@ public struct PromptSanitizer: Sendable {
             }
             if unchanged { return value }
         }
+        // ASCII can be folded without scalar properties or grapheme splitting.
+        var ascii: [UInt8] = []
+        ascii.reserveCapacity(value.utf8.count)
+        var pendingSpace = false
+        var isASCII = true
+        for byte in value.utf8 {
+            guard byte < 128 else {
+                isASCII = false
+                break
+            }
+            if byte == 32 || (9...13).contains(byte) {
+                pendingSpace = !ascii.isEmpty
+            } else if byte > 32 && byte < 127 {
+                if pendingSpace {
+                    ascii.append(32)
+                    pendingSpace = false
+                }
+                ascii.append(byte)
+            }
+        }
+        if isASCII { return String(decoding: ascii, as: UTF8.self) }
+
         var out = ""
         out.reserveCapacity(value.count)
         for scalar in value.unicodeScalars {
