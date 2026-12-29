@@ -27,7 +27,10 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
   // weak reference binds the metrics to exactly that patch without retaining it.
   private weak var placeholderPatch: CGImage?
   private var placeholderPlan: GhostOverlayRenderPlan?
-  private var shown: (plan: GhostOverlayRenderPlan, text: String, result: GhostRenderResult, glass: CGImage?)?
+  private var shown: (input: PlaceholderMaskEngine.OverlayInput, text: String, result: GhostRenderResult, glass: CGImage?)?
+  private(set) var renderAttempts = 0
+  private(set) var imageReplacements = 0
+  private(set) var frameRepairs = 0
 
   init() {
     panel.isOpaque = false
@@ -60,28 +63,45 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
     // A fresh capture may differ only in the blinking caret. For a solid
     // mask or a draft the plan completely specifies the output pixels.
     let usesGlass = plan.strategy == .verticalGradientClone && !plan.maskRectLocal.isEmpty
-    let same = isPresented && shown?.plan == plan && shown?.text == text
+    let same = isPresented && shown?.input.plan == plan && shown?.text == text
     if same, let shown, !usesGlass || reference != nil {
+      repairFrame(plan.overlayFrameAppKit, display: true)
       return shown.result
     }
-    guard let rendered = try? engine.renderOverlayImageDetailed(
-      plan: plan, ghostText: text, composerPatchImage: patch), rendered.didDrawText
+    guard let input = try? engine.prepareOverlay(plan: plan, composerPatchImage: patch) else { return failedRender() }
+    if same, let shown, shown.input == input {
+      repairFrame(plan.overlayFrameAppKit, display: true)
+      return shown.result
+    }
+    renderAttempts += 1
+    guard let rendered = try? engine.renderOverlayImageDetailed(input, ghostText: text), rendered.didDrawText
     else { return failedRender() }
-    // Glass uses actual background rows. Only skip a replacement if those
-    // rows also produced the same bitmap, including any alpha differences.
+    // Changed rows can still produce identical pixels beneath the text.
+    // Keep the full byte comparison as a fallback before replacing the image.
     if same, let shown, let previous = shown.glass?.dataProvider?.data,
        let current = rendered.image.dataProvider?.data, CFEqual(previous, current) {
+      self.shown = (input, text, shown.result, shown.glass)
+      repairFrame(plan.overlayFrameAppKit, display: true)
       return shown.result
     }
     let image = NSImage(cgImage: rendered.image, size: plan.overlayFrameAppKit.size)
-    if panel.frame != plan.overlayFrameAppKit { panel.setFrame(plan.overlayFrameAppKit, display: false) }
+    repairFrame(plan.overlayFrameAppKit)
+    imageReplacements += 1
     view.image = image
     panel.displayIfNeeded()
     if !panel.isVisible { panel.orderFrontRegardless() }
     RuntimeDiagnostics.record("Overlay", "Inline text displayed")
     let result = GhostRenderResult.rendered(wasTruncated: rendered.wasTruncated)
-    shown = (plan, text, result, usesGlass ? rendered.image : nil)
+    shown = (input, text, result, usesGlass ? rendered.image : nil)
     return result
+  }
+
+  private func repairFrame(_ frame: CGRect, display: Bool = false) {
+    if panel.frame != frame {
+      panel.setFrame(frame, display: false)
+      if display { panel.displayIfNeeded() }
+      frameRepairs += 1
+    }
   }
 
   private func failedRender() -> GhostRenderResult {

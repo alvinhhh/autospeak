@@ -335,6 +335,26 @@ public struct PlaceholderMaskEngine: Sendable {
         ghostText: String,
         composerPatchImage: CGImage? = nil
     ) throws -> RenderedGhostOverlay {
+        let input = try prepareOverlay(plan: plan, composerPatchImage: composerPatchImage)
+        return try renderOverlayImageDetailed(input, ghostText: ghostText)
+    }
+
+    /// Validated geometry and just the background colors that can affect the mask.
+    /// Comparing these inputs avoids drawing a second bitmap for a blinking caret.
+    public struct OverlayInput: Equatable, Sendable {
+        public let plan: GhostOverlayRenderPlan
+        fileprivate let width: Int
+        fileprivate let height: Int
+        fileprivate let text: CGRect
+        fileprivate let mask: CGRect
+        fileprivate struct Row: Equatable, Sendable {
+            let y: Int
+            let color: RGBA8Color
+        }
+        fileprivate let gradient: [Row]?
+    }
+
+    public func prepareOverlay(plan: GhostOverlayRenderPlan, composerPatchImage: CGImage?) throws -> OverlayInput {
         // Strictly validate all caller-supplied public plan geometry before any integer conversion or Range construction.
         let size = plan.overlayFrameAppKit.size
         guard CoordinateConverter.usable(plan.overlayFrameAppKit),
@@ -348,7 +368,7 @@ public struct PlaceholderMaskEngine: Sendable {
         let scaledH = ceil(size.height * plan.scaleFactor)
         guard scaledW.isFinite, scaledH.isFinite,
               let w = Int(exactly: scaledW), let h = Int(exactly: scaledH),
-              w > 0, h > 0
+              w > 0, h > 0, w <= 64_000_000 / h
         else { throw AutospeakError.invalidGeometry("Invalid overlay pixel dimensions") }
 
         let localBounds = CGRect(origin: .zero, size: size)
@@ -366,58 +386,66 @@ public struct PlaceholderMaskEngine: Sendable {
             mask = .null
         }
 
+        var gradient: [OverlayInput.Row]?
+        if CoordinateConverter.usable(mask), plan.strategy == .verticalGradientClone,
+           let image = composerPatchImage, image.width > 0, image.height > 0 {
+            let ratio = CGFloat(image.width) / size.width
+            let stop = min(image.width, max(1, Int(floor(rect.maxX * ratio))))
+            let start = max(0, min(Int(ceil(mask.maxX * ratio)), stop - min(stop, 20)))
+            let end = min(stop, start + 20)
+            // Convert just one clean strip of the field into sRGB.
+            let source = try bitmap(end - start, image.height)
+            source.draw(image, in: CGRect(x: -start, y: 0, width: image.width, height: image.height))
+            let sy = CGFloat(h) / size.height
+            var rows = [OverlayInput.Row]()
+            for y in 0..<h {
+                let localY = size.height - (CGFloat(y) + 0.5) / sy
+                guard localY >= mask.minY, localY < mask.maxY else { continue }
+                let srcY = max(0, min(image.height - 1, Int((CGFloat(y) + 0.5) / CGFloat(h) * CGFloat(image.height))))
+                let color = rowColor(source, y: srcY, xs: 0..<source.width)
+                // The feather determines opacity, independently of the source.
+                rows.append(.init(y: y, color: .init(r: color.r, g: color.g, b: color.b)))
+            }
+            gradient = rows
+        }
+        return .init(plan: plan, width: w, height: h, text: rect, mask: mask, gradient: gradient)
+    }
+
+    public func renderOverlayImageDetailed(_ input: OverlayInput, ghostText: String) throws -> RenderedGhostOverlay {
+        let plan = input.plan, size = plan.overlayFrameAppKit.size
+        let w = input.width, h = input.height, rect = input.text, mask = input.mask
         let ctx = try bitmap(w, h)
         let sx = CGFloat(w) / size.width, sy = CGFloat(h) / size.height
         ctx.scaleBy(x: sx, y: sy)
-
-        if !mask.isNull && CoordinateConverter.usable(mask) {
-            if plan.strategy == .verticalGradientClone, let image = composerPatchImage, image.width > 0, image.height > 0 {
-                let ratio = CGFloat(image.width) / size.width
-                let stop = min(image.width, max(1, Int(floor(rect.maxX * ratio))))
-                let start = max(0, min(Int(ceil(mask.maxX * ratio)), stop - min(stop, 20)))
-                let end = min(stop, start + 20)
-                if start < end {
-                    // A vertical gradient needs just one clean strip. Avoid
-                    // converting the whole textbox into a second RGBA bitmap.
-                    let source = try bitmap(end - start, image.height)
-                    source.draw(image, in: CGRect(x: -start, y: 0, width: image.width, height: image.height))
-                    let xs = 0..<source.width
-                    let bytes = ctx.data!.assumingMemoryBound(to: UInt8.self)
-                    let xStart = max(0, min(w, Int(floor(mask.minX * sx))))
-                    let xEnd = max(0, min(w, Int(ceil(mask.maxX * sx))))
-                    if xStart < xEnd {
-                        for y in 0..<h {
-                            let localY = size.height - (CGFloat(y) + 0.5) / sy
-                            guard localY >= mask.minY, localY < mask.maxY else { continue }
-                            let srcY = max(0, min(image.height - 1, Int((CGFloat(y) + 0.5) / CGFloat(h) * CGFloat(image.height))))
-                            let color = rowColor(source, y: srcY, xs: xs)
-                            let row = bytes + y * ctx.bytesPerRow
-                            for x in xStart..<xEnd {
-                                let localX = (CGFloat(x) + 0.5) / sx
-                                let distance = min(localX - mask.minX, mask.maxX - localX)
-                                guard distance >= 0 else { continue }
-                                let pixel = row + x * 4
-                                if distance >= plan.featherWidth {
-                                    pixel[0] = color.r
-                                    pixel[1] = color.g
-                                    pixel[2] = color.b
-                                    pixel[3] = 255
-                                } else {
-                                    let alpha = (1 - cos(.pi * (distance / plan.featherWidth))) / 2
-                                    pixel[0] = UInt8((CGFloat(color.r) * alpha).rounded())
-                                    pixel[1] = UInt8((CGFloat(color.g) * alpha).rounded())
-                                    pixel[2] = UInt8((CGFloat(color.b) * alpha).rounded())
-                                    pixel[3] = UInt8((255 * alpha).rounded())
-                                }
-                            }
-                        }
+        if let gradient = input.gradient {
+            let bytes = ctx.data!.assumingMemoryBound(to: UInt8.self)
+            let xStart = max(0, min(w, Int(floor(mask.minX * sx))))
+            let xEnd = max(0, min(w, Int(ceil(mask.maxX * sx))))
+            // All rows use the same edge weights.
+            for x in xStart..<xEnd {
+                let localX = (CGFloat(x) + 0.5) / sx
+                let distance = min(localX - mask.minX, mask.maxX - localX)
+                guard distance >= 0 else { continue }
+                let alpha: CGFloat = distance >= plan.featherWidth ? 1 : (1 - cos(.pi * (distance / plan.featherWidth))) / 2
+                for sample in gradient {
+                    let pixel = bytes + sample.y * ctx.bytesPerRow + x * 4
+                    if alpha == 1 {
+                        pixel[0] = sample.color.r
+                        pixel[1] = sample.color.g
+                        pixel[2] = sample.color.b
+                        pixel[3] = 255
+                    } else {
+                        pixel[0] = UInt8((CGFloat(sample.color.r) * alpha).rounded())
+                        pixel[1] = UInt8((CGFloat(sample.color.g) * alpha).rounded())
+                        pixel[2] = UInt8((CGFloat(sample.color.b) * alpha).rounded())
+                        pixel[3] = UInt8((255 * alpha).rounded())
                     }
                 }
-            } else {
-                let c = plan.sampledBackgroundColor
-                ctx.setFillColor(CGColor(srgbRed: CGFloat(c.r) / 255, green: CGFloat(c.g) / 255, blue: CGFloat(c.b) / 255, alpha: 1))
-                ctx.fill(mask)
             }
+        } else if CoordinateConverter.usable(mask) {
+            let c = plan.sampledBackgroundColor
+            ctx.setFillColor(CGColor(srgbRed: CGFloat(c.r) / 255, green: CGFloat(c.g) / 255, blue: CGFloat(c.b) / 255, alpha: 1))
+            ctx.fill(mask)
         }
 
         ctx.clip(to: rect)

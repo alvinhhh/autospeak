@@ -118,6 +118,10 @@ import AutospeakCore
             var elapsed: [Double] = []
             let rechecks = 24
             var replacements = 0
+            var recheckRenderAttempts = 0
+            var changedRowRenderAttempts = 0
+            var changedRowReplacements = 0
+            var frameRepairs = 0
             for i in 0..<(modelTest ? 5 : 34) {
                 if modelTest && i > 0 { c.leaveForAnotherApp() }
                 let draft = i == 0 || modelTest ? nil : (i.isMultiple(of: 2) ? "what" : "I saw it! How did")
@@ -158,20 +162,84 @@ import AutospeakCore
                     guard let view = window.contentView as? NSImageView, let token = c.activeDisplayedToken else {
                         throw AutospeakError.invalidGeometry("Missing initial preview")
                     }
-                    let unlit = try VisualSimulationHarness.scene(app, placeholder: label, caret: false)
+                    let attemptsBefore = panel.renderAttempts
+                    let replacementsBefore = panel.imageReplacements
                     for step in 0..<rechecks {
                         let prior = view.image
-                        fixture.recheckPatch = step.isMultiple(of: 2) ? unlit : fixture.patch
+                        // Every recheck supplies a fresh object, including when
+                        // only the caret differs from the previous capture.
+                        let fresh = try VisualSimulationHarness.scene(app, placeholder: label,
+                                                                      caret: !step.isMultiple(of: 2))
+                        guard fresh !== c.latestComposerPatch else {
+                            throw AutospeakError.invalidGeometry("Recheck reused a capture object")
+                        }
+                        fixture.recheckPatch = fresh
                         await c.pollCaptureIfNeeded(incomingHint: true)
-                        guard window.isVisible, c.activeDisplayedToken == token,
+                        let expectedFrame = window.frame
+                        let repairsBefore = panel.frameRepairs
+                        if step == 0 {
+                            window.setFrame(expectedFrame.offsetBy(dx: 17, dy: 9), display: false)
+                        } else if step == 1 {
+                            var resized = expectedFrame
+                            resized.size.width += 11
+                            resized.size.height += 7
+                            window.setFrame(resized, display: false)
+                        }
+                        guard c.latestComposerPatch === fresh, window.isVisible, c.activeDisplayedToken == token,
                               panel.show(c, displays: [display]) == .rendered(wasTruncated: false),
-                              window.isVisible, !window.isKeyWindow, view.image != nil else {
+                              window.isVisible, !window.isKeyWindow, view.image != nil,
+                              window.frame == expectedFrame,
+                              panel.frameRepairs - repairsBefore == (step < 2 ? 1 : 0) else {
                             throw AutospeakError.invalidGeometry("An unchanged editor lost its preview")
                         }
+                        frameRepairs += panel.frameRepairs - repairsBefore
                         if view.image !== prior { replacements += 1 }
                     }
+                    recheckRenderAttempts = panel.renderAttempts - attemptsBefore
+                    guard replacements == 0, panel.imageReplacements == replacementsBefore,
+                          recheckRenderAttempts == 0, frameRepairs == 2 else {
+                        throw AutospeakError.invalidGeometry("Repeated inline render or missed frame repair")
+                    }
+                    if app == .messages {
+                        let engine = PlaceholderMaskEngine()
+                        let plan = try engine.buildRenderPlan(snapshot: snapshot, app: app,
+                            profile: overlayProfile(for: app), displays: [display], composerPatchImage: fixture.patch)
+                        guard plan.strategy == .verticalGradientClone, !plan.maskRectLocal.isEmpty else {
+                            throw AutospeakError.invalidGeometry("Missing glass fixture")
+                        }
+                        let changed = try changingGlassRow(fixture.patch, plan: plan)
+                        let changedPlan = try engine.buildRenderPlan(snapshot: snapshot, app: app,
+                            profile: overlayProfile(for: app), displays: [display], composerPatchImage: changed)
+                        guard plan == changedPlan else {
+                            throw AutospeakError.invalidGeometry("Glass row test changed the render plan")
+                        }
+                        let original = try engine.renderOverlayImageDetailed(plan: plan, ghostText: token.text,
+                                                                           composerPatchImage: fixture.patch)
+                        let updated = try engine.renderOverlayImageDetailed(plan: plan, ghostText: token.text,
+                                                                          composerPatchImage: changed)
+                        guard let before = original.image.dataProvider?.data, let after = updated.image.dataProvider?.data,
+                              !CFEqual(before, after) else {
+                            throw AutospeakError.invalidGeometry("Glass row test did not change output pixels")
+                        }
+                        let attemptsBefore = panel.renderAttempts
+                        let replacementsBefore = panel.imageReplacements
+                        for patch in [changed, fixture.patch] {
+                            let prior = view.image
+                            fixture.recheckPatch = patch
+                            await c.pollCaptureIfNeeded(incomingHint: true)
+                            guard c.latestComposerPatch === patch, c.activeDisplayedToken == token,
+                                  panel.show(c, displays: [display]) == .rendered(wasTruncated: false),
+                                  view.image !== prior, window.frame == plan.overlayFrameAppKit else {
+                                throw AutospeakError.invalidGeometry("Changed glass rows kept a stale image")
+                            }
+                        }
+                        changedRowRenderAttempts = panel.renderAttempts - attemptsBefore
+                        changedRowReplacements = panel.imageReplacements - replacementsBefore
+                        guard changedRowRenderAttempts == 2, changedRowReplacements == 2 else {
+                            throw AutospeakError.invalidGeometry("Changed glass rows missed invalidation")
+                        }
+                    }
                     fixture.recheckPatch = nil
-                    guard replacements == 0 else { throw AutospeakError.invalidGeometry("Repeated inline redraw") }
                     // The window server may hide a panel without publishing a model change.
                     window.orderOut(nil)
                     await c.pollCaptureIfNeeded()
@@ -218,12 +286,41 @@ import AutospeakCore
                 "scenario": "panel/" + app.rawValue, "overlap": overlap, "simulatedReadMS": 50,
                 "firstMS": elapsed[0], "edits": edits.count, "editMS50": edits[edits.count / 2],
                 "rechecks": rechecks, "replacements": replacements,
+                "recheckRenderAttempts": recheckRenderAttempts,
+                "changedRowRenderAttempts": changedRowRenderAttempts, "changedRowReplacements": changedRowReplacements,
+                "frameRepairs": frameRepairs, "renderAttempts": panel?.renderAttempts ?? 0,
+                "imageReplacements": panel?.imageReplacements ?? 0,
                 "editMS95": edits[Int(ceil(Double(edits.count) * 0.95)) - 1],
                 "captures": fixture.captures, "insertions": fixture.inserted.count
             ]
             print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
             c.clearMemory()
         }
+    }
+
+    // Darken one sampled background row beyond the placeholder's right edge.
+    // This leaves the plan's distant background sample and ink bounds intact.
+    static func changingGlassRow(_ image: CGImage, plan: GhostOverlayRenderPlan) throws -> CGImage {
+        guard let context = CGContext(data: nil, width: image.width, height: image.height,
+            bitsPerComponent: 8, bytesPerRow: image.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = context.data else { throw AutospeakError.invalidGeometry("Glass fixture allocation") }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let size = plan.overlayFrameAppKit.size
+        let rect = plan.textRectLocal.intersection(CGRect(origin: .zero, size: size))
+        let ratio = CGFloat(image.width) / size.width
+        let stop = min(image.width, max(1, Int(floor(rect.maxX * ratio))))
+        let start = max(0, min(Int(ceil(plan.maskRectLocal.maxX * ratio)), stop - min(stop, 20)))
+        let end = min(stop, start + 20)
+        let h = Int(ceil(size.height * plan.scaleFactor))
+        let y = max(0, min(h - 1, Int((size.height - plan.maskRectLocal.midY) / size.height * CGFloat(h))))
+        let srcY = max(0, min(image.height - 1, Int((CGFloat(y) + 0.5) / CGFloat(h) * CGFloat(image.height))))
+        let row = data.assumingMemoryBound(to: UInt8.self) + srcY * context.bytesPerRow
+        for x in start..<end {
+            for channel in 0..<3 { row[x * 4 + channel] = row[x * 4 + channel] > 3 ? row[x * 4 + channel] - 3 : 0 }
+        }
+        guard let changed = context.makeImage() else { throw AutospeakError.invalidGeometry("Glass fixture image") }
+        return changed
     }
 
     static func checkPreview(_ c: AutospeakCoordinator, editor: Editor, app: SupportedChatApp,
