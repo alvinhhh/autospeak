@@ -514,25 +514,76 @@ import XCTest
     XCTAssertEqual(guide.proposal.providerExecutable, "/test/edited")
   }
 
-  func testPracticeKeysOnlyChangeTheLocalExample() throws {
+  private final class PracticeControl: NSButton {
+    override var acceptsFirstResponder: Bool { true }
+  }
+
+  private func makePracticeWindow() -> (SetupGuide, SetupWindow, SetupExampleFocusView, NSButton) {
     _ = NSApplication.shared
     let setup = SetupGuide(config: .init(isEnabled: false), session: makeSession(ready), purpose: .firstRun)
     let window = SetupWindow.make(setup)
+    // Use native responders without rendering, showing a window, or depending on system focus settings.
+    let content = NSView(frame: CGRect(origin: .zero, size: SetupWindow.size))
+    window.contentView = content
+    let preview = SetupExampleFocusView(frame: CGRect(x: 0, y: 0, width: 200, height: 80))
+    let control = PracticeControl(frame: CGRect(x: 0, y: 100, width: 100, height: 30))
+    content.addSubview(preview)
+    content.addSubview(control)
+    XCTAssertTrue(window.makeFirstResponder(preview))
+    return (setup, window, preview, control)
+  }
+
+  private func practiceKey(_ window: SetupWindow, _ flags: NSEvent.ModifierFlags = [],
+                           type: NSEvent.EventType = .keyDown, repeated: Bool = false,
+                           keyCode: UInt16 = 48) throws -> NSEvent {
+    try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags,
+      timestamp: 10, windowNumber: window.windowNumber, context: nil, characters: "\t",
+      charactersIgnoringModifiers: "\t", isARepeat: repeated, keyCode: keyCode))
+  }
+
+  private func routePracticeKey(_ window: SetupWindow, _ flags: NSEvent.ModifierFlags = [],
+                                type: NSEvent.EventType = .keyDown, repeated: Bool = false,
+                                voiceOver: Bool = false, keyboardAccess: Bool = false,
+                                sheet: Bool = false) throws -> Bool {
+    window.handleExampleKey(try practiceKey(window, flags, type: type, repeated: repeated),
+      voiceOverEnabled: voiceOver, fullKeyboardAccessEnabled: keyboardAccess, hasSheet: sheet)
+  }
+
+  func testWelcomeWindowAssignsTheFirstTabToItsRealExample() throws {
+    _ = NSApplication.shared
+    let guide = SetupGuide(config: .init(isEnabled: false), session: makeSession(ready), purpose: .firstRun)
+    let window = SetupWindow.make(guide)
     defer { window.close() }
-    func tab(_ flags: NSEvent.ModifierFlags, repeated: Bool = false) throws {
-      let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
-        timestamp: 10, windowNumber: window.windowNumber, context: nil, characters: "\t",
-        charactersIgnoringModifiers: "\t", isARepeat: repeated, keyCode: 48))
-      window.sendEvent(event)
+    if NSWorkspace.shared.isVoiceOverEnabled || NSApplication.shared.isFullKeyboardAccessEnabled {
+      XCTAssertFalse(window.firstResponder is SetupExampleFocusView)
+      return
     }
-    if NSWorkspace.shared.isVoiceOverEnabled { throw XCTSkip("VoiceOver keeps native Tab navigation.") }
+    XCTAssertTrue(window.firstResponder is SetupExampleFocusView)
+    window.sendEvent(try practiceKey(window, .option))
+    window.sendEvent(try practiceKey(window, .option, type: .keyUp))
+    XCTAssertEqual(guide.example.index, 1)
+    window.sendEvent(try practiceKey(window))
+    window.sendEvent(try practiceKey(window, type: .keyUp))
+    XCTAssertTrue(guide.example.accepted)
+    XCTAssertEqual(guide.stage, .welcome)
+  }
+
+  func testPracticeKeysOnlyChangeTheFocusedLocalExample() throws {
+    let (setup, window, _, _) = makePracticeWindow()
+    defer { window.close() }
     let first = setup.example.text
-    try tab(.option)
-    try tab(.option, repeated: true)
+    XCTAssertTrue(try routePracticeKey(window, .option))
+    XCTAssertTrue(try routePracticeKey(window, .option, repeated: true))
     XCTAssertNotEqual(setup.example.text, first)
     XCTAssertEqual(setup.example.index, 1)
-    try tab([])
+    XCTAssertTrue(try routePracticeKey(window, .option, type: .keyUp))
+    XCTAssertTrue(try routePracticeKey(window))
     XCTAssertTrue(setup.example.accepted)
+    XCTAssertTrue(try routePracticeKey(window, repeated: true))
+    XCTAssertTrue(try routePracticeKey(window, .shift, repeated: true))
+    XCTAssertTrue(try routePracticeKey(window, type: .keyUp))
+    XCTAssertFalse(try routePracticeKey(window, repeated: true))
+    XCTAssertFalse(try routePracticeKey(window))
     setup.example.next()
     XCTAssertFalse(setup.example.accepted)
     XCTAssertEqual(setup.example.index, 1)
@@ -541,6 +592,128 @@ import XCTest
     XCTAssertNil(setup.session.downloadTask)
     XCTAssertNil(setup.session.loginTask)
     XCTAssertTrue(setup.requested.isEmpty)
+  }
+
+  func testFirstPracticeTabAcceptsWithoutCyclingAndEachPhysicalPressCanCycleOnce() throws {
+    let (setup, window, _, _) = makePracticeWindow()
+    defer { window.close() }
+    let first = setup.example.text
+    XCTAssertTrue(try routePracticeKey(window, [.capsLock, .numericPad]))
+    XCTAssertTrue(setup.example.accepted)
+    XCTAssertEqual(setup.example.text, first)
+    XCTAssertEqual(setup.example.index, 0)
+    XCTAssertTrue(try routePracticeKey(window, type: .keyUp))
+    setup.example.next()
+    for index in [1, 2, 0] {
+      XCTAssertTrue(try routePracticeKey(window, .option))
+      XCTAssertTrue(try routePracticeKey(window, .option, repeated: true))
+      XCTAssertEqual(setup.example.index, index)
+      XCTAssertFalse(setup.example.accepted)
+      XCTAssertTrue(try routePracticeKey(window, .option, type: .keyUp))
+      XCTAssertFalse(try routePracticeKey(window, .option, repeated: true))
+    }
+  }
+
+  func testPracticeWindowPassesMouseEventsWithoutReadingKeyboardProperties() throws {
+    let (setup, window, _, _) = makePracticeWindow()
+    defer { window.close() }
+    let mouse = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: CGPoint(x: 10, y: 10),
+      modifierFlags: [], timestamp: 10, windowNumber: window.windowNumber, context: nil,
+      eventNumber: 1, clickCount: 0, pressure: 0))
+    window.sendEvent(mouse)
+    XCTAssertFalse(window.handleExampleKey(mouse, voiceOverEnabled: false,
+      fullKeyboardAccessEnabled: false, hasSheet: false))
+    XCTAssertFalse(setup.example.accepted)
+    XCTAssertEqual(setup.example.index, 0)
+    XCTAssertTrue(try routePracticeKey(window, .option))
+    window.sendEvent(mouse)
+    XCTAssertFalse(window.handleExampleKey(mouse, voiceOverEnabled: false,
+      fullKeyboardAccessEnabled: false, hasSheet: false))
+    XCTAssertTrue(try routePracticeKey(window, .option, repeated: true))
+    XCTAssertTrue(try routePracticeKey(window, type: .keyUp))
+    XCTAssertEqual(setup.example.index, 1)
+  }
+
+  func testPracticeTabLeavesOtherControlsAndUnclaimedRepeatsToNativeNavigation() throws {
+    let (setup, window, preview, control) = makePracticeWindow()
+    defer { window.close() }
+    let navigationFlags: [NSEvent.ModifierFlags] = [[], .option, .shift, [.option, .shift]]
+    for flags in navigationFlags {
+      XCTAssertTrue(window.makeFirstResponder(control))
+      XCTAssertFalse(try routePracticeKey(window, flags))
+      XCTAssertTrue(window.firstResponder === control)
+      XCTAssertTrue(window.makeFirstResponder(preview))
+      XCTAssertFalse(try routePracticeKey(window, flags, repeated: true))
+      XCTAssertFalse(try routePracticeKey(window, flags, type: .keyUp))
+    }
+    let modifiedFlags: [NSEvent.ModifierFlags] = [.shift, .command, .control, .function,
+      [.option, .shift], [.option, .command], [.option, .control]]
+    for flags in modifiedFlags {
+      XCTAssertFalse(try routePracticeKey(window, flags))
+      XCTAssertFalse(try routePracticeKey(window, flags, repeated: true))
+      XCTAssertFalse(try routePracticeKey(window, flags, type: .keyUp))
+    }
+    XCTAssertFalse(window.handleExampleKey(try practiceKey(window, keyCode: 36),
+      voiceOverEnabled: false, fullKeyboardAccessEnabled: false, hasSheet: false))
+    XCTAssertEqual(setup.example.index, 0)
+    XCTAssertFalse(setup.example.accepted)
+  }
+
+  func testPracticeTabPreservesAccessibilityAndSheetNavigation() throws {
+    for (voiceOver, keyboardAccess, sheet) in [(true, false, false), (false, true, false), (false, false, true)] {
+      let (setup, window, _, _) = makePracticeWindow()
+      defer { window.close() }
+      let flagsToCheck: [NSEvent.ModifierFlags] = [[], .option]
+      for flags in flagsToCheck {
+        XCTAssertFalse(try routePracticeKey(window, flags, voiceOver: voiceOver,
+          keyboardAccess: keyboardAccess, sheet: sheet))
+        XCTAssertFalse(try routePracticeKey(window, flags, repeated: true))
+        XCTAssertFalse(try routePracticeKey(window, flags, type: .keyUp))
+      }
+      XCTAssertEqual(setup.example.index, 0)
+      XCTAssertFalse(setup.example.accepted)
+      XCTAssertTrue(try routePracticeKey(window, .option))
+      XCTAssertTrue(try routePracticeKey(window, .option, repeated: true, voiceOver: voiceOver,
+        keyboardAccess: keyboardAccess, sheet: sheet))
+      XCTAssertEqual(setup.example.index, 1)
+      XCTAssertTrue(try routePracticeKey(window, type: .keyUp, voiceOver: voiceOver,
+        keyboardAccess: keyboardAccess, sheet: sheet))
+      XCTAssertFalse(try routePracticeKey(window, .option, voiceOver: voiceOver,
+        keyboardAccess: keyboardAccess, sheet: sheet))
+    }
+  }
+
+  func testOwnedPracticeTabStaysConsumedAcrossFocusAndStageChangesUntilRelease() throws {
+    let (setup, window, preview, control) = makePracticeWindow()
+    defer { window.close() }
+    XCTAssertTrue(try routePracticeKey(window, .option))
+    XCTAssertTrue(window.makeFirstResponder(control))
+    XCTAssertTrue(try routePracticeKey(window, .option, repeated: true))
+    setup.advance()
+    XCTAssertEqual(setup.stage, .model)
+    XCTAssertTrue(try routePracticeKey(window, repeated: true))
+    XCTAssertTrue(try routePracticeKey(window, type: .keyUp))
+    XCTAssertFalse(try routePracticeKey(window, .option))
+    setup.back()
+    XCTAssertEqual(setup.stage, .welcome)
+    XCTAssertTrue(window.makeFirstResponder(preview))
+    XCTAssertFalse(try routePracticeKey(window, .option, repeated: true))
+    XCTAssertFalse(try routePracticeKey(window, type: .keyUp))
+    XCTAssertTrue(try routePracticeKey(window))
+    XCTAssertTrue(setup.example.accepted)
+    XCTAssertEqual(setup.example.index, 1)
+    XCTAssertTrue(window.makeFirstResponder(control))
+    XCTAssertTrue(try routePracticeKey(window, repeated: true))
+    XCTAssertTrue(try routePracticeKey(window, type: .keyUp))
+    XCTAssertFalse(try routePracticeKey(window))
+    // A release in another window must not leave the next fresh press owned.
+    setup.example.next()
+    XCTAssertTrue(window.makeFirstResponder(preview))
+    XCTAssertTrue(try routePracticeKey(window, .option))
+    XCTAssertTrue(window.makeFirstResponder(control))
+    XCTAssertFalse(try routePracticeKey(window))
+    XCTAssertFalse(try routePracticeKey(window, repeated: true))
+    XCTAssertFalse(try routePracticeKey(window, type: .keyUp))
   }
 
   func testDownloadCancellationRecoveryAndChecksumFailure() async throws {

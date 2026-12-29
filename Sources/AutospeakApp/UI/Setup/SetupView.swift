@@ -91,6 +91,7 @@ struct SetupView: View {
       heading("Set up Autospeak")
       ReplyExample(sample: $guide.example)
         .font(.system(size: 14))
+        .background(SetupExampleFocus())
       HStack(spacing: 18) {
         HStack(spacing: 6) { KeyLabel(key: "Tab"); Text("Insert") }
         HStack(spacing: 6) { KeyLabel(key: "⌥ Tab").accessibilityLabel("Option Tab"); Text("Next reply") }
@@ -229,12 +230,62 @@ struct SetupView: View {
   }
 }
 
-/// Handle the example inside its own window. Tab returns to normal navigation
-/// after acceptance, and VoiceOver users can use the example buttons directly.
+private struct SetupExampleFocus: NSViewRepresentable {
+  func makeNSView(context: Context) -> SetupExampleFocusView { SetupExampleFocusView() }
+  func updateNSView(_ view: SetupExampleFocusView, context: Context) {}
+}
+
+/// Give the preview its own responder, separate from SwiftUI's focused controls.
+@MainActor final class SetupExampleFocusView: NSView {
+  override var acceptsFirstResponder: Bool { true }
+  override var canBecomeKeyView: Bool {
+    super.canBecomeKeyView && (window as? SetupWindow)?.canFocusExample == true
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    setAccessibilityElement(false)
+    (window as? SetupWindow)?.registerExampleFocus(self)
+  }
+
+  override func keyDown(with event: NSEvent) {
+    let flags = event.modifierFlags.intersection([.option, .command, .control, .shift, .function])
+    if event.keyCode == 48, flags.isEmpty || flags == .shift {
+      if flags == .shift { window?.selectPreviousKeyView(self) }
+      else { window?.selectNextKeyView(self) }
+    } else {
+      super.keyDown(with: event)
+    }
+  }
+}
+
+/// Keep a consumed Tab through key-up, even when acceptance or focus changes.
 @MainActor final class SetupWindow: NSWindow {
   static let size = CGSize(width: 568, height: 582)
   static let minimum = CGSize(width: 462, height: 460)
   private weak var guide: SetupGuide?
+  private weak var exampleFocus: SetupExampleFocusView?
+  private var assignedInitialExampleFocus = false
+  private var ownsTab = false
+
+  fileprivate var canFocusExample: Bool {
+    guide?.stage == .welcome && guide?.example.accepted == false && attachedSheet == nil
+      && !NSWorkspace.shared.isVoiceOverEnabled && !NSApplication.shared.isFullKeyboardAccessEnabled
+  }
+
+  fileprivate func registerExampleFocus(_ view: SetupExampleFocusView) {
+    exampleFocus = view
+    guard !assignedInitialExampleFocus else { return }
+    assignedInitialExampleFocus = true
+    let initialHostingFocus = !isVisible && (firstResponder as? NSView).map { view.isDescendant(of: $0) } == true
+    guard canFocusExample,
+          firstResponder == nil || firstResponder === self || firstResponder === contentView
+            || initialHostingFocus else { return }
+    initialFirstResponder = view
+    makeFirstResponder(view)
+  }
 
   static func make(_ guide: SetupGuide) -> SetupWindow {
     let window = SetupWindow(contentRect: CGRect(origin: .zero, size: size),
@@ -243,22 +294,44 @@ struct SetupView: View {
     window.guide = guide
     window.title = "Set Up Autospeak"
     window.styleForSetup(SetupView(guide: guide))
+    window.contentView?.layoutSubtreeIfNeeded()
     return window
   }
 
   override func sendEvent(_ event: NSEvent) {
-    if event.type == .keyDown, event.isARepeat, event.keyCode == 36 || event.keyCode == 76 { return }
-    if event.type == .keyDown, event.keyCode == 48, let guide, guide.stage == .welcome,
-       !guide.example.accepted, !NSWorkspace.shared.isVoiceOverEnabled, attachedSheet == nil {
-      let flags = event.modifierFlags.intersection([.option, .command, .control, .shift, .function])
-      if flags == .option || flags.isEmpty {
-        if !event.isARepeat {
-          if flags.isEmpty { guide.example.accept() } else { guide.example.next() }
-        }
-        return
-      }
+    guard event.type == .keyDown || event.type == .keyUp else {
+      super.sendEvent(event)
+      return
     }
+    if event.type == .keyDown, event.isARepeat, event.keyCode == 36 || event.keyCode == 76 { return }
+    if event.keyCode == 48,
+       handleExampleKey(event, voiceOverEnabled: NSWorkspace.shared.isVoiceOverEnabled,
+                        fullKeyboardAccessEnabled: NSApplication.shared.isFullKeyboardAccessEnabled,
+                        hasSheet: attachedSheet != nil) { return }
     super.sendEvent(event)
+  }
+
+  /// Return whether this event belongs to the preview rather than native navigation.
+  func handleExampleKey(_ event: NSEvent, voiceOverEnabled: Bool,
+                        fullKeyboardAccessEnabled: Bool, hasSheet: Bool) -> Bool {
+    guard event.type == .keyDown || event.type == .keyUp else { return false }
+    guard event.keyCode == 48 else { return false }
+    if event.type == .keyUp {
+      let consumed = ownsTab
+      ownsTab = false
+      return consumed
+    }
+    if event.isARepeat { return ownsTab }
+    // A fresh press also recovers if its predecessor's key-up went to another window.
+    ownsTab = false
+    guard let guide, guide.stage == .welcome, !guide.example.accepted,
+          let exampleFocus, firstResponder === exampleFocus,
+          !voiceOverEnabled, !fullKeyboardAccessEnabled, !hasSheet else { return false }
+    let flags = event.modifierFlags.intersection([.option, .command, .control, .shift, .function])
+    guard flags.isEmpty || flags == .option else { return false }
+    ownsTab = true
+    if flags.isEmpty { guide.example.accept() } else { guide.example.next() }
+    return true
   }
 }
 
