@@ -286,9 +286,29 @@ final class AutomaticRetryTests: XCTestCase {
         let s = RetryScenario(localModel: false)
         s.backend.onResult = { [chat = s.chat] in chat.emptyReads = 2 }
         await s.begin()
+        await s.poll(at: 4.99)
+        XCTAssertEqual(s.cli.requests.count, 1)
         await s.poll(at: 5)
         await assertStopped(s, attempts: 2)
         XCTAssertNil(s.coordinator.activeDisplayedToken)
+    }
+
+    @MainActor func testFailedFinalReadDoesNotDelayANewTurnBeyondTheConfiguredInterval() async {
+        for local in [false, true] {
+            let s = RetryScenario(localModel: local)
+            s.coordinator.config.minimumRequestIntervalSeconds = 2
+            s.backend.onResult = { [chat = s.chat] in chat.unavailableReads = 2 }
+            await s.begin()
+            XCTAssertEqual(s.backend.requests.count, 1)
+            s.backend.onResult = nil
+            s.chat.messages.append(.init("Which day?", author: .other, id: "new"))
+            await s.poll(at: 0.1)
+            XCTAssertEqual(s.backend.requests.count, local ? 2 : 1)
+            await s.poll(at: 2)
+            XCTAssertEqual(s.backend.requests.count, 2)
+            XCTAssertNotNil(s.coordinator.activeDisplayedToken)
+            XCTAssertNil(s.coordinator.lastErrorMessage)
+        }
     }
 
     @MainActor func testRecoveryOnlyReopensRelevantFailuresAndNeverStartsWorkItself() async {

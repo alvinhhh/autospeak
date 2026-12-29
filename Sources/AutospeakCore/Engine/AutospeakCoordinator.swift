@@ -476,7 +476,7 @@ import Foundation
         // The selected cloud backend is never called by this path.
         guard config.usesLocalModel, let localBackend, awaitingDebounce, !isBusy, !isDetailsOpen,
               let snapshot = activeSnapshot, let app = activeApp, let entry = ticket(for: snapshot),
-              !inlineFailures.stopped(.init(chat: entry.chat, input: history.textFingerprint, onDevice: true)),
+              !inlineFailures.blocks(.init(chat: entry.chat, input: history.textFingerprint, onDevice: true), at: clock()),
               !prepared.mayRestore(chat: entry.chat), currentBundle == nil, dismissedFingerprint == nil,
               nextDeadline < entry.expires, allowsLocalPreparation() else { return }
         let delay = nextRequestDelay
@@ -1228,7 +1228,7 @@ import Foundation
                 if resumed == nil, !inlineFailures.isEmpty {
                     let input = retryFingerprint(snapshot, exact: normalizedFingerprint)
                     let key = AutomaticReplyFailures.Key(chat: cacheKey.chat, input: input, onDevice: onDevice)
-                    if inlineFailures.stopped(key) {
+                    if inlineFailures.blocks(key, at: now) {
                         if awaitingDebounce { awaitingDebounce = false }
                         if failedInput != key || lastErrorMessage == nil {
                             lastErrorMessage = onDevice && !config.refreshesOnDevice
@@ -1503,16 +1503,18 @@ import Foundation
                 emptyAppearance = nil
                 draftAppearance = nil
                 revokeCurrentBundle()
-                nextAllowedCaptureAt = clock().addingTimeInterval(config.minimumRequestIntervalSeconds)
+                if attempt == nil {
+                    nextAllowedCaptureAt = clock().addingTimeInterval(config.minimumRequestIntervalSeconds)
+                }
             }
-            // Only an initial capture is free. Final verification can fail
-            // after the provider has already generated and billed a reply.
-            if !wasCapturing || attempt != nil { delayRetry(onDevice: onDevice) }
+            // The provider already ran when the final read fails. Delay that
+            // input alone so a new message can use the normal provider interval.
+            if !wasCapturing { delayRetry(onDevice: onDevice) }
             if let attempt, !(error is CancellationError) {
-                inlineFailures.failed(attempt, error: error)
+                inlineFailures.failed(attempt, error: error, retryAt: wasCapturing ? clock().addingTimeInterval(5) : .distantPast)
                 failedInput = attempt
             }
-            if !onDevice { detector.markRequestFailed(now: clock()) }
+            if !onDevice, !wasCapturing || attempt == nil { detector.markRequestFailed(now: clock()) }
             if wasCapturing {
                 RuntimeDiagnostics.record("Coordinator", "Capture failed. Refocus the chat and check Screen Recording.", issue: true)
             } else if onDevice {

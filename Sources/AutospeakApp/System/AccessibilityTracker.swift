@@ -64,15 +64,13 @@ import Carbon
   private var observedPID: pid_t?
   private var observedTranscript: TranscriptWatch?
   private let retryClock = ElapsedClock()
-  private lazy var transcriptSchedule = RefreshSchedule(shouldRefresh: { [weak self] in
+  private lazy var transcriptSchedule = TranscriptSchedule(shouldRefresh: { [weak self] in
     guard let self, self.activeFocusToken != nil else { return false }
     return self.needsTranscriptCheck()
   }) { [weak self] in
     guard let self else { return }
-    self.nextTranscriptCheck = self.retryClock.now.addingTimeInterval(0.4)
     self.onTranscriptChange?()
   }
-  private var nextTranscriptCheck = Date.distantPast
   private static let transcriptEvents = ["AXRowCountChanged", "AXLiveRegionChanged", "AXValueChanged", "AXCreated"]
   private var enhancedPID: pid_t?
   private var nextEnhanceRetryAt: Date = .distantPast
@@ -152,7 +150,7 @@ import Carbon
   }
 
   private func detach() {
-    cancelTranscriptCheck()
+    transcriptSchedule.reset()
     observedTranscript = nil
     if let observer {
       CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
@@ -175,7 +173,7 @@ import Carbon
   }
 
   func clearCachedFocus() {
-    cancelTranscriptCheck()
+    transcriptSchedule.reset()
     endInterruption()
     active = nil
   }
@@ -218,12 +216,11 @@ import Carbon
   }
 
   private func scheduleTranscriptCheck() {
-    transcriptSchedule.schedule(after: .seconds(max(0.05, nextTranscriptCheck.timeIntervalSince(retryClock.now))))
+    transcriptSchedule.schedule()
   }
 
   func cancelTranscriptCheck() {
     transcriptSchedule.cancel()
-    nextTranscriptCheck = .distantPast
   }
 
   /// Verifies that `snapshot` still maps to the exact focused `AXUIElement`, conversation metadata, geometry, and (optionally) exact draft state.
@@ -940,6 +937,59 @@ import Carbon
     }
   }
 
+  @MainActor final class TranscriptSchedule {
+    private let enqueue: RefreshSchedule.Enqueue?
+    private let now: @MainActor () -> Duration
+    private let shouldRefresh: @MainActor () -> Bool
+    private let read: RefreshSchedule.Action
+    private lazy var refresh: RefreshSchedule = {
+      let read: RefreshSchedule.Action = { [weak self] in self?.deliver() }
+      if let enqueue { return RefreshSchedule(enqueue: enqueue, read: read) }
+      return RefreshSchedule(read: read)
+    }()
+    private var generation = UUID()
+    private var initialChecks = 0
+    private var nextCheck: Duration = .zero
+
+    init(enqueue: RefreshSchedule.Enqueue? = nil, now: (@MainActor () -> Duration)? = nil,
+         shouldRefresh: @escaping @MainActor () -> Bool, read: @escaping RefreshSchedule.Action) {
+      self.enqueue = enqueue
+      let origin = ContinuousClock.now
+      self.now = now ?? { origin.duration(to: .now) }
+      self.shouldRefresh = shouldRefresh
+      self.read = read
+    }
+
+    func schedule() {
+      let generation = self.generation
+      guard shouldRefresh(), self.generation == generation else { return }
+      let minimum: Duration = initialChecks == 0 ? .milliseconds(16) : .milliseconds(50)
+      refresh.schedule(after: max(minimum, nextCheck - now()))
+    }
+
+    private func deliver() {
+      let generation = self.generation
+      guard shouldRefresh(), self.generation == generation else { return }
+      initialChecks = min(2, initialChecks + 1)
+      nextCheck = now() + (initialChecks == 1 ? .milliseconds(100) : .milliseconds(400))
+      read()
+      // Even a single notification can precede the text it announces.
+      // Check once more after layout unless a newer read already did so.
+      if self.generation == generation, initialChecks == 1 { schedule() }
+    }
+
+    func cancel() {
+      generation = UUID()
+      refresh.cancel()
+    }
+
+    func reset() {
+      cancel()
+      initialChecks = 0
+      nextCheck = .zero
+    }
+  }
+
   private func scheduleRefresh() {
     refreshSchedule.schedule()
   }
@@ -1021,8 +1071,8 @@ import Carbon
     } else if next != old {
       // A route change can reuse both the AX observer and the field. Edits
       // within one composer still share the transcript rate limit.
-      transcriptSchedule.cancel()
-      if next?.focusToken != old?.focusToken { nextTranscriptCheck = .distantPast }
+      if next?.focusToken != old?.focusToken { transcriptSchedule.reset() }
+      else { transcriptSchedule.cancel() }
       onSnapshotChange?(next)
     }
   }

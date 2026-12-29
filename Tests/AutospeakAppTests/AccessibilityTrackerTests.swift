@@ -15,6 +15,7 @@ final class AccessibilityTrackerTests: XCTestCase {
         private(set) var entries: [Entry] = []
         var wantsRefresh = false
         weak var source: AccessibilityTracker.RefreshSchedule?
+        weak var transcriptSource: AccessibilityTracker.TranscriptSchedule?
 
         func enqueue(_ delay: Duration, _ action: @escaping @MainActor () -> Void) -> @MainActor () -> Void {
             let index = entries.count
@@ -38,6 +39,231 @@ final class AccessibilityTrackerTests: XCTestCase {
             let action = entries[index].action
             action()
         }
+    }
+
+    @MainActor private func transcriptReads(hints: [Int], through end: Int, legacy: Bool = false) -> [Duration] {
+        let queue = RefreshQueue()
+        var reads: [Duration] = []
+        var nextCheck: Duration = .zero
+        let old = AccessibilityTracker.RefreshSchedule(enqueue: queue.enqueue) {
+            reads.append(queue.now)
+            nextCheck = queue.now + .milliseconds(400)
+        }
+        let current = AccessibilityTracker.TranscriptSchedule(enqueue: queue.enqueue, now: { queue.now },
+                                                              shouldRefresh: { true }) {
+            reads.append(queue.now)
+        }
+        let hints = Set(hints)
+        for time in 0...end {
+            if time > 0 { queue.advance(by: .milliseconds(1)) }
+            if hints.contains(time) {
+                if legacy { old.schedule(after: max(.milliseconds(50), nextCheck - queue.now)) }
+                else { current.schedule() }
+            }
+        }
+        return reads
+    }
+
+    @MainActor func testOnlyFirstTranscriptHintAddsOneSettlingCheckInAQuietChat() {
+        let hints = [0, 1_000, 2_000]
+        XCTAssertEqual(transcriptReads(hints: hints, through: 3_000),
+                       [.milliseconds(16), .milliseconds(116), .milliseconds(1_050), .milliseconds(2_050)])
+        XCTAssertEqual(transcriptReads(hints: hints, through: 3_000, legacy: true),
+                       [.milliseconds(50), .milliseconds(1_050), .milliseconds(2_050)])
+    }
+
+    @MainActor func testNoisyTranscriptStreamAddsOnlyOneInitialReadAndKeepsSteadyThrottle() {
+        let hints = Array(stride(from: 0, to: 10_000, by: 5))
+        let current = transcriptReads(hints: hints, through: 10_000)
+        let old = transcriptReads(hints: hints, through: 10_000, legacy: true)
+        XCTAssertEqual(Array(current.prefix(3)), [.milliseconds(16), .milliseconds(116), .milliseconds(516)])
+        XCTAssertEqual(Array(old.prefix(2)), [.milliseconds(50), .milliseconds(450)])
+        XCTAssertEqual(old.count, 25)
+        XCTAssertEqual(current.count, old.count + 1)
+        XCTAssertTrue(zip(current.dropFirst(), current.dropFirst(2)).allSatisfy {
+            $0.1 - $0.0 == .milliseconds(400)
+        })
+    }
+
+    @MainActor func testGenuinelySpacedTranscriptHintsEachReceiveOneRead() {
+        let hints = [0, 80, 600, 1_200]
+        XCTAssertEqual(transcriptReads(hints: hints, through: 2_000),
+                       [.milliseconds(16), .milliseconds(116), .milliseconds(650), .milliseconds(1_250)])
+        XCTAssertEqual(transcriptReads(hints: hints, through: 2_000, legacy: true),
+                       [.milliseconds(50), .milliseconds(450), .milliseconds(850), .milliseconds(1_250)])
+    }
+
+    @MainActor func testLoneInitialHintCatchesContentPublishedAfterTheFirstFrame() {
+        let queue = RefreshQueue()
+        var observations: [Bool] = []
+        let schedule = AccessibilityTracker.TranscriptSchedule(enqueue: queue.enqueue, now: { queue.now },
+                                                               shouldRefresh: { true }) {
+            observations.append(queue.now >= .milliseconds(30))
+        }
+        schedule.schedule()
+        queue.advance(by: .milliseconds(16))
+        XCTAssertEqual(observations, [false])
+        XCTAssertEqual(queue.entries.count, 2)
+        XCTAssertEqual(queue.entries[1].deadline, .milliseconds(116))
+        queue.advance(by: .milliseconds(100))
+        XCTAssertEqual(observations, [false, true])
+        queue.advance(by: .seconds(10))
+        XCTAssertEqual(observations.count, 2)
+        XCTAssertEqual(queue.entries.count, 2)
+    }
+
+    @MainActor func testTranscriptPolicySkipsIdleWorkAndRechecksDemandBeforeSettling() {
+        let queue = RefreshQueue()
+        var reads = 0
+        let schedule = AccessibilityTracker.TranscriptSchedule(enqueue: queue.enqueue, now: { queue.now },
+                                                               shouldRefresh: { queue.wantsRefresh }) {
+            reads += 1
+        }
+        for _ in 0..<100 {
+            schedule.schedule()
+            queue.advance(by: .milliseconds(400))
+        }
+        XCTAssertTrue(queue.entries.isEmpty)
+        queue.wantsRefresh = true
+        schedule.schedule()
+        schedule.schedule()
+        queue.wantsRefresh = false
+        queue.advance(by: .milliseconds(16))
+        XCTAssertEqual(reads, 0)
+        XCTAssertEqual(queue.entries.count, 1)
+
+        queue.wantsRefresh = true
+        schedule.schedule()
+        schedule.schedule()
+        queue.advance(by: .milliseconds(16))
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(queue.entries.count, 3)
+        queue.wantsRefresh = false
+        queue.advance(by: .milliseconds(100))
+        XCTAssertEqual(reads, 1)
+        queue.advance(by: .seconds(10))
+        XCTAssertEqual(queue.entries.count, 3)
+    }
+
+    @MainActor func testTranscriptCancellationPreservesBudgetUntilEditorReset() {
+        let queue = RefreshQueue()
+        var reads = 0
+        let schedule = AccessibilityTracker.TranscriptSchedule(enqueue: queue.enqueue, now: { queue.now },
+                                                               shouldRefresh: { true }) { reads += 1 }
+        schedule.schedule()
+        queue.advance(by: .milliseconds(16))
+        schedule.schedule()
+        queue.advance(by: .milliseconds(100))
+        XCTAssertEqual(reads, 2)
+
+        schedule.schedule()
+        for _ in 0..<4 {
+            queue.advance(by: .milliseconds(20))
+            schedule.cancel()
+            schedule.schedule()
+            XCTAssertEqual(queue.entries.last?.deadline, .milliseconds(516))
+        }
+        for index in 2..<6 { queue.deliver(index) }
+        XCTAssertEqual(reads, 2)
+        queue.advance(by: .milliseconds(319))
+        XCTAssertEqual(reads, 2)
+        queue.advance(by: .milliseconds(1))
+        XCTAssertEqual(reads, 3)
+
+        schedule.schedule()
+        let stale = queue.entries.count - 1
+        schedule.reset()
+        schedule.schedule()
+        XCTAssertEqual(queue.entries.last?.deadline, .milliseconds(532))
+        queue.deliver(stale)
+        queue.advance(by: .milliseconds(16))
+        XCTAssertEqual(reads, 4)
+    }
+
+    @MainActor func testCancelledFirstTranscriptHintCannotConsumeReplacementCheck() {
+        let queue = RefreshQueue()
+        var reads = 0
+        let schedule = AccessibilityTracker.TranscriptSchedule(enqueue: queue.enqueue, now: { queue.now },
+                                                               shouldRefresh: { true }) { reads += 1 }
+        schedule.schedule()
+        queue.advance(by: .milliseconds(5))
+        schedule.cancel()
+        schedule.schedule()
+        XCTAssertTrue(queue.entries[0].cancelled)
+        queue.deliver(0)
+        queue.advance(by: .milliseconds(11))
+        XCTAssertEqual(reads, 0)
+        queue.advance(by: .milliseconds(5))
+        XCTAssertEqual(reads, 1)
+        queue.advance(by: .seconds(1))
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(queue.entries.count, 3)
+    }
+
+    @MainActor func testTranscriptReadCancellationDoesNotResurrectCoalescedHints() {
+        let queue = RefreshQueue()
+        var reads = 0
+        let schedule = AccessibilityTracker.TranscriptSchedule(enqueue: queue.enqueue, now: { queue.now },
+                                                               shouldRefresh: { true }) {
+            reads += 1
+            queue.transcriptSource?.cancel()
+        }
+        queue.transcriptSource = schedule
+        schedule.schedule()
+        schedule.schedule()
+        queue.advance(by: .milliseconds(16))
+        queue.advance(by: .seconds(1))
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(queue.entries.count, 1)
+    }
+
+    @MainActor func testTranscriptReadReentrancyKeepsOnlyTheCurrentEditorsPendingCheck() {
+        for reset in [false, true] {
+            let queue = RefreshQueue()
+            var reads = 0
+            let schedule = AccessibilityTracker.TranscriptSchedule(enqueue: queue.enqueue, now: { queue.now },
+                                                                   shouldRefresh: { true }) {
+                reads += 1
+                if reads == 1 {
+                    if reset { queue.transcriptSource?.reset() }
+                    queue.transcriptSource?.schedule()
+                }
+            }
+            queue.transcriptSource = schedule
+            schedule.schedule()
+            schedule.schedule()
+            queue.advance(by: .milliseconds(16))
+            XCTAssertEqual(reads, 1)
+            XCTAssertEqual(queue.entries.count, 2)
+            XCTAssertEqual(queue.entries[1].deadline, .milliseconds(reset ? 32 : 116))
+            queue.deliver(0)
+            queue.advance(by: .milliseconds(reset ? 16 : 100))
+            XCTAssertEqual(reads, 2)
+            XCTAssertEqual(queue.entries.count, reset ? 3 : 2)
+            queue.advance(by: .seconds(1))
+            XCTAssertEqual(reads, reset ? 3 : 2)
+        }
+    }
+
+    @MainActor func testSettlingReadDeliveredReentrantlyDoesNotCreateAThirdRead() {
+        let queue = RefreshQueue()
+        var reads = 0
+        let schedule = AccessibilityTracker.TranscriptSchedule(enqueue: queue.enqueue, now: { queue.now },
+                                                               shouldRefresh: { true }) {
+            reads += 1
+            if reads == 1 {
+                queue.transcriptSource?.schedule()
+                queue.advance(by: .milliseconds(100))
+            }
+        }
+        queue.transcriptSource = schedule
+        schedule.schedule()
+        schedule.schedule()
+        queue.advance(by: .milliseconds(16))
+        XCTAssertEqual(reads, 2)
+        queue.advance(by: .seconds(1))
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(queue.entries.count, 2)
     }
 
     @MainActor func testTranscriptHintsSkipIdleWorkAndRecheckDemandAtDelivery() {

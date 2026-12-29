@@ -11,13 +11,19 @@ struct AutomaticReplyFailures {
 
     enum Repair { case localModel, executable, signIn }
 
+    private struct Failure {
+        let key: Key
+        let retryAt: Date
+        let repair: Repair?
+    }
+
     private static let capacity = 8
-    private var recent: [(key: Key, stopped: Bool, repair: Repair?)] = []
+    private var recent: [Failure] = []
 
     var isEmpty: Bool { recent.isEmpty }
 
-    func stopped(_ key: Key) -> Bool {
-        recent.contains { $0.key == key && $0.stopped }
+    func blocks(_ key: Key, at now: Date) -> Bool {
+        recent.contains { $0.key == key && now < $0.retryAt }
     }
 
     mutating func succeeded(_ key: Key) {
@@ -33,7 +39,7 @@ struct AutomaticReplyFailures {
         return keys
     }
 
-    mutating func failed(_ key: Key, error: Error) {
+    mutating func failed(_ key: Key, error: Error, retryAt: Date = .distantPast) {
         let repeated = recent.contains { $0.key == key }
         recent.removeAll { $0.key == key }
         if recent.count >= Self.capacity { recent.removeFirst() }
@@ -44,7 +50,8 @@ struct AutomaticReplyFailures {
         case CLIError.failed, AutospeakError.codexNotAuthenticated: repair = .signIn
         default: repair = nil
         }
-        recent.append((key, repeated || Self.requiresAction(error), repair))
+        let next = repeated || Self.requiresAction(error) ? Date.distantFuture : retryAt
+        recent.append(Failure(key: key, retryAt: next, repair: repair))
     }
 
     private static func requiresAction(_ error: Error) -> Bool {
