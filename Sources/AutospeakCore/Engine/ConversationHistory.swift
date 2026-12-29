@@ -347,6 +347,7 @@ struct ConversationHistory {
         fileprivate let digest: SHA256.Digest
     }
     private(set) var checkedPage: CheckedPage?
+    private(set) var reusedPage = false
     /// A screenshot can reveal a value whose label has scrolled away. A
     /// fresh OCR scan alone cannot know about that earlier redaction.
     private(set) var permitsDetailsImage = false
@@ -369,47 +370,56 @@ struct ConversationHistory {
 
     // Length-prefix every field. A chat message can contain any separator.
     private static func digest(_ page: ConversationPage, precedingText: String?) -> SHA256.Digest {
-        // Batch small fields but don't allocate another whole transcript for
-        // a page of long messages. Keep the exact same bytes and boundaries.
-        let blockSize = 64 * 1024
-        var hash = SHA256()
-        var data: [UInt8] = []
-        data.reserveCapacity(min(rowLimit, page.messages.count) * 96)
-        @inline(__always) func number(_ value: UInt64) {
-            withUnsafeBytes(of: value) { data.append(contentsOf: $0) }
-        }
-        @inline(__always) func append(_ value: String) {
-            var value = value
-            value.withUTF8 { bytes in
-                number(UInt64(bytes.count))
-                if data.count + bytes.count >= blockSize {
-                    hash.update(data: data)
-                    data.removeAll(keepingCapacity: true)
-                }
-                if bytes.count >= blockSize {
-                    hash.update(bufferPointer: UnsafeRawBufferPointer(bytes))
-                } else {
-                    data.append(contentsOf: bytes)
+        // Reuse one fixed-size block. Large fields can go directly to CryptoKit.
+        return withUnsafeTemporaryAllocation(byteCount: 8192, alignment: 8) { buffer in
+            var hash = SHA256()
+            var count = 0
+            @inline(__always) func flush() {
+                hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: buffer[..<count]))
+                count = 0
+            }
+            @inline(__always) func byte(_ value: UInt8) {
+                if count == buffer.count { flush() }
+                buffer[count] = value
+                count += 1
+            }
+            @inline(__always) func number(_ value: UInt64) {
+                if buffer.count - count < 8 { flush() }
+                buffer.storeBytes(of: value, toByteOffset: count, as: UInt64.self)
+                count += 8
+            }
+            @inline(__always) func append(_ value: String) {
+                var value = value
+                value.withUTF8 { bytes in
+                    number(UInt64(bytes.count))
+                    guard !bytes.isEmpty else { return }
+                    if buffer.count - count < bytes.count { flush() }
+                    if bytes.count >= buffer.count {
+                        hash.update(bufferPointer: UnsafeRawBufferPointer(bytes))
+                    } else {
+                        UnsafeMutableRawBufferPointer(rebasing: buffer[count...]).copyMemory(from: UnsafeRawBufferPointer(bytes))
+                        count += bytes.count
+                    }
                 }
             }
-        }
-        data.append(page.reachedReadLimit ? 1 : 0)
-        number(UInt64(page.messages.count))
-        if page.messages.count > rowLimit { append(precedingText ?? "") }
-        for row in page.messages.suffix(rowLimit) {
-            switch row.author {
-            case .me: data.append(1)
-            case .other: data.append(2)
-            case .unknown: data.append(3)
-            case .participant(let key): data.append(4); append(key)
+            byte(page.reachedReadLimit ? 1 : 0)
+            number(UInt64(page.messages.count))
+            if page.messages.count > rowLimit { append(precedingText ?? "") }
+            for row in page.messages.suffix(rowLimit) {
+                switch row.author {
+                case .me: byte(1)
+                case .other: byte(2)
+                case .unknown: byte(3)
+                case .participant(let key): byte(4); append(key)
+                }
+                byte((row.visible ? 0x80 : 0) | (row.media?.rawValue ?? 0))
+                number(row.sentAt?.timeIntervalSinceReferenceDate.bitPattern ?? UInt64.max)
+                if let id = row.id { byte(1); append(id) } else { byte(0) }
+                append(row.text)
             }
-            data.append((row.visible ? 0x80 : 0) | (row.media?.rawValue ?? 0))
-            number(row.sentAt?.timeIntervalSinceReferenceDate.bitPattern ?? UInt64.max)
-            if let id = row.id { data.append(1); append(id) } else { data.append(0) }
-            append(row.text)
+            if count != 0 { flush() }
+            return hash.finalize()
         }
-        hash.update(data: data)
-        return hash.finalize()
     }
 
     func canReusePage(at date: Date) -> Bool {
@@ -487,6 +497,7 @@ struct ConversationHistory {
             self = Self()
             identity = key
         }
+        reusedPage = false
         let onlyVisible = settings.window == 0
         let cutoff = now.addingTimeInterval(-settings.window)
         let limit = settings.characterLimit
@@ -525,6 +536,7 @@ struct ConversationHistory {
             if page.verifyUnchanged != nil, !onlyVisible, page.messages.allSatisfy({ $0.sentAt != nil }) {
                 verifiedInterval = cached.valid
             }
+            reusedPage = true
             return (cached.text, cached.summary)
         }
         pageCache = nil

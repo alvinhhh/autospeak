@@ -744,7 +744,10 @@ private struct Counts {
                     } else {
                         try require(count == 0 && data.promptBytes == bytes, "unexpected model traffic")
                         try require(data.patches - patches <= (name == "open" ? 1 : 0), "redundant capture")
-                        if verified && name != "open" { try require(data.reads == reads, "reread a verified page") }
+                        if name != "open" {
+                            try require(data.reads - reads == (verified ? 0 : times),
+                                        "unexpected transcript reads for an unchanged chat")
+                        }
                     }
                     if times >= 20 {
                         // Generous relative to a warm laptop. The deterministic

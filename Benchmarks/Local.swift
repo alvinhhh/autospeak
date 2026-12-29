@@ -35,12 +35,27 @@ import os
     }
 
     static func acceptsOnce(_ token: DisplayedSuggestionToken, in field: FocusedComposerSnapshot,
-                            using coordinator: AutospeakCoordinator) async -> Bool {
+                            using coordinator: AutospeakCoordinator, clipped: Bool) async -> Bool {
         let edit = DraftEdit()
-        await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: token, via: edit)
+        let tab = KeyboardStateMachine.KeyEvent.tab(modifiers: [])
+        let action = await coordinator.handleKeyEvent(tab, expectedToken: token, isGhostTruncated: clipped, via: edit)
+        let acceptance: KeyboardStateMachine.KeyEvent
+        let session: AutospeakCoordinator.DetailsSession?
+        if clipped || token.text.count > coordinator.config.maxGhostTextCharacters {
+            guard case .consumeAndPreviewTruncated(let index, let text) = action, text == token.text,
+                  coordinator.isDetailsOpen, coordinator.previewedTruncatedSuggestion?.id == token.suggestionID,
+                  edit.writes.isEmpty else { return false }
+            acceptance = .numberKey(index + 1, modifiers: [])
+            session = coordinator.detailsSession
+            await coordinator.handleKeyEvent(acceptance, expectedToken: token, expectedDetailsSession: session, via: edit)
+        } else {
+            guard case .consumeAndAcceptSuggestion = action else { return false }
+            acceptance = tab
+            session = nil
+        }
         guard edit.writes.count == 1, edit.writes[0].0.utf8.elementsEqual(token.text.utf8),
               edit.writes[0].1 == field else { return false }
-        await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: token, via: edit)
+        await coordinator.handleKeyEvent(acceptance, expectedToken: token, expectedDetailsSession: session, via: edit)
         return edit.writes.count == 1
     }
 }
@@ -516,7 +531,8 @@ import os
                        result != token, result == coordinator.activeDisplayedToken,
                        result.text == coordinator.activeGhostText, result.text.utf8.elementsEqual(suffix.dropFirst().utf8) {
                         recovered += 1
-                        if await DraftEdit.acceptsOnce(result, in: corrected, using: coordinator) { accepted += 1 }
+                        if await DraftEdit.acceptsOnce(result, in: corrected, using: coordinator,
+                                                       clipped: client == .instagram) { accepted += 1 }
                     }
                     correctionRequests += coordinator.localModelRequestCount - beforeCorrection
                 }
@@ -597,7 +613,9 @@ import os
                let token = c.activeDisplayedToken, token.focusToken == focus, token.text == text,
                c.activeGhostText == text, c.lastErrorMessage == nil {
                 recovered += 1
-                if await DraftEdit.acceptsOnce(token, in: composer, using: c) { accepted += 1 }
+                if await DraftEdit.acceptsOnce(token, in: composer, using: c, clipped: client == .messages) {
+                    accepted += 1
+                }
             }
             calls += model.calls
             unexpected += chat.unexpectedCalls + chat.unexpectedInsertions

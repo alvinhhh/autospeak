@@ -16,6 +16,56 @@ final class HistoryBoundaryTests: XCTestCase {
                      identity: "chat", now: now, settings: settings)
     }
 
+    func testPageReuseRequiresCurrentSettingsIdentityTimeAndExactRows() {
+        var history = ConversationHistory()
+        var preferences = settings
+        preferences.historyMinutes = 1
+        func reused(_ id: String?, at seconds: Double = 0, chat: String = "a") -> Bool {
+            let rows = [ChatMessage("earlier", author: .me, sentAt: now, id: id),
+                        ChatMessage("tomorrow?", author: .other, sentAt: now, id: "target")]
+            let page = CapturedWindowContext(transcript: "", page: .init(messages: rows))
+            _ = history.read(page, identity: chat, now: now.addingTimeInterval(seconds), settings: preferences)
+            return history.reusedPage
+        }
+        XCTAssertFalse(reused("first"))
+        XCTAssertTrue(reused("first", at: 1))
+        XCTAssertFalse(reused("edited", at: 2))
+        XCTAssertTrue(reused("edited", at: 3))
+        XCTAssertFalse(reused(nil, at: 4))
+        XCTAssertFalse(reused("", at: 5))
+        XCTAssertTrue(reused("", at: 6))
+        preferences.matchMyStyle.toggle()
+        XCTAssertFalse(reused("", at: 7))
+        XCTAssertTrue(reused("", at: 8))
+        XCTAssertFalse(reused("", at: 61))
+        XCTAssertFalse(reused("", at: 62, chat: "b"))
+        XCTAssertTrue(reused("", at: 63, chat: "b"))
+        _ = history.read(.init(transcript: "screen text"), identity: "b", now: now, settings: preferences)
+        XCTAssertFalse(history.reusedPage)
+        XCTAssertFalse(reused("", at: 64, chat: "b"))
+    }
+
+    func testChangingAnIDAtABlockBoundaryInvalidatesThePage() throws {
+        var history = ConversationHistory()
+        func check(_ id: String, text: String = "hello") throws -> ConversationHistory.CheckedPage {
+            let messages = [ChatMessage(text, author: .other, sentAt: now, id: id)]
+            _ = read(messages, into: &history)
+            return try XCTUnwrap(history.checkedPage)
+        }
+        // 28 bytes precede this ID. Exercise an exact fill, a split before
+        // the next length, and fields large enough to bypass the buffer.
+        for size in [8_192 - 29, 8_192 - 28, 8_191, 8_192, 8_193] {
+            let prefix = String(repeating: "x", count: size - 3) + "\0"
+            let original = try check(prefix + "é")
+            XCTAssertEqual(try check(prefix + "é"), original)
+            XCTAssertTrue(history.reusedPage)
+            let edited = try check(prefix + "ê")
+            XCTAssertFalse(history.reusedPage)
+            XCTAssertNotEqual(edited, original)
+            XCTAssertNotEqual(try check(prefix + "ê", text: "hullo"), edited)
+        }
+    }
+
     func testClearingAnAnchorRevealsALongDatedBodyButNotAnUndatedBody() {
         let body = String(repeating: "x", count: 8_192)
         for dated in [true, false] {

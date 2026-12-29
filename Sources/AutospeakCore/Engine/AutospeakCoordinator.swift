@@ -1110,8 +1110,15 @@ import Foundation
                   let last = rows.last(where: { $0.author == .me || $0.author.isIncoming }), last.author.isIncoming {
             // Ignore trailing status rows. Scrolling can also bring back
             // any older sent bubble, not just the one preceding this turn.
-            incomingTail = IncomingTail(focus: focus, incoming: incoming, sentAt: last.sentAt,
-                                        seenIDs: Set(rows.lazy.compactMap { $0.id?.hashValue }),
+            // The page digest includes the presence and exact bytes of every ID.
+            // A fresh read of an unchanged page can reuse the previous set.
+            let seenIDs: Set<Int>
+            if history.reusedPage, let previous, previous.focus == focus, previous.incoming == incoming {
+                seenIDs = previous.seenIDs
+            } else {
+                seenIDs = Set(rows.lazy.compactMap { $0.id?.hashValue })
+            }
+            incomingTail = IncomingTail(focus: focus, incoming: incoming, sentAt: last.sentAt, seenIDs: seenIDs,
                                         expires: now.addingTimeInterval(PreparedReplies.lifetime))
         }
     }

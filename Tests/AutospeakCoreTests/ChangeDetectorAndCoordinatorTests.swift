@@ -653,6 +653,28 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         }
     }
 
+    @MainActor func testRecheckingTheSameQuestionOnlyRemembersIDsOnTheLastPage() async {
+        // A sent row that was already visible must not look like a new answer.
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.instantSuggestions = false
+        for sentID in ["visible", "new"] {
+            let chat = ChatFixture(), question = ChatMessage("tomorrow?", author: .other, id: "target")
+            let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+            await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+            for id in ["initial", "initial", "visible", "visible"] {
+                chat.page = .init(messages: [.init("before", author: .me, id: id), question])
+                await c.pollCaptureIfNeeded(incomingHint: true)
+                XCTAssertNotNil(c.activeDisplayedToken)
+            }
+            chat.page = .init(messages: [.init("before", author: .me, id: sentID)])
+            await c.pollCaptureIfNeeded(incomingHint: true)
+            XCTAssertNil(c.activeDisplayedToken)
+            chat.page = .init(messages: [question])
+            await c.pollCaptureIfNeeded(incomingHint: true)
+            XCTAssertEqual(c.activeDisplayedToken == nil, sentID == "new", sentID)
+        }
+    }
+
     @MainActor func testDefaultAnswerMarksAndIncomingTailDoNotFollowFocus() async {
         let a = ChatMessage("hi", author: .other, id: "a")
         let x = ChatMessage("hey", author: .me, id: "x")
