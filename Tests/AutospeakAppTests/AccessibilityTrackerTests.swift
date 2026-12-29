@@ -13,6 +13,7 @@ final class AccessibilityTrackerTests: XCTestCase {
 
         private(set) var now: Duration = .zero
         private(set) var entries: [Entry] = []
+        var wantsRefresh = false
         weak var source: AccessibilityTracker.RefreshSchedule?
 
         func enqueue(_ delay: Duration, _ action: @escaping @MainActor () -> Void) -> @MainActor () -> Void {
@@ -37,6 +38,51 @@ final class AccessibilityTrackerTests: XCTestCase {
             let action = entries[index].action
             action()
         }
+    }
+
+    @MainActor func testTranscriptHintsSkipIdleWorkAndRecheckDemandAtDelivery() {
+        let queue = RefreshQueue()
+        var callbacks = 0
+        let schedule = AccessibilityTracker.RefreshSchedule(enqueue: queue.enqueue, shouldRefresh: { queue.wantsRefresh }) {
+            callbacks += 1
+        }
+        for _ in 0..<100 {
+            schedule.schedule(after: .milliseconds(50))
+            queue.advance(by: .milliseconds(400))
+        }
+        XCTAssertTrue(queue.entries.isEmpty)
+        XCTAssertEqual(callbacks, 0)
+
+        queue.wantsRefresh = true
+        schedule.schedule(after: .milliseconds(50))
+        schedule.schedule(after: .milliseconds(50))
+        XCTAssertEqual(queue.entries.count, 1)
+        queue.wantsRefresh = false
+        queue.advance(by: .milliseconds(50))
+        XCTAssertEqual(callbacks, 0)
+
+        queue.wantsRefresh = true
+        schedule.schedule(after: .milliseconds(50))
+        queue.advance(by: .milliseconds(49))
+        XCTAssertEqual(callbacks, 0)
+        queue.advance(by: .milliseconds(1))
+        XCTAssertEqual(callbacks, 1)
+    }
+
+    @MainActor func testCancelledTranscriptHintCannotConsumeNextComposersCheck() {
+        let queue = RefreshQueue()
+        var callbacks = 0
+        let schedule = AccessibilityTracker.RefreshSchedule(enqueue: queue.enqueue) { callbacks += 1 }
+        schedule.schedule(after: .milliseconds(400))
+        schedule.cancel()
+        XCTAssertTrue(queue.entries[0].cancelled)
+        schedule.schedule(after: .milliseconds(50))
+        queue.deliver(0)
+        XCTAssertEqual(callbacks, 0)
+        queue.advance(by: .milliseconds(50))
+        XCTAssertEqual(callbacks, 1)
+        queue.advance(by: .milliseconds(350))
+        XCTAssertEqual(callbacks, 1)
     }
 
     @MainActor func testRefreshEventsCoalesceAtFirstEightMillisecondDeadline() {

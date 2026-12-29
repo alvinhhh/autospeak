@@ -43,12 +43,45 @@ struct DraftPresentationTiming {
 struct MenuTickSchedule {
   private(set) var deadline: Date?
   private var heartbeat: Date?
+  private var nextIdleCheck = Date.distantPast
+
+  struct ChatDemand {
+    let needsHeartbeat: Bool
+    let wantsTranscript: Bool
+    let canPoll: Bool
+
+    init(hasActiveSnapshot: Bool, canSuggestInline: Bool, needsInlineCheck: Bool,
+         busy: Bool, detailsOpen: Bool, temporaryReply: Bool, checkingPage: Bool) {
+      // Keep recovery alive during a focus transition or an in-flight operation.
+      needsHeartbeat = !hasActiveSnapshot || needsInlineCheck || busy || detailsOpen
+      wantsTranscript = canSuggestInline && needsInlineCheck && !detailsOpen
+      canPoll = wantsTranscript && (!busy || temporaryReply && !checkingPage)
+    }
+  }
+
+  // An unchanged AX read can also retry the keyboard tap and check permissions.
+  // Keep bursts of AX notifications from triggering repeated permission queries.
+  func needsIdleCheck(now: Date) -> Bool {
+    deadline == nil && now >= nextIdleCheck
+  }
+
+  mutating func checkedAccess(now: Date) {
+    nextIdleCheck = now.addingTimeInterval(1.5)
+  }
 
   static func needsPermissionPolling(
     permissionsMissing: Bool, enabled: Bool,
     windows: @autoclosure () -> [(isVisible: Bool, isMiniaturized: Bool)]
   ) -> Bool {
     permissionsMissing && (enabled || windows().contains { $0.isVisible && !$0.isMiniaturized })
+  }
+
+  mutating func update(now: Date, chat: ChatDemand?, waitingOnPermission: Bool,
+                       guidingPermission: Bool, nextPoll: Date) -> Bool {
+    let active = waitingOnPermission || chat?.needsHeartbeat == true
+    let canPoll = chat?.canPoll == true
+    let interval = guidingPermission && !canPoll ? 0.6 : 1.5
+    return update(now: now, heartbeatInterval: active ? interval : nil, nextPoll: canPoll ? nextPoll : nil)
   }
 
   /// Retain the heartbeat until a tick consumes it. Poll deadlines can move in either direction.
@@ -257,9 +290,27 @@ struct MenuTickSchedule {
     tracker.onAppDeparture = { [weak self] in self?.dropFocus(appSwitch: true) }
     tracker.onPrivacyBoundary = { [weak self] in self?.c.discardPreparedReplies() }
     tracker.onDiscardInterruptedReply = { [weak self] in self?.c.discardInterruptedReply() }
+    tracker.onStableFocus = { [weak self] in
+      guard let self, self.tracking, let snapshot = self.latest,
+            self.tickSchedule.needsIdleCheck(now: self.pollClock.now) else { return }
+      // The successful AX read already checked Accessibility access.
+      guard self.chatDemand?.needsHeartbeat == false, self.capture.hasScreenRecordingPermission() else {
+        self.tick()
+        return
+      }
+      self.tickSchedule.checkedAccess(now: self.pollClock.now)
+      if snapshot.hasKeyboardFocus { self.keyboard.start() }
+    }
     tracker.onSnapshotChange = { [weak self] snapshot in
       guard let self else { return }
-      guard let snapshot else { self.dropFocus(appSwitch: false); return }
+      guard let snapshot else {
+        self.dropFocus(appSwitch: false)
+        // Finish any synchronous focus reset before stopping the tracker.
+        if self.tracking && !AXIsProcessTrusted() {
+          DispatchQueue.main.async { [weak self] in self?.tick() }
+        }
+        return
+      }
       let firstVisit = self.latest?.focusToken != snapshot.focusToken
       let keepPreview = self.c.canKeepPreview(whenFocusing: snapshot) &&
         self.lastRender?.snapshot == self.c.activeSnapshot && self.lastRender?.text == self.c.activeGhostText
@@ -284,9 +335,10 @@ struct MenuTickSchedule {
           self.tick()
           return
         }
+        self.tickSchedule.checkedAccess(now: self.pollClock.now)
         if snapshot.hasKeyboardFocus { self.keyboard.start() } else { self.keyboard.stop() }
         await self.c.handleFocusUpdate(snapshot)
-        guard !Task.isCancelled, snapshot.canSuggestInline, self.latest == snapshot,
+        guard !Task.isCancelled, snapshot.canSuggestInline, self.c.needsInlineCheck, self.latest == snapshot,
               !keepPreview || (!self.c.isBusy && !self.c.isGhostVisible) else { return }
         let prewarm = firstVisit && self.c.shouldPrewarmLocalModel
         if prewarm { self.localBackend?.prewarm() }
@@ -296,11 +348,11 @@ struct MenuTickSchedule {
            self.c.shouldPrewarmLocalModel { self.localBackend?.prewarm() }
       }
     }
+    tracker.needsTranscriptCheck = { [weak self] in self?.chatDemand?.wantsTranscript == true }
     tracker.onTranscriptChange = { [weak self] in
-      guard let self, let snapshot = self.latest, snapshot.canSuggestInline, !self.c.isDetailsOpen,
-            self.c.needsInlineCheck else { return }
+      guard let self, let snapshot = self.latest else { return }
       Task { [weak self] in
-        guard let self, self.latest == snapshot else { return }
+        guard let self, self.latest == snapshot, self.chatDemand?.wantsTranscript == true else { return }
         if self.c.isGenerating { await self.c.checkIncomingWhileGenerating() }
         if self.latest == snapshot { await self.poll(incomingHint: true) }
       }
@@ -410,6 +462,13 @@ struct MenuTickSchedule {
     scheduleTick()
   }
 
+  private var chatDemand: MenuTickSchedule.ChatDemand? {
+    guard tracking, let latest, suspendedUntil.isEmpty, c.config.isEnabled else { return nil }
+    return .init(hasActiveSnapshot: c.activeSnapshot != nil, canSuggestInline: latest.canSuggestInline,
+                 needsInlineCheck: c.needsInlineCheck, busy: c.isBusy, detailsOpen: c.isDetailsOpen,
+                 temporaryReply: c.showingTemporaryReply, checkingPage: c.isCheckingPage)
+  }
+
   private func scheduleTick() {
     let now = pollClock.now
     let waitingOnPermission = MenuTickSchedule.needsPermissionPolling(
@@ -418,12 +477,10 @@ struct MenuTickSchedule {
         guard let window else { return nil }
         return (isVisible: window.isVisible, isMiniaturized: window.isMiniaturized)
       })
-    let active = suspendedUntil.isEmpty && (waitingOnPermission || (tracking && latest != nil))
-    let canPoll = latest?.canSuggestInline == true && (!c.isBusy || c.showingTemporaryReply && !c.isCheckingPage) && !c.isDetailsOpen &&
-      c.needsInlineCheck
-    let heartbeatInterval = canPoll || guide?.stage.permission == nil ? 1.5 : 0.6
-    guard tickSchedule.update(now: now, heartbeatInterval: active ? heartbeatInterval : nil,
-                              nextPoll: canPoll ? nextPoll : nil) else { return }
+    let demand = chatDemand
+    if demand?.wantsTranscript != true { tracker.cancelTranscriptCheck() }
+    guard tickSchedule.update(now: now, chat: demand, waitingOnPermission: suspendedUntil.isEmpty && waitingOnPermission,
+                              guidingPermission: guide?.stage.permission != nil, nextPoll: nextPoll) else { return }
     timer?.invalidate()
     timer = nil
     guard let delay = tickSchedule.fireDelay(now: pollClock.now) else { return }
@@ -446,6 +503,7 @@ struct MenuTickSchedule {
     defer { scheduleTick() }
     let ax = AXIsProcessTrusted()
     let sc = capture.hasScreenRecordingPermission()
+    tickSchedule.checkedAccess(now: pollClock.now)
     let shouldTrack = ax && sc && c.config.isEnabled
     if shouldTrack != tracking {
       tracking = shouldTrack
@@ -478,27 +536,31 @@ struct MenuTickSchedule {
     }
     if snapshot.hasKeyboardFocus { keyboard.start() }
     let now = pollClock.now
-    if c.showingTemporaryReply, !c.isCheckingPage, now >= nextPoll {
-      nextPoll = now.addingTimeInterval(c.config.conversation.checkInterval)
+    guard now >= nextPoll, chatDemand?.canPoll == true else { return }
+    // Reserve the retry before queuing work so this tick cannot enqueue it twice.
+    nextPoll = now.addingTimeInterval(c.config.conversation.checkInterval)
+    if c.showingTemporaryReply {
       Task { [weak self] in
-        guard let self, self.latest == snapshot else { return }
+        guard let self, self.latest == snapshot, self.c.showingTemporaryReply else { return }
         await self.c.checkIncomingWhileGenerating()
         if self.latest == snapshot, !self.c.isBusy, !self.c.isGhostVisible {
           await self.poll(incomingHint: true)
         }
       }
-    } else if now >= nextPoll && !c.isBusy && !c.isDetailsOpen {
-      // Reserve the retry before queuing work so this tick does not schedule another immediate poll.
-      nextPoll = now.addingTimeInterval(c.config.conversation.checkInterval)
-      Task { [weak self] in await self?.poll() }
+    } else {
+      Task { [weak self] in
+        guard let self, self.latest == snapshot else { return }
+        await self.poll()
+      }
     }
   }
 
   private func render() {
     if nextPoll == .distantFuture && (!c.isBusy || c.showingTemporaryReply) && c.isGhostVisible && !c.isDetailsOpen {
       nextPoll = pollClock.now.addingTimeInterval(c.config.conversation.checkInterval)
-      scheduleTick()
     }
+    // A manual reply can appear or be dismissed without any AX focus change.
+    scheduleTick()
     renderInline()
     if c.isDetailsOpen, let s = c.activeSnapshot {
       details().show(at: s.windowFrameAX)
@@ -678,6 +740,7 @@ struct MenuTickSchedule {
     overlay?.hide()
     keyboard.update(c, enabled: false, ghostRendered: false, isGhostTruncated: false)
     c.clearMemory()
+    scheduleTick()
   }
 
   @objc func demo() {

@@ -11,6 +11,75 @@ final class PermissionPollingTests: XCTestCase {
         MenuTickSchedule.needsPermissionPolling(permissionsMissing: missing, enabled: enabled, windows: windows)
     }
 
+    private func chat(inline: Bool = false, active: Bool = true, eligible: Bool = true,
+                      busy: Bool = false, details: Bool = false, temporary: Bool = false,
+                      checking: Bool = false) -> MenuTickSchedule.ChatDemand {
+        .init(hasActiveSnapshot: active, canSuggestInline: eligible, needsInlineCheck: inline,
+              busy: busy, detailsOpen: details, temporaryReply: temporary, checkingPage: checking)
+    }
+
+    func testManualIdleUsesExistingFocusChecksWithoutMenuWakeups() {
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        var schedule = MenuTickSchedule()
+        let idle = chat()
+        XCTAssertFalse(idle.canPoll)
+        XCTAssertFalse(idle.wantsTranscript)
+        schedule.checkedAccess(now: start)
+        var checks = 0
+        for second in 1...60 {
+            let now = start.addingTimeInterval(Double(second))
+            XCTAssertFalse(schedule.update(now: now, chat: idle, waitingOnPermission: false,
+                                           guidingPermission: false, nextPoll: .distantPast))
+            XCTAssertNil(schedule.fireDelay(now: now))
+            if schedule.needsIdleCheck(now: now) {
+                checks += 1
+                schedule.checkedAccess(now: now)
+            }
+            XCTAssertFalse(schedule.needsIdleCheck(now: now))
+        }
+        XCTAssertEqual(checks, 30)
+    }
+
+    func testReplyAndPermissionTransitionsRearmAndCancelWithoutFocusChange() {
+        let now = Date(timeIntervalSinceReferenceDate: 1_000)
+        var schedule = MenuTickSchedule()
+        let debounce = now.addingTimeInterval(0.12)
+        func update(_ demand: MenuTickSchedule.ChatDemand?, permission: Bool = false) {
+            XCTAssertTrue(schedule.update(now: now, chat: demand, waitingOnPermission: permission,
+                                          guidingPermission: permission, nextPoll: debounce))
+        }
+        update(chat(inline: true))
+        XCTAssertEqual(schedule.deadline, debounce)
+        XCTAssertFalse(schedule.needsIdleCheck(now: now))
+        update(chat())
+        XCTAssertNil(schedule.deadline)
+        update(chat(inline: true, busy: true, temporary: true))
+        XCTAssertEqual(schedule.deadline, debounce)
+        update(chat(inline: true, busy: true, temporary: true, checking: true))
+        XCTAssertEqual(schedule.deadline, now.addingTimeInterval(1.5))
+        update(chat())
+        XCTAssertNil(schedule.deadline)
+        update(nil, permission: true)
+        XCTAssertEqual(schedule.deadline, now.addingTimeInterval(0.6))
+        update(chat())
+        XCTAssertNil(schedule.deadline)
+    }
+
+    func testRecoveryDoesNotQueueIneligiblePollsOrLoseGenerationHints() {
+        for demand in [chat(active: false), chat(busy: true), chat(inline: true, details: true),
+                       chat(inline: true, eligible: false)] {
+            XCTAssertTrue(demand.needsHeartbeat)
+            XCTAssertFalse(demand.canPoll)
+            XCTAssertFalse(demand.wantsTranscript)
+        }
+        let generating = chat(inline: true, busy: true)
+        XCTAssertTrue(generating.wantsTranscript)
+        XCTAssertFalse(generating.canPoll)
+        let ready = chat(inline: true)
+        XCTAssertTrue(ready.wantsTranscript)
+        XCTAssertTrue(ready.canPoll)
+    }
+
     func testPausedPermissionChecksStopForHiddenOrMinimizedWindows() {
         for windows in [[], [hidden], [minimized], [hidden, minimized], [minimized, hidden], [minimized, minimized]] {
             XCTAssertFalse(needsPolling(windows))

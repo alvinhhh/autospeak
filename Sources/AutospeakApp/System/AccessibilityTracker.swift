@@ -5,6 +5,7 @@ import Carbon
 
 @MainActor final class AccessibilityTracker: NSObject {
   var onSnapshotChange: ((FocusedComposerSnapshot?) -> Void)?
+  var onStableFocus: (() -> Void)?
   var onAppDeparture: (() -> Void)?
   var onPrivacyBoundary: (() -> Void)?
   var onDiscardInterruptedReply: (() -> Void)?
@@ -41,6 +42,7 @@ import Carbon
       if !Task.isCancelled { self?.endInterruption() }
     }
   }
+  var needsTranscriptCheck: () -> Bool = { false }
   var onTranscriptChange: (() -> Void)?
 
   private let configProvider: () -> AutospeakConfig
@@ -61,7 +63,15 @@ import Carbon
   private var observedWindow: AXUIElement?
   private var observedPID: pid_t?
   private var observedTranscript: TranscriptWatch?
-  private var transcriptTask: Task<Void, Never>?
+  private let retryClock = ElapsedClock()
+  private lazy var transcriptSchedule = RefreshSchedule(shouldRefresh: { [weak self] in
+    guard let self, self.activeFocusToken != nil else { return false }
+    return self.needsTranscriptCheck()
+  }) { [weak self] in
+    guard let self else { return }
+    self.nextTranscriptCheck = self.retryClock.now.addingTimeInterval(0.4)
+    self.onTranscriptChange?()
+  }
   private var nextTranscriptCheck = Date.distantPast
   private static let transcriptEvents = ["AXRowCountChanged", "AXLiveRegionChanged", "AXValueChanged", "AXCreated"]
   private var enhancedPID: pid_t?
@@ -142,10 +152,8 @@ import Carbon
   }
 
   private func detach() {
-    transcriptTask?.cancel()
-    transcriptTask = nil
+    cancelTranscriptCheck()
     observedTranscript = nil
-    nextTranscriptCheck = .distantPast
     if let observer {
       CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
     }
@@ -167,6 +175,7 @@ import Carbon
   }
 
   func clearCachedFocus() {
+    cancelTranscriptCheck()
     endInterruption()
     active = nil
   }
@@ -209,16 +218,12 @@ import Carbon
   }
 
   private func scheduleTranscriptCheck() {
-    guard transcriptTask == nil, let token = activeFocusToken else { return }
-    let delay = max(0.05, nextTranscriptCheck.timeIntervalSinceNow)
-    transcriptTask = Task { [weak self] in
-      try? await Task.sleep(for: .seconds(delay))
-      guard !Task.isCancelled, let self else { return }
-      self.transcriptTask = nil
-      guard self.activeFocusToken == token else { return }
-      self.nextTranscriptCheck = Date().addingTimeInterval(0.4)
-      self.onTranscriptChange?()
-    }
+    transcriptSchedule.schedule(after: .seconds(max(0.05, nextTranscriptCheck.timeIntervalSince(retryClock.now))))
+  }
+
+  func cancelTranscriptCheck() {
+    transcriptSchedule.cancel()
+    nextTranscriptCheck = .distantPast
   }
 
   /// Verifies that `snapshot` still maps to the exact focused `AXUIElement`, conversation metadata, geometry, and (optionally) exact draft state.
@@ -723,21 +728,21 @@ import Carbon
     let lowerID = id.lowercased()
     let isElectronApp = lowerID.contains("discord")
     let isChromiumBrowser = ["chrome", "brave", "edgemac", "thebrowser.browser", "chromium"].contains(where: lowerID.contains)
-    if (isElectronApp || isChromiumBrowser), enhancedPID != pid, Date() >= nextEnhanceRetryAt {
+    if (isElectronApp || isChromiumBrowser), enhancedPID != pid, retryClock.now >= nextEnhanceRetryAt {
       if Self.element(Self.attr(root, "AXFocusedUIElement")) != nil {
         enhancedPID = pid
       } else if isElectronApp {
         if AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success {
           enhancedPID = pid
         } else {
-          nextEnhanceRetryAt = Date().addingTimeInterval(2.0)
+          nextEnhanceRetryAt = retryClock.now.addingTimeInterval(2.0)
         }
       } else {
         // Only enable AXEnhancedUserInterface on Chromium browsers if the focused element isn't already exposed.
         if AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) == .success {
           enhancedPID = pid
         } else {
-          nextEnhanceRetryAt = Date().addingTimeInterval(2.0)
+          nextEnhanceRetryAt = retryClock.now.addingTimeInterval(2.0)
         }
       }
     }
@@ -890,6 +895,7 @@ import Carbon
     typealias Enqueue = @MainActor (Duration, @escaping Action) -> Action
 
     private let enqueue: Enqueue
+    private let shouldRefresh: @MainActor () -> Bool
     private let read: Action
     private var scheduledID: UUID?
     private var cancelScheduled: Action?
@@ -901,8 +907,9 @@ import Carbon
         action()
       }
       return { task.cancel() }
-    }, read: @escaping Action) {
+    }, shouldRefresh: @escaping @MainActor () -> Bool = { true }, read: @escaping Action) {
       self.enqueue = enqueue
+      self.shouldRefresh = shouldRefresh
       self.read = read
     }
 
@@ -920,15 +927,15 @@ import Carbon
       read()
     }
 
-    func schedule() {
-      guard scheduledID == nil else { return }
+    func schedule(after delay: @autoclosure () -> Duration = .milliseconds(8)) {
+      guard scheduledID == nil, shouldRefresh() else { return }
       let id = UUID()
       scheduledID = id
-      cancelScheduled = enqueue(.milliseconds(8)) { [weak self] in
+      cancelScheduled = enqueue(delay()) { [weak self] in
         guard let self, self.scheduledID == id else { return }
         self.scheduledID = nil
         self.cancelScheduled = nil
-        self.refresh()
+        if self.shouldRefresh() { self.read() }
       }
     }
   }
@@ -1009,8 +1016,15 @@ import Carbon
       timer?.tolerance = delay * 0.1
     }
     let next = result?.snapshot
-    if next?.matchesComposer(old) == true { return }
-    if next != old { onSnapshotChange?(next) }
+    if next?.matchesComposer(old) == true {
+      onStableFocus?()
+    } else if next != old {
+      // A route change can reuse both the AX observer and the field. Edits
+      // within one composer still share the transcript rate limit.
+      transcriptSchedule.cancel()
+      if next?.focusToken != old?.focusToken { nextTranscriptCheck = .distantPast }
+      onSnapshotChange?(next)
+    }
   }
 
   func currentDisplayDescriptors() -> [DisplayDescriptor] {
