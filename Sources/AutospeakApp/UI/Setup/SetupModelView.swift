@@ -6,7 +6,7 @@ struct SetupModelView: View {
   @ObservedObject var session: SettingsSession
 
   private var provider: ReplyProvider { guide.cli.provider }
-  private var present: Bool { guide.found?[provider] != nil }
+  private var present: Bool { guide.executable(for: provider) != nil }
 
   private func choice(_ title: String, _ subtitle: String?, local: Bool) -> some View {
     let selected = guide.local == local
@@ -44,13 +44,12 @@ struct SetupModelView: View {
   }
 
   private var providerDescription: String {
-    if let found = guide.found {
-      let names = ReplyProvider.allCases.filter { found[$0] != nil }.map(\.title)
-      if names.isEmpty { return "No tools found" }
-      if names.count > 3 { return "\(names.count) tools found" }
-      return names.formatted(.list(type: .and))
+    let names = ReplyProvider.allCases.filter { guide.executable(for: $0) != nil }.map(\.title)
+    if names.isEmpty {
+      return ReplyProvider.allCases.contains(where: guide.checking) ? "Checking for installed tools…" : "No tools found"
     }
-    return "Checking for installed tools…"
+    if names.count > 3 { return "\(names.count) tools found" }
+    return names.formatted(.list(type: .and))
   }
 
   private func chooseExecutable() {
@@ -68,34 +67,54 @@ struct SetupModelView: View {
       HStack {
         Picker("Provider", selection: Binding(get: { provider }, set: { guide.selectProvider($0) })) {
           ForEach(ReplyProvider.allCases, id: \.self) { item in
-            Text(item.title + ((guide.found?[item] == nil) ? "" : " · Found")).tag(item)
+            Text(item.title + (guide.executable(for: item) == nil ? "" : " · Found")).tag(item)
           }
         }
         .accessibilityIdentifier("setup.provider")
-        if guide.found != nil && !present {
+        if !present {
           Button("Choose File…", action: chooseExecutable)
         }
       }
-      if guide.found == nil {
-        ProgressView().controlSize(.small).accessibilityLabel("Checking for installed tools")
+      if guide.checking(provider) {
+        HStack {
+          ProgressView().controlSize(.small).accessibilityLabel("Checking for \(provider.title)")
+          if guide.cli.customPath != nil { Button("Reset") { guide.setExecutable("") } }
+        }
       } else if !present {
         HStack {
-          SettingsHint("Install \(provider.title) or choose a trusted \(provider.command) executable.")
+          SettingsHint(guide.unavailableHint(for: provider))
           Spacer()
           if guide.cli.customPath != nil { Button("Reset") { guide.setExecutable("") } }
           Button("Check Again") { Task { await guide.detectProviders() } }
         }
       } else {
-        if provider.requiresModel || !guide.cli.model.isEmpty {
-          LabeledContent("Model") {
-            TextField("Model ID", text: Binding(get: { guide.cli.model }, set: { value in
-              guide.cli.changeModel(value, config: guide.original)
-            }), prompt: Text(provider.modelHint))
-            .textFieldStyle(.roundedBorder).labelsHidden()
+        LabeledContent(provider.requiresModel ? "Model ID" : "Model ID (optional)") {
+          HStack(spacing: 6) {
+            TextField("Model ID", text: Binding(get: { guide.cli.model }, set: { guide.selectModel($0) }),
+                      prompt: Text(provider.modelHint))
+              .textFieldStyle(.roundedBorder).labelsHidden()
+              .accessibilityIdentifier("setup.modelID")
+            if provider == .codex, !session.models.isEmpty {
+              Menu {
+                Button("Codex default") { guide.selectModel("") }
+                Divider()
+                ForEach(session.models) { model in
+                  Button(model.name) { guide.selectModel(model.id) }
+                }
+              } label: {
+                Image(systemName: "chevron.down")
+              }
+              .menuIndicator(.hidden).fixedSize()
+              .accessibilityLabel("Choose a Codex model")
+              .help("Choose a Codex model")
+            }
           }
         }
+        .task(id: provider) {
+          if provider == .codex { await session.loadCatalog(ifUnchangedFrom: guide.original) }
+        }
         if !guide.cli.valid {
-          SettingsHint("Enter a valid model ID.")
+          SettingsHint(guide.cli.model.isEmpty ? "Enter a model ID." : "Use a model ID without spaces or command flags.")
         }
       }
     }
@@ -118,6 +137,6 @@ struct SetupModelView: View {
         SettingsHint(guide.localRoutingNote)
       }
     }
-    .task(id: [provider.rawValue, guide.cli.path, String(guide.local)]) { await guide.detectProviders() }
+    .task(id: guide.lookupTargets) { await guide.detectProviders() }
   }
 }

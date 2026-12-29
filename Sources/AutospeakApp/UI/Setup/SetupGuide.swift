@@ -137,7 +137,9 @@ struct SetupLaunch {
   @Published var cli: CLISelection
   @Published var apps: Set<SupportedChatApp>
   @Published var automatic: Bool
-  @Published private(set) var found: [ReplyProvider: URL]?
+  typealias Tool = ExecutableChecks.Tool
+  @Published private var tools = [Tool: ExecutableChecks.Result]()
+  @Published private(set) var confirmation: Task<Void, Never>?
   @Published private(set) var needsRestart = false
   @Published private(set) var openFailed = false
   @Published private(set) var restarting = false
@@ -149,14 +151,14 @@ struct SetupLaunch {
   private var completed = false
   private var lookupVersion = 0
   private var choseProvider = false
-  private let resolve: @Sendable (ReplyProvider, String?) -> URL?
+  private let checks: ExecutableChecks
   private let openURL: (URL) -> Bool
   private var restore: Stage = .model
   private var permissionVisit = 0
 
   init(config: AutospeakConfig, session: SettingsSession, purpose: Purpose,
        skipWelcome: Bool = false, asked: Set<MacPermission> = [], appURL: URL? = Bundle.main.bundleURL,
-       resolve: @escaping @Sendable (ReplyProvider, String?) -> URL? = { $0.executable(custom: $1) },
+       resolve: ExecutableChecks.Resolver? = nil, checkTimeout: Duration = .seconds(4),
        openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
        relaunch: ((URL) async -> Bool)? = nil,
        resetPermission: ((MacPermission) async -> Bool)? = nil,
@@ -168,7 +170,7 @@ struct SetupLaunch {
     self.original = config
     self.session = session
     self.appURL = appURL?.isFileURL == true && appURL?.pathExtension == "app" ? appURL : nil
-    self.resolve = resolve
+    checks = resolve.map { ExecutableChecks(timeout: checkTimeout, resolve: $0) } ?? .shared
     self.openURL = openURL
     self.asked = asked
     self.relaunch = relaunch
@@ -193,11 +195,11 @@ struct SetupLaunch {
   }
 
   var canContinue: Bool {
-    guard !completed, !recovering else { return false }
+    guard !completed, !recovering, !checkingChoice else { return false }
     if stage == .welcome || stage.permission != nil { return true }
     guard session.access.ready else { return false }
     if purpose == .repair { return true }
-    guard local ? session.local == .ready : (found?[cli.provider] != nil && cli.valid) else { return false }
+    guard local ? session.local == .ready : (executable(for: cli.provider) != nil && cli.valid) else { return false }
     return stage != .apps || !apps.isEmpty
   }
 
@@ -208,9 +210,12 @@ struct SetupLaunch {
   func applying(to current: AutospeakConfig) -> AutospeakConfig {
     if purpose == .repair { return current }
     var config = current
-    let editedCLI = !local && cli != CLISelection(original, models: session.models)
     let changedRoute = purpose == .firstRun || local != original.usesLocalModel
-    if !local && (changedRoute || editedCLI) { config = cli.applying(to: current) }
+    // A catalog arriving during setup can change how the same ID is displayed.
+    // Apply only edited tool settings. The Models page owns speed preferences.
+    if !local && (changedRoute || cli.applyingTool(to: original) != original) {
+      config = cli.applyingTool(to: current)
+    }
     if changedRoute && config.usesLocalModel != local {
       config.setInlineRoute(onDevice: local)
       // Local setup includes Refresh unless the user chose the tool for it.
@@ -236,21 +241,25 @@ struct SetupLaunch {
     var config = original
     config.provider = provider
     cli = CLISelection(config, models: session.models)
-    found = nil
+  }
+
+  func selectModel(_ value: String) {
+    var selection = cli
+    selection.changeModel(value, config: original)
+    // The setup field is always editable. An empty ID selects the tool's default.
+    if selection.model.isEmpty { selection.custom = false }
+    cli = selection
   }
 
   func chooseLocal(_ value: Bool) {
-    if value != local, cli.provider == original.provider, cli.customPath != original.providerExecutable {
-      // A path edited on the tool card is not applied when choosing local replies.
-      found = nil
-    }
     local = value
     suggestInstalledProvider()
   }
 
   var localRoutingNote: String {
     let config = proposal
-    if let found, found[config.provider] == nil || !config.provider.acceptsModel(config.providerModel) {
+    if !checking(config.provider),
+       executable(for: config.provider) == nil || !config.provider.acceptsModel(config.providerModel) {
       return config.refreshesOnDevice ? "More Details requires a command-line tool."
         : "Refresh and More Details require a command-line tool."
     }
@@ -270,40 +279,58 @@ struct SetupLaunch {
     return config.refreshesOnDevice ? "\(tool) \(refresh)" : tool
   }
 
-  private func suggestInstalledProvider() {
-    guard purpose == .firstRun, !local, !choseProvider, let found, found[cli.provider] == nil,
-          let provider = ReplyProvider.allCases.first(where: { found[$0] != nil }) else { return }
+  private func tool(_ provider: ReplyProvider) -> Tool {
+    if !local, cli.provider == provider { return Tool(provider: provider, path: cli.customPath) }
     var config = original
     config.provider = provider
-    cli = CLISelection(config, models: session.models)
+    return Tool(provider: provider, path: config.providerExecutable)
+  }
+
+  var lookupTargets: [Tool] { ReplyProvider.allCases.map(tool) }
+  func checking(_ provider: ReplyProvider) -> Bool { tools[tool(provider)] == nil }
+  func executable(for provider: ReplyProvider) -> URL? { tools[tool(provider)]?.executable }
+  func unavailableHint(for provider: ReplyProvider) -> String {
+    (tools[tool(provider)] ?? .missing).hint(for: provider)
+  }
+
+  private func suggestInstalledProvider() {
+    guard purpose == .firstRun, !local, !choseProvider,
+          !checking(cli.provider), executable(for: cli.provider) == nil else { return }
+    // Prefer the same tool regardless of which filesystem check finished first.
+    for provider in ReplyProvider.allCases {
+      if checking(provider) { return }
+      if executable(for: provider) != nil {
+        var config = original
+        config.provider = provider
+        cli = CLISelection(config, models: session.models)
+        return
+      }
+    }
   }
 
   /// Inspect files only. Never run a provider or a sign-in command during setup.
   func detectProviders() async {
+    guard !Task.isCancelled, !completed, !checkingChoice else { return }
     lookupVersion &+= 1
     let version = lookupVersion
-    let selection = cli
-    let onDevice = local
-    let config = onDevice ? original : cli.applying(to: original)
-    let resolve = self.resolve
-    let result = await Task.detached(priority: .userInitiated) {
-      var result = [ReplyProvider: URL]()
-      for provider in ReplyProvider.allCases {
-        var target = config
-        target.provider = provider
-        result[provider] = resolve(provider, target.providerExecutable)
+    let targets = lookupTargets
+    let checks = self.checks
+    tools.removeAll()
+    await withTaskGroup(of: (Tool, ExecutableChecks.Result).self) { group in
+      for target in targets {
+        _ = group.addTaskUnlessCancelled { (target, await checks.check(target)) }
       }
-      return result
-    }.value
-    guard version == lookupVersion, !Task.isCancelled, local == onDevice,
-          cli.provider == selection.provider, cli.customPath == selection.customPath else { return }
-    found = result
-    suggestInstalledProvider()
+      for await (target, result) in group {
+        guard !Task.isCancelled, version == lookupVersion, !completed else { group.cancelAll(); return }
+        guard target == tool(target.provider) else { continue }
+        tools[target] = result
+        suggestInstalledProvider()
+      }
+    }
   }
 
   func setExecutable(_ path: String) {
     choseProvider = true
-    found = nil
     cli.path = path
   }
 
@@ -314,6 +341,7 @@ struct SetupLaunch {
     if let missing = access.missing {
       let next = Stage(missing)
       guard stage != next else { return }
+      cancelConfirmation()
       if stage.permission == nil { restore = stage }
       stage = next
     } else if stage.permission != nil {
@@ -437,6 +465,7 @@ struct SetupLaunch {
 
   func back() {
     guard !completed, !recovering, purpose != .repair else { return }
+    cancelConfirmation()
     if stage == .apps { stage = .model }
     else { stage = .welcome }
     restore = .model
@@ -444,8 +473,41 @@ struct SetupLaunch {
     clearFailures()
   }
 
+  var checkingChoice: Bool { confirmation != nil }
+
+  func cancelConfirmation() {
+    guard let confirmation else { return }
+    confirmation.cancel()
+    self.confirmation = nil
+  }
+
+  private func confirmTool(_ expected: URL) {
+    let selected = cli
+    let approved = proposal
+    let target = tool(selected.provider)
+    confirmation = Task { [weak self, checks] in
+      let current = await checks.check(target)
+      guard !Task.isCancelled, let self else { return }
+      self.confirmation = nil
+      guard self.stage == .apps, !self.local, self.cli == selected, self.proposal == approved else { return }
+      guard current.executable == expected, self.executable(for: selected.provider) == expected else {
+        self.tools[target] = current == .timedOut ? .timedOut : nil
+        self.stage = .model
+        return
+      }
+      self.refreshAccess()
+      guard self.stage == .apps, self.canContinue, self.proposal == approved else { return }
+      self.finish()
+    }
+  }
+
+  private func finish() {
+    completed = true
+    onFinish(proposal)
+  }
+
   func advance() {
-    guard !completed, !recovering else { return }
+    guard !completed, !recovering, !checkingChoice else { return }
     if stage == .welcome {
       if purpose == .firstRun { onStart() }
       stage = session.access.missing.map(Stage.init) ?? .model
@@ -464,9 +526,9 @@ struct SetupLaunch {
         stage = .model
         return
       }
-      if !local && resolve(cli.provider, cli.customPath) != found?[cli.provider] {
-        found = nil
-        stage = .model
+      if !local {
+        guard let expected = executable(for: cli.provider) else { stage = .model; return }
+        if canContinue { confirmTool(expected) }
         return
       }
     }
@@ -477,7 +539,6 @@ struct SetupLaunch {
       return
     }
     guard stage == .apps else { return }
-    completed = true
-    onFinish(proposal)
+    finish()
   }
 }

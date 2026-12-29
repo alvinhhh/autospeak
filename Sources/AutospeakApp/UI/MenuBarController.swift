@@ -990,6 +990,7 @@ struct MenuTickSchedule {
   func windowWillClose(_ notification: Notification) {
     guard let window = notification.object as? NSWindow else { return }
     if window === setupWindow {
+      guide?.cancelConfirmation()
       permissionDrag?.dismiss()
       permissionDrag = nil
       setupWindow = nil

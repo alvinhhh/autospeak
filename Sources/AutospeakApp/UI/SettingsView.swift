@@ -94,8 +94,8 @@ enum LocalAvailability {
     self.signedIn = signedIn
   }
 
-  /// First run and permission repair need no model catalog. Load it off the
-  /// main thread only when Models opens, without overwriting a staged edit.
+  /// Load the local catalog only when a model picker needs it, without
+  /// overwriting an edit already in progress.
   func loadCatalog(ifUnchangedFrom config: AutospeakConfig) async {
     guard !catalogLoaded else { return }
     let result = await Task.detached(priority: .userInitiated) { CodexModel.available() }.value

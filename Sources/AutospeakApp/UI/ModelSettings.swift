@@ -41,11 +41,16 @@ struct CLISelection: Equatable {
     valid && (!usesSpeed(in: config) || speeds(in: models).contains(speed))
   }
 
-  func applying(to current: AutospeakConfig) -> AutospeakConfig {
+  func applyingTool(to current: AutospeakConfig) -> AutospeakConfig {
     var result = current
     result.provider = provider
     result.providerModel = model.isEmpty ? nil : model
     result.providerExecutable = customPath
+    return result
+  }
+
+  func applying(to current: AutospeakConfig) -> AutospeakConfig {
+    var result = applyingTool(to: current)
     if usesSpeed(in: current) { result.inlineSpeed = speed }
     return result
   }
@@ -83,7 +88,8 @@ struct ModelSettings: View {
   @ObservedObject var c: AutospeakCoordinator
   @ObservedObject var session: SettingsSession
   @State private var pathShown = false
-  @State private var found: URL?
+  @State private var availability: ExecutableChecks.Result = .missing
+  private var found: URL? { availability.executable }
   @State private var resolved: Lookup?
   @State private var lookupRevision = 0
 
@@ -239,7 +245,7 @@ struct ModelSettings: View {
           Text(found.path).font(.caption).foregroundStyle(Color.autospeakSecondary).textSelection(.enabled)
             .lineLimit(2).truncationMode(.middle).padding(.vertical, 10)
         } else if resolved == lookup {
-          SettingsHint("Install \(selection.provider.title) or choose a trusted \(selection.provider.command) executable.")
+          SettingsHint(availability.hint(for: selection.provider))
             .padding(.vertical, 10)
         }
       }
@@ -260,14 +266,12 @@ struct ModelSettings: View {
     .task(id: lookup) {
       let target = lookup
       session.resetCheck()
-      let result = await Task.detached(priority: .userInitiated) {
-        target.provider.executable(custom: target.path)
-      }.value
+      let result = await ExecutableChecks.shared.check(.init(provider: target.provider, path: target.path))
       guard !Task.isCancelled, target == lookup else { return }
-      found = result
-      if result == nil { pathShown = true }
+      availability = result
+      if result.executable == nil { pathShown = true }
       resolved = target
-      if result != nil, !changed { c.providerVerified(c.config, signedIn: false) }
+      if result.executable != nil, !changed { c.providerVerified(c.config, signedIn: false) }
     }
   }
 

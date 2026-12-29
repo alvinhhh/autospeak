@@ -153,6 +153,7 @@ struct SetupView: View {
       }
       return "Continue"
     case .apps:
+      if guide.checkingChoice { return "Checking…" }
       switch guide.purpose {
       case .firstRun: return "Enable Autospeak"
       case .edit: return "Save Changes"
@@ -212,6 +213,7 @@ struct SetupView: View {
         let compact = space.size.height < 432
         ScrollView {
           step(compact: compact).padding(.vertical, compact ? 9 : 18)
+            .disabled(guide.checkingChoice)
             .frame(maxWidth: 434).padding(.horizontal, 30)
             .frame(maxWidth: .infinity, minHeight: space.size.height)
         }

@@ -1,5 +1,6 @@
 import AppKit
 import AutospeakCore
+import os
 import XCTest
 @testable import AutospeakApp
 
@@ -410,6 +411,202 @@ import XCTest
     XCTAssertEqual(edit.applying(to: paused), paused)
   }
 
+  func testSelectedToolIsReadyWhileAnotherVolumeIsSlow() async throws {
+    let unblock = DispatchSemaphore(value: 0)
+    let blocked = expectation(description: "Waiting for the other volume")
+    let guide = SetupGuide(config: .init(isEnabled: false), session: makeSession(ready), purpose: .firstRun,
+      skipWelcome: true, resolve: { provider, _ in
+        if provider == .claude {
+          blocked.fulfill()
+          _ = unblock.wait(timeout: .now() + 10)
+        }
+        return provider == .codex ? URL(filePath: "/test/codex") : nil
+      })
+    guide.chooseLocal(false)
+    guide.selectProvider(.codex)
+    let targets = guide.lookupTargets
+    let scan = Task { await guide.detectProviders() }
+    defer { unblock.signal() }
+    await fulfillment(of: [blocked], timeout: 3)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !guide.canContinue && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertTrue(guide.canContinue)
+    XCTAssertEqual(guide.cli.provider, .codex)
+    guide.chooseLocal(true)
+    guide.chooseLocal(false)
+    XCTAssertEqual(guide.lookupTargets, targets)
+    XCTAssertTrue(guide.canContinue)
+    guide.selectProvider(.claude)
+    XCTAssertTrue(guide.checking(.claude))
+    XCTAssertFalse(guide.canContinue)
+    guide.selectProvider(.codex)
+    XCTAssertEqual(guide.lookupTargets, targets)
+    XCTAssertTrue(guide.canContinue)
+    unblock.signal()
+    await scan.value
+  }
+
+  func testCancellingRepeatedScansStopsWaitingWithoutDuplicatingBlockedChecks() async throws {
+    let visits = OSAllocatedUnfairLock(initialState: 0)
+    let blocked = expectation(description: "One filesystem check started")
+    let cancelled = expectation(description: "All cancelled scans returned")
+    cancelled.expectedFulfillmentCount = 6
+    let release = DispatchSemaphore(value: 0)
+    let guide = SetupGuide(config: .init(), session: makeSession(ready), purpose: .edit,
+      skipWelcome: true, resolve: { provider, _ in
+        if provider == .claude {
+          if visits.withLock({ $0 += 1; return $0 }) == 1 { blocked.fulfill() }
+          _ = release.wait(timeout: .now() + 10)
+        }
+        return URL(filePath: "/test/" + provider.command)
+      })
+    var scans = [Task<Void, Never>]()
+    defer { for _ in scans { release.signal() } }
+    for attempt in 0..<6 {
+      let scan = Task { await guide.detectProviders(); cancelled.fulfill() }
+      scans.append(scan)
+      if attempt == 0 { await fulfillment(of: [blocked], timeout: 2) }
+      await Task.yield()
+      let deadline = ContinuousClock.now + .seconds(2)
+      while guide.checking(.codex) && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      XCTAssertNotNil(guide.executable(for: .codex))
+      XCTAssertTrue(guide.checking(.claude))
+      scan.cancel()
+    }
+    await fulfillment(of: [cancelled], timeout: 1)
+    XCTAssertEqual(visits.withLock { $0 }, 1)
+  }
+
+  func testTimeoutReturnsToModelAndLateConfirmationCannotSave() async throws {
+    let visits = OSAllocatedUnfairLock(initialState: 0)
+    let release = DispatchSemaphore(value: 0)
+    let returned = expectation(description: "Stalled filesystem check returned")
+    var saves = 0
+    let guide = SetupGuide(config: .init(isEnabled: false), session: makeSession(ready), purpose: .firstRun,
+      skipWelcome: true, resolve: { provider, _ in
+        guard provider == .codex else { return nil }
+        if visits.withLock({ $0 += 1; return $0 }) == 2 {
+          _ = release.wait(timeout: .now() + 10)
+          returned.fulfill()
+        }
+        return URL(filePath: "/test/codex")
+      }, checkTimeout: .milliseconds(250), onFinish: { _ in saves += 1 })
+    defer { release.signal() }
+    guide.chooseLocal(false)
+    await guide.detectProviders()
+    guide.advance()
+    guide.advance()
+    let confirmation = try XCTUnwrap(guide.confirmation)
+    await confirmation.value
+    XCTAssertFalse(guide.checkingChoice)
+    XCTAssertEqual(guide.stage, .model)
+    XCTAssertFalse(guide.canContinue)
+    XCTAssertEqual(guide.unavailableHint(for: .codex), ExecutableChecks.Result.timedOut.hint(for: .codex))
+    await guide.detectProviders()
+    XCTAssertEqual(visits.withLock { $0 }, 2)
+    XCTAssertEqual(saves, 0)
+    release.signal()
+    await fulfillment(of: [returned], timeout: 2)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !guide.canContinue && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+      await guide.detectProviders()
+    }
+    XCTAssertTrue(guide.canContinue)
+    XCTAssertEqual(saves, 0)
+    guide.advance()
+    guide.advance()
+    await guide.confirmation?.value
+    XCTAssertEqual(saves, 1)
+    XCTAssertEqual(visits.withLock { $0 }, 4)
+  }
+
+  func testToolDiscoveryPreservesPriorityAndIgnoresOldPaths() async throws {
+    let unblock = DispatchSemaphore(value: 0)
+    let guide = SetupGuide(config: .init(isEnabled: false), session: makeSession(ready), purpose: .firstRun,
+      skipWelcome: true, resolve: { provider, path in
+        switch provider {
+        case .codex: return nil
+        case .claude:
+          if let path { return URL(filePath: path) }
+          _ = unblock.wait(timeout: .now() + 10)
+          return URL(filePath: "/test/claude")
+        case .gemini: return URL(filePath: "/test/gemini")
+        default: return nil
+        }
+      })
+    guide.chooseLocal(false)
+    let scan = Task { await guide.detectProviders() }
+    defer { unblock.signal() }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while (guide.checking(.gemini) || guide.checking(.codex)) && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertNotNil(guide.executable(for: .gemini))
+    XCTAssertFalse(guide.checking(.codex))
+    XCTAssertEqual(guide.cli.provider, .codex)
+    guide.selectProvider(.claude)
+    guide.setExecutable("/test/selected")
+    await guide.detectProviders()
+    XCTAssertEqual(guide.executable(for: .claude)?.path, "/test/selected")
+    unblock.signal()
+    await scan.value
+    XCTAssertEqual(guide.executable(for: .claude)?.path, "/test/selected")
+    XCTAssertTrue(guide.canContinue)
+  }
+
+  func testFinalToolCheckNeverAppliesAnObsoleteChoice() async throws {
+    enum Change: CaseIterable { case none, back, close, revoke, switchTool, editApps, replaced }
+    for change in Change.allCases {
+      let initial = DispatchSemaphore(value: 1)
+      let release = DispatchSemaphore(value: 0)
+      let waiting = expectation(description: "Final check for \(change)")
+      var saves = [AutospeakConfig]()
+      let guide = SetupGuide(config: .init(isEnabled: false), session: makeSession(ready), purpose: .firstRun,
+        skipWelcome: true, resolve: { provider, _ in
+          XCTAssertFalse(Thread.isMainThread)
+          guard provider == .codex else { return nil }
+          if initial.wait(timeout: .now()) != .success {
+            waiting.fulfill()
+            _ = release.wait(timeout: .now() + 10)
+            if change == .replaced { return URL(filePath: "/test/replaced") }
+          }
+          return URL(filePath: "/test/codex")
+        }, onFinish: { saves.append($0) })
+      defer { initial.signal(); release.signal() }
+      guide.chooseLocal(false)
+      await guide.detectProviders()
+      guide.advance()
+      XCTAssertEqual(guide.stage, .apps)
+      guide.advance()
+      let check = try XCTUnwrap(guide.confirmation)
+      await fulfillment(of: [waiting], timeout: 3)
+      XCTAssertFalse(guide.canContinue)
+      guide.advance()
+      switch change {
+      case .none, .replaced: break
+      case .back: guide.back()
+      case .close: guide.cancelConfirmation()
+      case .revoke:
+        guide.updateAccess(.init(accessibility: true, recording: false))
+        guide.updateAccess(ready)
+      case .switchTool: guide.selectProvider(.claude)
+      case .editApps: guide.apps.removeAll()
+      }
+      XCTAssertTrue(saves.isEmpty)
+      release.signal()
+      await check.value
+      XCTAssertFalse(guide.checkingChoice)
+      XCTAssertEqual(saves, change == .none ? [guide.proposal] : [], "\(change)")
+      if change == .back || change == .replaced { XCTAssertEqual(guide.stage, .model) }
+      if change == .replaced { XCTAssertFalse(guide.canContinue) }
+    }
+  }
+
   func testOnlyAnExplicitCLIChoiceSelectsAnAvailableTool() async {
     let guide = SetupGuide(config: .init(isEnabled: false), session: makeSession(ready), purpose: .firstRun,
       resolve: { provider, _ in provider == .claude ? URL(filePath: "/test/claude") : nil })
@@ -552,16 +749,16 @@ import XCTest
     guide.chooseLocal(false)
     guide.setExecutable("/test/edited")
     await guide.detectProviders()
-    XCTAssertNotNil(guide.found?[.claude])
+    XCTAssertNotNil(guide.executable(for: .claude))
     guide.chooseLocal(true)
-    XCTAssertNil(guide.found)
+    XCTAssertTrue(guide.checking(.claude))
     await guide.detectProviders()
-    XCTAssertNil(guide.found?[.claude])
+    XCTAssertNil(guide.executable(for: .claude))
     XCTAssertEqual(guide.proposal.providerExecutable, "/test/saved")
     XCTAssertEqual(guide.localRoutingNote, "Refresh and More Details require a command-line tool.")
     guide.chooseLocal(false)
     await guide.detectProviders()
-    XCTAssertNotNil(guide.found?[.claude])
+    XCTAssertNotNil(guide.executable(for: .claude))
     XCTAssertEqual(guide.proposal.providerExecutable, "/test/edited")
   }
 

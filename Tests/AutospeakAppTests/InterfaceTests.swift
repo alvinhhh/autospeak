@@ -12,6 +12,54 @@ private struct InterfaceFixture: WindowContextCapturing, TextInserting {
 }
 
 final class InterfaceTests: XCTestCase {
+    @MainActor func testSetupModelFieldPreservesDefaultsAndPerModelSpeeds() async {
+        var config = AutospeakConfig()
+        config.codexModel = "one"
+        config.inlineSpeed = .fast
+        let session = SettingsSession(config: config, page: .setup,
+            access: .init(accessibility: true, recording: true), local: .missing, models: [])
+        let guide = SetupGuide(config: config, session: session, purpose: .edit, skipWelcome: true,
+            resolve: { tool, _ in URL(filePath: "/test/" + tool.command) })
+        await guide.detectProviders()
+        XCTAssertTrue(guide.cli.custom)
+        var changed = config
+        changed.inlineSpeed = .standard
+        session.models = [.init(id: "one", name: "One", speeds: [.standard, .fast, .ultrafast]),
+                          .init(id: "two", name: "Two", speeds: [.standard])]
+        XCTAssertEqual(guide.applying(to: changed), changed)
+        guide.selectModel("one")
+        XCTAssertEqual(guide.proposal, config)
+        XCTAssertEqual(guide.applying(to: changed), changed)
+        guide.selectModel("")
+        XCTAssertTrue(guide.canContinue)
+        XCTAssertNil(guide.proposal.providerModel)
+        XCTAssertEqual(guide.proposal.inlineSpeed, .standard)
+        guide.selectModel("two")
+        XCTAssertEqual(guide.proposal.providerModel, "two")
+        XCTAssertEqual(guide.proposal.inlineSpeed, .standard)
+        var faster = config
+        faster.inlineSpeed = .ultrafast
+        XCTAssertEqual(guide.applying(to: faster).inlineSpeed, .standard)
+        guide.selectModel(" one ")
+        XCTAssertEqual(guide.applying(to: faster).inlineSpeed, .ultrafast)
+        XCTAssertEqual(guide.proposal.inlineSpeed, .fast)
+        XCTAssertEqual(guide.applying(to: changed).inlineSpeed, .standard)
+        guide.selectProvider(.claude)
+        guide.selectModel("sonnet")
+        XCTAssertEqual(guide.proposal.providerModel, "sonnet")
+        guide.selectModel("")
+        XCTAssertTrue(guide.canContinue)
+        XCTAssertNil(guide.proposal.providerModel)
+        guide.selectProvider(.ollama)
+        XCTAssertFalse(guide.canContinue)
+        guide.selectModel("local:3b")
+        XCTAssertTrue(guide.canContinue)
+        for invalid in ["", "not a name", "--version"] {
+            guide.selectModel(invalid)
+            XCTAssertFalse(guide.canContinue)
+        }
+    }
+
     @MainActor func testPreviewKeepsAllRemainingRowsAndTheirKeyPositions() {
         let replies = (1...8).map { ReplySuggestion(text: "Reply \($0)", tone: "") }
         let bundle = SuggestionBundle(suggestions: replies)
@@ -246,6 +294,13 @@ final class InterfaceTests: XCTestCase {
         permissions.downloadIssue = nil
         guide.local = false
         try await render(assistant, "setup-cli", appearance: .darkAqua)
+        permissions.models = [.init(id: "one", name: "One", speeds: [.standard])]
+        assistant.setContentSize(SetupWindow.minimum)
+        try await render(assistant, "setup-cli-small")
+        guide.selectProvider(.claude)
+        guide.selectModel("sonnet")
+        try await render(assistant, "setup-claude-small", appearance: .darkAqua)
+        assistant.setContentSize(SetupWindow.size)
         guide.selectProvider(.llm)
         try await render(assistant, "setup-missing")
         guide.local = true

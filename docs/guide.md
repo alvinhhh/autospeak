@@ -63,6 +63,8 @@ Open **Settings → Models**. After installing a tool, click **Check Again**. Af
 
 Install the tool and sign in if required. In **Settings → Models**, select **Command-line tool**, choose a model, and click **Apply**. Autospeak remembers each tool’s model and executable separately.
 
+In 1.0 setup, leave **Model ID (optional)** blank to use the tool’s default. For Codex, type a model ID or use the arrow next to the field to choose from locally cached models.
+
 | Tool | Executable | Model |
 | --- | --- | --- |
 | Codex | `codex` | Default, a listed model, or a custom ID |
