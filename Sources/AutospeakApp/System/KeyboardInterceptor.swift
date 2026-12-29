@@ -107,9 +107,18 @@ final class TapState: Sendable {
   @MainActor func update(_ c: AutospeakCoordinator, enabled: Bool, ghostRendered: Bool, isGhostTruncated: Bool,
                          activeWorkspacePID: Int32, frontmostBundle: String?,
                          transitioningTo pending: FocusedComposerSnapshot? = nil) {
+    update(c, enabled: enabled, ghostRendered: ghostRendered, isGhostTruncated: isGhostTruncated,
+           activeWorkspacePID: activeWorkspacePID, frontmostBundle: frontmostBundle, transitioningTo: pending,
+           isSecureInputEnabled: IsSecureEventInputEnabled)
+  }
+
+  @MainActor func update(_ c: AutospeakCoordinator, enabled: Bool, ghostRendered: Bool, isGhostTruncated: Bool,
+                         activeWorkspacePID: Int32, frontmostBundle: String?,
+                         transitioningTo pending: FocusedComposerSnapshot? = nil,
+                         isSecureInputEnabled: () -> Bool) {
     let field = pending ?? c.activeSnapshot
     let focused = c.config.isEnabled && c.activeApp != nil && field?.hasKeyboardFocus == true &&
-      field?.isSecureField == false && field?.isPrivateWindow == false && !IsSecureEventInputEnabled()
+      field?.isSecureField == false && field?.isPrivateWindow == false && !isSecureInputEnabled()
     let armed = enabled && pending == nil && focused
     let tokens = armed ? c.currentDisplayedTokens : []
     var m = KeyboardStateMachine()
@@ -335,9 +344,16 @@ func handleKeyboardEvent(
   _ proxy: CGEventTapProxy, _ type: CGEventType, _ event: CGEvent,
   _ context: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
-  let original = Unmanaged.passUnretained(event)
-  guard let context else { return original }
+  guard let context else { return Unmanaged.passUnretained(event) }
   let state = Unmanaged<TapState>.fromOpaque(context).takeUnretainedValue()
+  // Query the system separately at entry and immediately before an approved edit.
+  return processKeyboardEvent(type, event, state: state, isSecureInputEnabled: IsSecureEventInputEnabled)
+}
+
+func processKeyboardEvent(
+  _ type: CGEventType, _ event: CGEvent, state: TapState, isSecureInputEnabled: () -> Bool
+) -> Unmanaged<CGEvent>? {
+  let original = Unmanaged.passUnretained(event)
   if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
     // A release may have gone by while the tap was unavailable.
     state.locked.withLock { $0.heldShortcuts.removeAll() }
@@ -347,7 +363,7 @@ func handleKeyboardEvent(
     }
     return original
   }
-  if IsSecureEventInputEnabled() {
+  if isSecureInputEnabled() {
     state.locked.withLock { $0.heldShortcuts.removeAll() }
     return original
   }
@@ -481,7 +497,7 @@ func handleKeyboardEvent(
   }
   if let acceptedKey {
     let applied = acceptedKey.withApprovedEdit(to: event) { apply in
-      guard !IsSecureEventInputEnabled(), let token = outcome.token else { return false }
+      guard !isSecureInputEnabled(), let token = outcome.token else { return false }
       return state.locked.withLockUnchecked { snapshot in
         guard snapshot.approval?.key === acceptedKey,
               snapshot.machine.isAllowedContext, snapshot.pointerCheck == nil, snapshot.usesEditorInput,

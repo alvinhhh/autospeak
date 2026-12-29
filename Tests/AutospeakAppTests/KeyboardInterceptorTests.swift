@@ -29,16 +29,27 @@ import AutospeakCore
   }
 }
 
+private extension TapState {
+  @MainActor func updateFixture(_ c: AutospeakCoordinator, enabled: Bool, ghostRendered: Bool,
+                                isGhostTruncated: Bool, activeWorkspacePID: Int32, frontmostBundle: String?,
+                                transitioningTo pending: FocusedComposerSnapshot? = nil,
+                                secureInputEnabled: Bool = false) {
+    update(c, enabled: enabled, ghostRendered: ghostRendered, isGhostTruncated: isGhostTruncated,
+           activeWorkspacePID: activeWorkspacePID, frontmostBundle: frontmostBundle, transitioningTo: pending,
+           isSecureInputEnabled: { secureInputEnabled })
+  }
+}
+
 final class KeyboardInterceptorTests: XCTestCase {
-  // Exercise the callback with in-memory fixtures. Never install a tap or post a key.
+  // Exercise the event handler with in-memory fixtures. Never install a tap or post a key.
   private static func key(_ state: TapState, _ code: CGKeyCode, _ type: CGEventType = .keyDown,
-                          flags: CGEventFlags = [], repeated: Bool = false, pid: Int64 = 47) throws -> Int64? {
-    let proxy = try XCTUnwrap(OpaquePointer(bitPattern: 1))
+                          flags: CGEventFlags = [], repeated: Bool = false, pid: Int64 = 47,
+                          secureInputEnabled: Bool = false) throws -> Int64? {
     let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: type != .keyUp))
     event.flags = flags
     event.setIntegerValueField(.eventTargetUnixProcessID, value: pid)
     event.setIntegerValueField(.keyboardEventAutorepeat, value: repeated ? 1 : 0)
-    let result = handleKeyboardEvent(proxy, type, event, Unmanaged.passUnretained(state).toOpaque())
+    let result = processKeyboardEvent(type, event, state: state, isSecureInputEnabled: { secureInputEnabled })
     guard let result else { return nil }
     XCTAssertTrue(result.takeUnretainedValue() === event)
     XCTAssertEqual(event.flags, flags)
@@ -47,7 +58,6 @@ final class KeyboardInterceptorTests: XCTestCase {
 
   @MainActor private static func nativeComposer() async throws
     -> (AutospeakCoordinator, TestComposer, FocusedComposerSnapshot) {
-    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     let field = FocusedComposerSnapshot(
       bundleIdentifier: "com.apple.MobileSMS", appName: "Messages", windowTitle: "Chat",
       windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650),
@@ -58,6 +68,111 @@ final class KeyboardInterceptorTests: XCTestCase {
     let c = AutospeakCoordinator(backend: MockSuggestionBackend(), capturer: editor, inserter: editor)
     await c.handleFocusUpdate(field)
     return (c, editor, field)
+  }
+
+  @MainActor func testSecureInputUpdateDisarmsAnAlreadyHeldShortcut() async throws {
+    let (c, _, field) = try await Self.nativeComposer()
+    let state = TapState { _ in }
+    func render(secureInputEnabled: Bool) {
+      state.updateFixture(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+                          activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier,
+                          secureInputEnabled: secureInputEnabled)
+    }
+    render(secureInputEnabled: false)
+    XCTAssertNil(try Self.key(state, 15, flags: .maskAlternate))
+    render(secureInputEnabled: true)
+    XCTAssertEqual(try Self.key(state, 2, flags: .maskAlternate), 2)
+    XCTAssertEqual(try Self.key(state, 15, flags: .maskAlternate, repeated: true), 15)
+    XCTAssertEqual(try Self.key(state, 15, .keyUp), 15)
+    render(secureInputEnabled: false)
+    XCTAssertNil(try Self.key(state, 2, flags: .maskAlternate))
+    XCTAssertNil(try Self.key(state, 2, .keyUp))
+  }
+
+  @MainActor func testSecureInputAtEntryPassesThroughAndClearsAnAlreadyHeldShortcut() async throws {
+    let (c, editor, field) = try await Self.nativeComposer()
+    let delivered = XCTestExpectation(description: "Original shortcut delivered")
+    delivered.assertForOverFulfill = true
+    var events: [KeyboardStateMachine.KeyEvent] = []
+    let state = TapState { delivery in
+      events.append(delivery.event)
+      delivered.fulfill()
+    }
+    state.updateFixture(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+                        activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+    XCTAssertNil(try Self.key(state, 15, flags: .maskAlternate))
+    let result = await XCTWaiter.fulfillment(of: [delivered], timeout: 1)
+    XCTAssertEqual(result, .completed)
+    XCTAssertEqual(try Self.key(state, 2, flags: .maskAlternate, secureInputEnabled: true), 2)
+    // Secure entry must discard the old press even when its release arrives later.
+    XCTAssertEqual(try Self.key(state, 15, .keyUp), 15)
+    for type: CGEventType in [.keyUp, .flagsChanged, .leftMouseDown, .scrollWheel] {
+      XCTAssertEqual(try Self.key(state, 15, type, flags: .maskAlternate, secureInputEnabled: true), 15)
+    }
+    await Task.yield()
+    XCTAssertEqual(events, [.keyR(modifiers: .option)])
+    XCTAssertTrue(editor.inserts.isEmpty)
+  }
+
+  @MainActor func testSecureInputIsCheckedAgainBeforeApplyingAnApprovedEdit() async throws {
+    let field = Self.discordField()
+    let editor = TestComposer()
+    let c = AutospeakCoordinator(config: AutospeakConfig(debounceSeconds: 0), backend: MockSuggestionBackend(),
+                                 capturer: editor, inserter: editor)
+    await c.handleFocusUpdate(field)
+    await c.pollCaptureIfNeeded()
+    let token = try XCTUnwrap(c.activeDisplayedToken)
+    for secureBeforeEdit in [false, true] {
+      let finish = AsyncStream<Void>.makeStream()
+      defer { finish.continuation.finish() }
+      let finished = XCTestExpectation(description: "Approved key delivery finished")
+      var approval: AcceptedKeyText?
+      let state = TapState { delivery in
+        guard let key = delivery.acceptedKey else {
+          XCTFail("Expected an editor key")
+          finished.fulfill()
+          return
+        }
+        approval = key
+        XCTAssertEqual(delivery.expectedToken, token)
+        XCTAssertTrue(key.authorize(token.text, processID: field.processID))
+        // Keep delivery cleanup from cancelling the key before its final check.
+        for await _ in finish.stream {}
+        finished.fulfill()
+      }
+      state.updateFixture(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
+                          activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+      let output = await Task.detached { () -> (consumed: Bool, code: Int64, text: String, checks: Int)? in
+        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true) else { return nil }
+        event.flags = []
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: 47)
+        let originalText = Array("original".utf16)
+        event.keyboardSetUnicodeString(stringLength: originalText.count, unicodeString: originalText)
+        var checks = 0
+        let result = processKeyboardEvent(.keyDown, event, state: state, isSecureInputEnabled: {
+          checks += 1
+          return secureBeforeEdit && checks > 1
+        })
+        var chars = [UniChar](repeating: 0, count: 512)
+        var length = 0
+        event.keyboardGetUnicodeString(maxStringLength: chars.count, actualStringLength: &length, unicodeString: &chars)
+        return (result == nil, event.getIntegerValueField(.keyboardEventKeycode),
+                String(decoding: chars.prefix(length), as: UTF16.self), checks)
+      }.value
+      let observed = try XCTUnwrap(output)
+      XCTAssertEqual(observed.checks, 2)
+      XCTAssertEqual(observed.consumed, secureBeforeEdit)
+      XCTAssertEqual(observed.code, secureBeforeEdit ? 48 : 0)
+      XCTAssertEqual(observed.text, secureBeforeEdit ? "original" : token.text)
+      let key = try XCTUnwrap(approval)
+      XCTAssertEqual(key.wasApplied, !secureBeforeEdit)
+      XCTAssertEqual(key.wasRejected, secureBeforeEdit)
+      XCTAssertEqual(try Self.key(state, 48, .keyUp, secureInputEnabled: secureBeforeEdit), secureBeforeEdit ? 48 : 0)
+      finish.continuation.finish()
+      let result = await XCTWaiter.fulfillment(of: [finished], timeout: 1)
+      XCTAssertEqual(result, .completed)
+    }
+    XCTAssertTrue(editor.inserts.isEmpty)
   }
 
   func testShortcutMappingPreservesUSFixturesAndFixedKeysWithoutALayout() throws {
@@ -121,7 +236,7 @@ final class KeyboardInterceptorTests: XCTestCase {
     let state = TapState(layout: dvorak) { delivery in
       if delivery.event != .otherPrintableOrEditingKey { events.append(delivery.event) }
     }
-    state.update(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+    state.updateFixture(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
                  activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
     XCTAssertEqual(try Self.key(state, 2, flags: .maskAlternate), 2)
     XCTAssertEqual(try Self.key(state, 15, flags: .maskAlternate), 15)
@@ -159,7 +274,7 @@ final class KeyboardInterceptorTests: XCTestCase {
     var deliveries: [InterceptedKeyDelivery] = []
     let state = TapState(layout: symbols) { deliveries.append($0) }
     func render() {
-      state.update(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+      state.updateFixture(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
                    activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
     }
     render()
@@ -187,7 +302,7 @@ final class KeyboardInterceptorTests: XCTestCase {
     var deliveries = [InterceptedKeyDelivery]()
     let state = TapState { deliveries.append($0) }
     func render(_ visible: Bool) {
-      state.update(c, enabled: true, ghostRendered: visible, isGhostTruncated: false,
+      state.updateFixture(c, enabled: true, ghostRendered: visible, isGhostTruncated: false,
                    activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
     }
     render(true)
@@ -218,7 +333,7 @@ final class KeyboardInterceptorTests: XCTestCase {
     var deliveries = [InterceptedKeyDelivery]()
     let state = TapState { deliveries.append($0) }
     func render(_ visible: Bool, frontmost: Int32 = 47) {
-      state.update(c, enabled: true, ghostRendered: visible, isGhostTruncated: false,
+      state.updateFixture(c, enabled: true, ghostRendered: visible, isGhostTruncated: false,
                    activeWorkspacePID: frontmost, frontmostBundle: field.bundleIdentifier)
     }
     render(false)
@@ -273,7 +388,7 @@ final class KeyboardInterceptorTests: XCTestCase {
       acknowledged = XCTestExpectation(description: "Edit delivered")
     }
     func render() {
-      state.update(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+      state.updateFixture(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
                    activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
     }
     for code: CGKeyCode in [51, 117] {
@@ -330,7 +445,7 @@ final class KeyboardInterceptorTests: XCTestCase {
       queued.fulfill()
     }
     func render() {
-      state.update(c, enabled: true, ghostRendered: !initiallyOpen, isGhostTruncated: !initiallyOpen,
+      state.updateFixture(c, enabled: true, ghostRendered: !initiallyOpen, isGhostTruncated: !initiallyOpen,
                    activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
     }
     render()
@@ -387,7 +502,7 @@ final class KeyboardInterceptorTests: XCTestCase {
       received.fulfill()
     }
     func queueShortcuts(_ c: AutospeakCoordinator) throws {
-      state.update(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+      state.updateFixture(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
                    activeWorkspacePID: 47, frontmostBundle: a.bundleIdentifier)
       for code: CGKeyCode in [15, 2] {
         XCTAssertNil(try Self.key(state, code, flags: .maskAlternate))
@@ -407,7 +522,6 @@ final class KeyboardInterceptorTests: XCTestCase {
   }
 
   @MainActor func testReturnObservesOnlyTheActiveDraftAndAlwaysPassesThrough() async throws {
-    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     let field = FocusedComposerSnapshot(
       bundleIdentifier: "com.hnc.Discord", appName: "Discord", windowTitle: "Chat",
       windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650),
@@ -428,15 +542,14 @@ final class KeyboardInterceptorTests: XCTestCase {
       origins.append(delivery.sendOrigin)
       keys.fulfill()
     }
-    state.update(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+    state.updateFixture(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
                  activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
-    let proxy = try XCTUnwrap(OpaquePointer(bitPattern: 1))
     for (code, flags, pid) in [(CGKeyCode(36), CGEventFlags.maskShift, Int64(47)), (36, [], 48),
                                (36, [], 47), (76, [], 47)] {
       let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
       event.flags = flags
       event.setIntegerValueField(.eventTargetUnixProcessID, value: pid)
-      let result = handleKeyboardEvent(proxy, .keyDown, event, Unmanaged.passUnretained(state).toOpaque())
+      let result = processKeyboardEvent(.keyDown, event, state: state, isSecureInputEnabled: { false })
       XCTAssertTrue(result?.takeUnretainedValue() === event)
       XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), Int64(code))
       XCTAssertEqual(event.flags, flags)
@@ -447,7 +560,7 @@ final class KeyboardInterceptorTests: XCTestCase {
     XCTAssertTrue(editor.inserts.isEmpty)
   }
 
-  // Drive the same callback used by the session tap without installing a tap or
+  // Drive the same event handler used by the session tap without installing a tap or
   // posting an event. A key sent directly to a process can bypass the session tap.
   private nonisolated static func tab(_ state: TapState, target: Int64) async -> (code: Int64, text: String)? {
     await editorKey(state, code: 48, flags: [], target: target)
@@ -456,12 +569,11 @@ final class KeyboardInterceptorTests: XCTestCase {
   private nonisolated static func editorKey(_ state: TapState, code: CGKeyCode, flags: CGEventFlags,
                                            target: Int64) async -> (code: Int64, text: String)? {
     await Task.detached {
-      guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
-            let proxy = OpaquePointer(bitPattern: 1) else { return nil }
+      guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) else { return nil }
       event.flags = flags
       event.setIntegerValueField(.eventTargetUnixProcessID, value: target)
       let result = withExtendedLifetime(state) {
-        handleKeyboardEvent(proxy, .keyDown, event, Unmanaged.passUnretained(state).toOpaque())
+        processKeyboardEvent(.keyDown, event, state: state, isSecureInputEnabled: { false })
       }
       guard let result else { return nil }
       let delivered = result.takeUnretainedValue()
@@ -473,7 +585,6 @@ final class KeyboardInterceptorTests: XCTestCase {
   }
 
   @MainActor func testShiftedDigitInsertsOnlyWhileItsLayoutStillMatches() async throws {
-    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     let layout = ShortcutLayout(shifted: { $0 == 18 ? "1" : nil }) { $0 == 18 ? "&" : nil }
     let field = Self.discordField()
     let editor = TestComposer()
@@ -495,7 +606,7 @@ final class KeyboardInterceptorTests: XCTestCase {
         }
       }
       current = state
-      state.update(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+      state.updateFixture(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
                    activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
       let key = await Self.editorKey(state, code: 18, flags: .maskShift, target: 47)
       XCTAssertEqual(key?.text, changeLayout ? nil : first.text)
@@ -514,7 +625,6 @@ final class KeyboardInterceptorTests: XCTestCase {
   }
 
   @MainActor func testBackspaceAfterRewrittenTabDismissesBeforeAnyBusyRender() async throws {
-    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     let field = Self.discordField()
     let editor = TestComposer()
     let readback = AsyncStream<Void>.makeStream()
@@ -539,7 +649,7 @@ final class KeyboardInterceptorTests: XCTestCase {
       default: XCTFail("Unexpected key")
       }
     }
-    state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
+    state.updateFixture(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
                  activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
     let down = await Self.tab(state, target: 47)
     XCTAssertEqual(down?.text, token.text)
@@ -561,7 +671,6 @@ final class KeyboardInterceptorTests: XCTestCase {
   }
 
   @MainActor func testStaleTabCannotReachEditorAfterDetailsOpensWithTheSameReply() async throws {
-    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     let field = Self.discordField()
     let editor = TestComposer()
     let c = AutospeakCoordinator(config: AutospeakConfig(debounceSeconds: 0), backend: MockSuggestionBackend(),
@@ -571,7 +680,7 @@ final class KeyboardInterceptorTests: XCTestCase {
     let token = try XCTUnwrap(c.activeDisplayedToken)
     XCTAssertTrue(c.usesEditorInput)
     let state = TapState { _ in XCTFail("Stale Tab reached the editor") }
-    state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
+    state.updateFixture(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
                  activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
     // Leave the old tap snapshot in place while the coordinator opens a preview.
     await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token, isGhostTruncated: true)
@@ -594,7 +703,6 @@ final class KeyboardInterceptorTests: XCTestCase {
   }
 
   @MainActor private func checkLateApproval(sameEditor: Bool, transition: Bool) async throws {
-    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     let first = Self.discordField()
     let second = sameEditor ? Self.discordField(focus: first.focusToken, draft: "oops") : Self.discordField()
     let editor = TestComposer()
@@ -614,7 +722,7 @@ final class KeyboardInterceptorTests: XCTestCase {
       for await _ in finish.stream {}
     }
     func render() {
-      state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
+      state.updateFixture(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
                    activeWorkspacePID: 47, frontmostBundle: first.bundleIdentifier)
     }
     render()
@@ -623,7 +731,7 @@ final class KeyboardInterceptorTests: XCTestCase {
     XCTAssertEqual(result, .completed)
     let gate = try XCTUnwrap(editor.accepted)
     if transition {
-      state.update(c, enabled: false, ghostRendered: false, isGhostTruncated: false,
+      state.updateFixture(c, enabled: false, ghostRendered: false, isGhostTruncated: false,
                    activeWorkspacePID: 47, frontmostBundle: first.bundleIdentifier, transitioningTo: second)
     }
     await c.handleFocusUpdate(second)
@@ -644,7 +752,6 @@ final class KeyboardInterceptorTests: XCTestCase {
   }
 
   @MainActor func testEditedSnapshotKeepsTheRewrittenTabUntilRelease() async throws {
-    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     for releaseDuringUpdate in [true, false] {
       let field = Self.discordField()
       let editor = TestComposer()
@@ -660,7 +767,7 @@ final class KeyboardInterceptorTests: XCTestCase {
                                expectedDetailsSession: delivery.expectedDetailsSession, via: editor)
       }
       func render(enabled: Bool, pending: FocusedComposerSnapshot? = nil) {
-        state.update(c, enabled: enabled, ghostRendered: enabled, isGhostTruncated: false,
+        state.updateFixture(c, enabled: enabled, ghostRendered: enabled, isGhostTruncated: false,
                      activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier, transitioningTo: pending)
       }
       render(enabled: true)
@@ -694,7 +801,7 @@ final class KeyboardInterceptorTests: XCTestCase {
     let (c, _, field) = try await Self.nativeComposer()
     let state = TapState { _ in }
     func render(_ pending: FocusedComposerSnapshot? = nil) {
-      state.update(c, enabled: pending == nil, ghostRendered: false, isGhostTruncated: false,
+      state.updateFixture(c, enabled: pending == nil, ghostRendered: false, isGhostTruncated: false,
                    activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier, transitioningTo: pending)
     }
     for interruption: CGEventType? in [nil, .tapDisabledByTimeout, .tapDisabledByUserInput] {
@@ -721,7 +828,6 @@ final class KeyboardInterceptorTests: XCTestCase {
   }
 
   @MainActor func testScreenshotSelectionPassesThroughAndKeepsOnlyTheVerifiedReply() async throws {
-    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     let field = FocusedComposerSnapshot(
       bundleIdentifier: "com.google.Chrome", appName: "Chrome", windowTitle: "Chat",
       browserURL: "https://www.instagram.com/direct/t/1/",
@@ -744,14 +850,13 @@ final class KeyboardInterceptorTests: XCTestCase {
       await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken,
                              expectedDetailsSession: delivery.expectedDetailsSession, via: editor)
     }
-    state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
+    state.updateFixture(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
                  activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
-    let proxy = try XCTUnwrap(OpaquePointer(bitPattern: 1))
     func pass(_ event: CGEvent, target: Int64) {
       event.setIntegerValueField(.eventTargetUnixProcessID, value: target)
       let flags = event.flags
       let code = event.getIntegerValueField(.keyboardEventKeycode)
-      let result = handleKeyboardEvent(proxy, event.type, event, Unmanaged.passUnretained(state).toOpaque())
+      let result = processKeyboardEvent(event.type, event, state: state, isSecureInputEnabled: { false })
       XCTAssertTrue(result?.takeUnretainedValue() === event)
       XCTAssertEqual(event.flags, flags)
       XCTAssertEqual(event.getIntegerValueField(.keyboardEventKeycode), code)
@@ -782,8 +887,6 @@ final class KeyboardInterceptorTests: XCTestCase {
   }
 
   @MainActor func testPointerBurstsRecheckOnceAndBlockTabUntilTheHostSettles() async throws {
-    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
-    let proxy = try XCTUnwrap(OpaquePointer(bitPattern: 1))
     for (id, url, role) in [("com.hnc.Discord", "https://discord.com/channels/1/2", "AXTextArea"),
                             ("com.google.Chrome", "https://www.instagram.com/direct/t/1/", "AXTextArea"),
                             ("com.apple.MobileSMS", nil, "AXTextField")] {
@@ -805,14 +908,14 @@ final class KeyboardInterceptorTests: XCTestCase {
         if delivery.event == .mouseClick { await c.handleFocusUpdate(nil) }
       }
       func arm(_ enabled: Bool = true) {
-        state.update(c, enabled: enabled, ghostRendered: true, isGhostTruncated: false,
+        state.updateFixture(c, enabled: enabled, ghostRendered: true, isGhostTruncated: false,
                      activeWorkspacePID: 47, frontmostBundle: id)
       }
       func pass(_ type: CGEventType) throws {
         let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true))
         event.flags = []
         event.setIntegerValueField(.eventTargetUnixProcessID, value: 47)
-        let result = handleKeyboardEvent(proxy, type, event, Unmanaged.passUnretained(state).toOpaque())
+        let result = processKeyboardEvent(type, event, state: state, isSecureInputEnabled: { false })
         XCTAssertTrue(result?.takeUnretainedValue() === event)
       }
       arm()
@@ -838,7 +941,6 @@ final class KeyboardInterceptorTests: XCTestCase {
   }
 
   @MainActor func testTabDeliversOnlyTheDisplayedReplyThroughTheEditorPath() async throws {
-    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
     for (id, url, role) in [("com.hnc.Discord", "https://discord.com/channels/1/2", "AXTextArea"),
                             ("com.google.Chrome", "https://www.instagram.com/direct/t/1/", "AXTextArea"),
                             ("com.apple.MobileSMS", nil, "AXTextField")] {
@@ -865,7 +967,7 @@ final class KeyboardInterceptorTests: XCTestCase {
                                  expectedDetailsSession: delivery.expectedDetailsSession,
                                  isGhostTruncated: delivery.isGhostTruncated, via: editor)
         }
-        state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
+        state.updateFixture(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
                      activeWorkspacePID: id == "com.hnc.Discord" ? -1 : 47, frontmostBundle: id)
         let wrongHost = await Self.tab(state, target: 48)
         XCTAssertEqual(wrongHost?.code, 48)
@@ -1069,6 +1171,21 @@ final class KeyboardInterceptorTests: XCTestCase {
             let proxy = OpaquePointer(bitPattern: 1) else { return false }
       let callback: CGEventTapCallBack = handleKeyboardEvent
       return callback(proxy, .keyDown, event, nil)?.takeUnretainedValue() === event
+    }.value
+    XCTAssertTrue(passed)
+  }
+
+  @MainActor func testLiveCallbackPassesBackspaceThroughAnUnarmedTap() async {
+    let state = TapState { _ in XCTFail("An unarmed tap must not deliver an edit") }
+    let passed = await Task.detached {
+      guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 51, keyDown: true),
+            let proxy = OpaquePointer(bitPattern: 1) else { return false }
+      let callback: CGEventTapCallBack = handleKeyboardEvent
+      let context = Unmanaged.passUnretained(state).toOpaque()
+      return withExtendedLifetime(state) {
+        callback(proxy, .keyDown, event, context)?.takeUnretainedValue() === event &&
+          event.getIntegerValueField(.keyboardEventKeycode) == 51
+      }
     }.value
     XCTAssertTrue(passed)
   }
