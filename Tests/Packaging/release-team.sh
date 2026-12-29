@@ -3,12 +3,22 @@
 set -euo pipefail
 
 plutil() {
+  local value
   case "$2" in
-    CFBundleShortVersionString) echo 1.2.3 ;;
-    CFBundleVersion) echo 123 ;;
-    LSMinimumSystemVersion) echo 14.0 ;;
+    CFBundleShortVersionString) value=1.2.3 ;;
+    CFBundleVersion) value=123 ;;
+    LSMinimumSystemVersion) value=14.0 ;;
     *) exit 40 ;;
   esac
+  case "$6" in
+    */Autospeak.app/Contents/Info.plist)
+      case "${fault:-none}:$2" in
+        app-version:CFBundleShortVersionString) value=9.9.9 ;;
+        app-build:CFBundleVersion) value=999 ;;
+      esac
+      ;;
+  esac
+  printf '%s\n' "$value"
 }
 source "$(dirname "$0")/../../scripts/packaging/common.sh"
 scratch="$(mktemp -d)"
@@ -174,7 +184,7 @@ run_image() {
   if [[ "$executed" == yes ]]; then
     grep -Fxq execute "$calls" || fail "Did not reach the executable sentinel."
   elif grep -Fxq execute "$calls"; then
-    fail "Executed an app before checking its release signatures."
+    fail "Executed an app before completing release validation."
   fi
 }
 
@@ -189,6 +199,16 @@ for component in AutospeakApp AutospeakInference llama; do
     done
   done
 done
+for defect in app-version app-build; do
+  run_image "$defect" release 1 yes no
+  case "$defect" in
+    app-version) diagnostic='Unexpected app version' ;;
+    app-build) diagnostic='Unexpected build number' ;;
+  esac
+  grep -Fxq "$diagnostic" "$scratch/log" || fail "Missing $defect rejection."
+  [[ "$(grep -c '^team:' "$calls")" == 5 && "$(grep -c '^display:' "$calls")" == 6 ]] \
+    || fail "Rejected $defect before completing release signature checks."
+done
 run_image none release 1 yes yes
 awk '
   /^team:/ { teams++ }
@@ -198,4 +218,4 @@ awk '
 ' "$calls" || fail "Executed the mounted sentinel before completing release signature checks."
 run_image adhoc development 1 yes yes
 if grep -Eq '^(team|display):' "$calls"; then fail "Applied release image checks to development."; fi
-printf 'Passed release image signing checks before execution.\n'
+printf 'Passed release image signing and metadata checks before execution.\n'

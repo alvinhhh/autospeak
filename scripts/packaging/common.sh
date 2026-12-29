@@ -63,23 +63,48 @@ remove_build_rpaths() {
 verify_slice() {
   local binary="$1" arch="$2"
   xcrun otool -arch "$arch" -l "$binary" | awk -v file="${binary##*/}" '
-    $1 == "cmd" { cmd = $2 }
-    cmd == "LC_BUILD_VERSION" && $1 == "platform" { mac = ($2 == 1 || $2 == "MACOS") }
+    # Keep spaces in real paths. The final offset is tool output, not part of the path.
+    function load_path(line) {
+      sub(/^[[:space:]]*(name|path) /, "", line)
+      sub(/ \(offset [0-9]+\)$/, "", line)
+      return line
+    }
+    BEGIN { runtime = "@rpath/llama.framework/Versions/Current/llama" }
+    $1 == "cmd" {
+      cmd = $2
+      if (cmd == "LC_BUILD_VERSION") builds++
+    }
+    cmd == "LC_BUILD_VERSION" && $1 == "platform" {
+      platforms++
+      mac = (NF == 2 && $2 ~ /^(1|MACOS)$/)
+    }
     cmd == "LC_BUILD_VERSION" && $1 == "minos" {
+      versions++
+      if (NF != 2 || $2 !~ /^[1-9][0-9]*[.][0-9]+([.][0-9]+)?$/) next
       split($2, v, ".")
       supported = (v[1] < 14 || (v[1] == 14 && !v[2] && !v[3]))
     }
     cmd == "LC_RPATH" && $1 == "path" {
-      if ($2 == "@executable_path/../Frameworks") bundled = 1
-      else if ($2 != "/usr/lib/swift") { print "Unexpected search path:", $0; bad = 1 }
+      path = load_path($0)
+      if (path == "@executable_path/../Frameworks") bundled = 1
+      else if (path != "/usr/lib/swift") { print "Unexpected search path:", $0; bad = 1 }
     }
     cmd ~ /_DYLIB$/ && $1 == "name" {
-      if ($2 == "@rpath/llama.framework/Versions/Current/llama" && file != "AutospeakApp") llama = 1
-      else if ($2 !~ /^\/(System\/Library|usr\/lib)\//) { print "Unexpected library:", $0; bad = 1 }
+      path = load_path($0)
+      if (path == runtime && file == "AutospeakInference" && cmd == "LC_LOAD_DYLIB") llama = 1
+      else if (path == runtime && file == "llama" && cmd == "LC_ID_DYLIB") identity = 1
+      else if (cmd == "LC_ID_DYLIB" || path !~ /^\/(System\/Library|usr\/lib)\// || path ~ /\/\.\.(\/|$)/) {
+        print "Unexpected library:", $0
+        bad = 1
+      }
     }
     END {
-      if (!mac || !supported) { print "Expected a macOS 14.0 compatible binary"; bad = 1 }
+      if (builds != 1 || platforms != 1 || versions != 1 || !mac || !supported) {
+        print "Expected a macOS 14.0 compatible binary"
+        bad = 1
+      }
       if (file == "AutospeakInference" && !(llama && bundled)) { print "Missing bundled llama runtime link"; bad = 1 }
+      if (file == "llama" && !identity) { print "Missing llama framework identifier"; bad = 1 }
       exit bad
     }' >&2 || fail "Invalid $arch load commands in $binary"
 }
