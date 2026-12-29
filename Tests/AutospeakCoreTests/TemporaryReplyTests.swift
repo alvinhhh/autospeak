@@ -1309,6 +1309,61 @@ final class TemporaryReplyTests: XCTestCase {
         XCTAssertEqual(chat.local.calls, 1)
     }
 
+    @MainActor func testRefreshPrefersAnAlternativeWhileWaitingAndEscapeRejectsLateFailures() async throws {
+        for escape in [false, true] {
+            let chat = ActiveChat()
+            let c = chat.coordinator()
+            c.config.usesLocalModel = true
+            c.config.refreshWithCodex = true
+            await c.handleFocusUpdate(chat.current)
+            await c.pollCaptureIfNeeded()
+            let old = try XCTUnwrap(c.activeDisplayedToken)
+            XCTAssertEqual(old.text, "preview")
+
+            chat.primary.fails = true
+            let pending = await chat.start(c, force: true)
+            defer { chat.primary.finish() }
+            try await chat.waitFor { c.showingTemporaryReply && chat.primary.wait != nil }
+            let alternate = try XCTUnwrap(c.activeDisplayedToken)
+            XCTAssertEqual(alternate.text, "preview 2")
+            XCTAssertNotEqual(alternate, old)
+            if escape { await c.handleKeyEvent(.escape) }
+            chat.primary.finish()
+            await pending.value
+            chat.clock.withLock { $0.addTimeInterval(10) }
+            await c.pollCaptureIfNeeded()
+            if escape {
+                XCTAssertNil(c.activeDisplayedToken)
+                XCTAssertNil(c.lastErrorMessage)
+                await c.handleKeyEvent(.tab(modifiers: []), expectedToken: alternate)
+            } else {
+                XCTAssertEqual(c.activeGhostText, "preview 2")
+                XCTAssertNotNil(c.lastErrorMessage)
+                await c.handleKeyEvent(.tab(modifiers: []), expectedToken: old)
+            }
+            XCTAssertTrue(chat.inserted.isEmpty)
+            XCTAssertEqual(chat.primary.calls, 1)
+            XCTAssertFalse(c.isBusy)
+        }
+    }
+
+    @MainActor func testRepeatedCLIRefreshRotatesOnlyOnTheSameInput() async throws {
+        let chat = ActiveChat()
+        let c = chat.coordinator(enabled: false)
+        await c.handleFocusUpdate(chat.current)
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "primary")
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(c.activeGhostText, "primary 2")
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(c.activeGhostText, "primary")
+        chat.messages.append(.init("Another album?", author: .other, id: "2"))
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(c.activeGhostText, "primary")
+        XCTAssertEqual(chat.primary.calls, 4)
+        XCTAssertTrue(chat.inserted.isEmpty)
+    }
+
     @MainActor func testBriefFocusGapNeedsFreshIdenticalVerifiedPageWithNewTabToken() async throws {
         for event in ["same", "edited", "new ID", "switched", "ineligible", "timeout", "different window", "sent"] {
             let chat = ActiveChat()

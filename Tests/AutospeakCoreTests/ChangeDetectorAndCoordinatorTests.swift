@@ -26,6 +26,7 @@ import XCTest
     var patch: CGImage?
     var textChecks = 0
     var shouldFailNextCapture = false
+    var shouldFailNextRequest = false
     var shouldFailNextInsert = false
     var onRequest: (() -> Void)?
     var onCapture: (() -> Void)?
@@ -40,6 +41,10 @@ import XCTest
         requests.append(request)
         if let onRequest {
             await withCheckedContinuation { suspended = $0; onRequest() }
+        }
+        if shouldFailNextRequest {
+            shouldFailNextRequest = false
+            throw AutospeakError.invalidModelResponse("Simulated request failure")
         }
         return .init(suggestions: [.init(text: modelReply ?? "hi", tone: ""), .init(text: alternative, tone: "")])
     }
@@ -840,6 +845,192 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
             XCTAssertEqual(cloud.requests.map(\.mode).suffix(2), [.moreDetails, .steerOrAsk])
             XCTAssertTrue(cloud.inserts.isEmpty)
         }
+    }
+
+    @MainActor func testFailedLocalRefreshRetriesWithoutRestoringOldReplyAndPreservesOtherChatCache() async {
+        for captureFails in [false, true] {
+            let start = Date(timeIntervalSince1970: 1_000)
+            let time = OSAllocatedUnfairLock(initialState: start)
+            let cloud = ChatFixture(), local = ChatFixture()
+            var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 5)
+            config.usesLocalModel = true
+            config.conversation.prepareRecentReplies = false
+            config.conversation.instantSuggestions = false
+            config.conversation.localEmptyDelay = 0
+            let c = AutospeakCoordinator(config: config, backend: cloud, localBackend: local, capturer: cloud, inserter: cloud,
+                                         clock: { time.withLock { $0 } })
+            let other = composerFixture(title: "Other friend")
+            let current = composerFixture(title: "Museum friend")
+            let otherPage = ConversationPage(messages: [.init("what would you like to drink?", author: .other, id: "other")])
+            cloud.page = otherPage
+            local.modelReply = "green tea sounds good"
+            await c.handleFocusUpdate(other)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, "green tea sounds good")
+
+            cloud.page = .init(messages: [.init("which museum should we visit?", author: .other, id: "current")])
+            local.modelReply = "the art museum"
+            await c.handleFocusUpdate(current)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, "the art museum")
+            XCTAssertEqual(local.requests.count, 2)
+            let oldToken = c.activeDisplayedToken
+            XCTAssertNotNil(oldToken)
+
+            cloud.shouldFailNextCapture = captureFails
+            local.shouldFailNextRequest = !captureFails
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            XCTAssertNotNil(c.lastErrorMessage)
+            XCTAssertNil(c.activeGhostText)
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertFalse(c.isBusy)
+            let failedRequests = local.requests.count
+            XCTAssertEqual(failedRequests, captureFails ? 2 : 3)
+            let failedCaptures = cloud.captures.count
+
+            local.modelReply = "the science museum"
+            time.withLock { $0 = start.addingTimeInterval(4) }
+            await c.pollCaptureIfNeeded()
+            XCTAssertNil(c.activeGhostText)
+            XCTAssertEqual(local.requests.count, failedRequests)
+            XCTAssertEqual(cloud.captures.count, failedCaptures)
+            time.withLock { $0 = start.addingTimeInterval(5) }
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, "the science museum")
+            XCTAssertNotEqual(c.activeDisplayedToken, oldToken)
+            XCTAssertEqual(local.requests.count, failedRequests + 1)
+            XCTAssertNil(c.lastErrorMessage)
+
+            cloud.page = otherPage
+            await c.handleFocusUpdate(other)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, "green tea sounds good")
+            XCTAssertEqual(local.requests.count, failedRequests + 1, "Refreshing one chat must preserve another chat's cache")
+            XCTAssertTrue(cloud.requests.isEmpty)
+            XCTAssertTrue(cloud.inserts.isEmpty)
+        }
+    }
+
+    @MainActor func testInstantReplyDoesNotReplaceAFailedRefreshWhileWaitingForRecovery() async {
+        let time = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_000))
+        let cloud = ChatFixture(), local = ChatFixture()
+        cloud.page = .init(messages: [.init("thanks!", author: .other, id: "a")])
+        var config = AutospeakConfig(debounceSeconds: 0)
+        config.usesLocalModel = true
+        config.conversation.localEmptyDelay = 0
+        config.conversation.instantSuggestions = true
+        let c = AutospeakCoordinator(config: config, backend: cloud, localBackend: local, capturer: cloud, inserter: cloud,
+                                     clock: { time.withLock { $0 } })
+        await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+        await c.pollCaptureIfNeeded()
+        XCTAssertNotNil(c.activeGhostText)
+        XCTAssertTrue(local.requests.isEmpty)
+        local.shouldFailNextRequest = true
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        await c.pollCaptureIfNeeded()
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertNotNil(c.lastErrorMessage)
+        XCTAssertEqual(local.requests.count, 1)
+        local.modelReply = "happy to help"
+        time.withLock { $0.addTimeInterval(5) }
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "happy to help")
+        XCTAssertEqual(local.requests.count, 2)
+        cloud.page = .init(messages: [.init("good night!", author: .other, id: "b")])
+        await c.pollCaptureIfNeeded(incomingHint: true)
+        XCTAssertNotNil(c.activeGhostText)
+        XCTAssertNotEqual(c.activeGhostText, "happy to help")
+        XCTAssertEqual(local.requests.count, 2)
+        XCTAssertTrue(cloud.requests.isEmpty)
+    }
+
+    @MainActor func testFailedRefreshCannotRestoreEmptyReplyAsOldDraftSuffix() async {
+        for refreshWhileTyping in [false, true] {
+            let start = Date(timeIntervalSince1970: 1_000)
+            let time = OSAllocatedUnfairLock(initialState: start)
+            let cloud = ChatFixture(), local = ChatFixture()
+            cloud.page = .init(messages: [.init("which kind of tea?", author: .other, id: "tea")])
+            local.modelReply = "maybe green tea"
+            var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+            config.usesLocalModel = true
+            config.conversation.prepareRecentReplies = false
+            config.conversation.instantSuggestions = false
+            config.conversation.continueWhileTyping = true
+            config.conversation.localEmptyDelay = 0
+            config.conversation.localTypingDelay = 0
+            let c = AutospeakCoordinator(config: config, backend: cloud, localBackend: local, capturer: cloud, inserter: cloud,
+                                         clock: { time.withLock { $0 } })
+            let field = UUID()
+            let empty = draftSnapshot(nil, id: field)
+            await c.handleFocusUpdate(empty)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, "maybe green tea")
+            if refreshWhileTyping {
+                await c.handleFocusUpdate(draftSnapshot("maybe", id: field))
+                await c.pollCaptureIfNeeded()
+                XCTAssertEqual(c.activeGhostText, " green tea")
+            }
+            XCTAssertEqual(local.requests.count, 1)
+
+            local.shouldFailNextRequest = true
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            XCTAssertNotNil(c.lastErrorMessage)
+            XCTAssertNil(c.activeGhostText)
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertEqual(local.requests.count, 2)
+            local.modelReply = "maybe black tea"
+            time.withLock { $0 = start.addingTimeInterval(5) }
+            await c.handleFocusUpdate(draftSnapshot("maybe", id: field))
+            XCTAssertFalse(c.canReuseTypingCandidates, "A failed refresh must revoke candidates from the old empty-field reply")
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, " black tea")
+            XCTAssertEqual(local.requests.count, 3)
+            XCTAssertEqual(local.requests.last?.draftPrefix, "maybe")
+
+            await c.handleFocusUpdate(empty)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, "maybe black tea", "Clearing the draft must not resurrect the old empty-field cache")
+            XCTAssertTrue(cloud.requests.isEmpty)
+            XCTAssertTrue(cloud.inserts.isEmpty)
+        }
+    }
+
+    @MainActor func testFailedExplicitCloudRefreshAutomaticallyRecoversOnlyWithLocalModel() async {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let time = OSAllocatedUnfairLock(initialState: start)
+        let cloud = ChatFixture(), local = ChatFixture()
+        cloud.page = .init(messages: [.init("which museum should we visit?", author: .other, id: "museum")])
+        local.modelReply = "the art museum"
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.usesLocalModel = true
+        config.refreshWithCodex = true
+        config.conversation.prepareRecentReplies = false
+        config.conversation.instantSuggestions = false
+        config.conversation.localEmptyDelay = 0
+        let c = AutospeakCoordinator(config: config, backend: cloud, localBackend: local, capturer: cloud, inserter: cloud,
+                                     clock: { time.withLock { $0 } })
+        await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "the art museum")
+        XCTAssertEqual(local.requests.count, 1)
+        cloud.shouldFailNextRequest = true
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertNotNil(c.lastErrorMessage)
+        XCTAssertEqual(cloud.requests.map(\.mode), [.ambientGhost])
+
+        local.modelReply = "the science museum"
+        time.withLock { $0 = start.addingTimeInterval(5) }
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "the science museum")
+        XCTAssertEqual(local.requests.count, 2)
+        XCTAssertEqual(cloud.requests.count, 1, "Automatic recovery must not retry the explicitly requested cloud provider")
+        XCTAssertEqual(c.requestCount, 1)
+        time.withLock { $0 = start.addingTimeInterval(10) }
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(local.requests.count, 2)
+        XCTAssertEqual(cloud.requests.count, 1)
+        XCTAssertTrue(cloud.inserts.isEmpty)
     }
 
     @MainActor func testRefreshUsesTheDisplayedSelectionAndOnlyReordersAnUnchangedConversation() async throws {

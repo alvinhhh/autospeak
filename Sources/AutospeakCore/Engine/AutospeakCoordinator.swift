@@ -254,6 +254,9 @@ import Foundation
     }
     private var cachedBundles: [CacheKey: Cached] = [:]
     private var cachedBundleOrder: [CacheKey] = []
+    // Don't regenerate the same rule-based reply while a failed refresh
+    // is waiting for a model retry. A different draft or turn can use rules.
+    private var failedRefresh: CacheKey?
     private static let maxCachedBundles = 8
 
     public init(
@@ -407,6 +410,7 @@ import Foundation
         cachedBundles.removeAll()
         cachedBundleOrder.removeAll()
         history = ConversationHistory()
+        failedRefresh = nil
         unavailablePreviewHash = nil
         verifyCurrentPage = nil
         if personalMessageCount != 0 { personalMessageCount = 0 }
@@ -446,13 +450,13 @@ import Foundation
         CacheKey(chat: conversationID(for: snapshot), revision: history.textFingerprint, input: transcriptFingerprint)
     }
 
-    private func discardSupersededReplies(in chat: String) {
-        guard !transcript.isEmpty || history.latestIsOutgoing else { return }
+    private func discardSupersededReplies(in chat: String, refreshing: Bool = false) {
+        guard refreshing || !transcript.isEmpty || history.latestIsOutgoing else { return }
         let revision = history.textFingerprint
-        if let typingCandidates, typingCandidates.transcript != revision { self.typingCandidates = nil }
+        if refreshing || typingCandidates?.transcript != revision { typingCandidates = nil }
         let sent = history.latestIsOutgoing
         cachedBundleOrder.removeAll { key in
-            guard key.chat == chat, key.revision != revision || (sent && key.input == revision) else { return false }
+            guard key.chat == chat, refreshing || key.revision != revision || (sent && key.input == revision) else { return false }
             cachedBundles.removeValue(forKey: key)
             return true
         }
@@ -554,7 +558,10 @@ import Foundation
         }
         let edited = old?.isEmpty != snapshot.isEmpty || old?.draft != snapshot.draft
         if changed || edited || old?.hasKeyboardFocus != snapshot.hasKeyboardFocus {
-            if newConversation || edited { dismissedFingerprint = nil }
+            if newConversation || edited {
+                dismissedFingerprint = nil
+                failedRefresh = nil
+            }
             // Edits invalidate the generation and debounce candidate, but the
             // window and chat identity still have the same opaque digest.
             if !newConversation { detector.restartDebounce() }
@@ -895,13 +902,19 @@ import Foundation
             clearMemory()
             return
         }
-        let refresh = force && requireInlineTarget && config.refreshesOnDevice
+        let refresh = force && requireInlineTarget
             ? LocalReply.Refresh(fingerprint: bundleTranscriptFingerprint, bundle: currentBundle,
                                  index: selectedSuggestionIndex, draft: snapshot.draft) : nil
         if force {
             interruptedReply = nil
             prepared.cancelPending()
-            if requireInlineTarget { prepared.observe(chat: conversationID(for: snapshot), revision: nil) }
+            if requireInlineTarget {
+                // Revoke before the read. Even a capture failure must not
+                // let a rejected reply reappear as a cached draft ending.
+                let chat = conversationID(for: snapshot)
+                prepared.observe(chat: chat, revision: nil)
+                discardSupersededReplies(in: chat, refreshing: true)
+            }
             dismissedFingerprint = nil
             invalidate()
             if mode != .steerOrAsk {
@@ -1072,7 +1085,8 @@ import Foundation
                         return
                     }
                 }
-                if let response = InstantSuggestions.suggest(in: history, draft: snapshot.draft, config: config) {
+                if cacheKey != failedRefresh,
+                   let response = InstantSuggestions.suggest(in: history, draft: snapshot.draft, config: config) {
                     let bundle = snapshot.draft.map { DraftCompletion.continuations(response, after: $0) } ?? response
                     if config.conversation.continueWhileTyping {
                         typingCandidates = (snapshot.focusToken, baseHash, response, now.addingTimeInterval(30))
@@ -1153,7 +1167,7 @@ import Foundation
                    let preview = prepared.takePreview(for: ticket) {
                     showTemporaryReply(preview, fingerprint: normalizedFingerprint, generation: generation)
                 } else {
-                    startLocalPreview(request, snapshot: snapshot, fingerprint: normalizedFingerprint)
+                    startLocalPreview(request, snapshot: snapshot, fingerprint: normalizedFingerprint, refresh: refresh)
                 }
             }
             if let providerDeadline {
@@ -1289,6 +1303,7 @@ import Foundation
             }
             showingTemporaryReply = false
             if mode == .ambientGhost {
+                failedRefresh = nil
                 // Keep one owner and one expiry, including when the original
                 // request finished without ever leaving the foreground.
                 if let ticket {
@@ -1306,6 +1321,9 @@ import Foundation
             display(bundle, for: snapshot, hash: normalizedFingerprint, local: false)
         } catch {
             guard generation == detector.generationID, !Task.isCancelled else { return }
+            if force && requireInlineTarget {
+                failedRefresh = bundleCacheKey(for: snapshot, transcriptFingerprint: fingerprint(snapshot))
+            }
             stopLocalPreview()
             showingTemporaryReply = false
             // A failed provider cannot vouch for a local reply. Leave any
@@ -1430,7 +1448,8 @@ import Foundation
 
     /// The CLI owns the operation and the cache. A foreground-only preview
     /// can display sooner, but never changes the request or its generation.
-    private func startLocalPreview(_ request: SuggestionRequest, snapshot: FocusedComposerSnapshot, fingerprint hash: String) {
+    private func startLocalPreview(_ request: SuggestionRequest, snapshot: FocusedComposerSnapshot,
+                                   fingerprint hash: String, refresh: LocalReply.Refresh?) {
         guard let localBackend, !isDetailsOpen, snapshot.canSuggestInline, !waitingForIncoming(snapshot),
               clock() >= retryLocalAt, allowsLocalPreparation() else { return }
         stopLocalPreview()
@@ -1447,7 +1466,8 @@ import Foundation
             self.localModelRequestCount += 1
             let result: SuggestionBundle
             do {
-                result = try await localBackend.generateSuggestions(for: request)
+                let generated = try await localBackend.generateSuggestions(for: request)
+                result = refresh?.order(generated, fingerprint: hash) ?? generated
             } catch {
                 if !Task.isCancelled && self.currentGenerationID == generation {
                     self.retryLocalAt = self.clock().addingTimeInterval(5)
