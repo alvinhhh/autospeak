@@ -41,7 +41,7 @@ Open **Settings → Suggestions**.
 
 ## Models
 
-Choose **Settings → Models → Inline replies** to switch between the local model and the configured tool.
+In builds after v0.7.1, open **Settings → Models** to choose **Inline replies** and **Refresh (⌥R)** separately. Changing one here leaves the other alone. **More Details (⌥D)** uses the selected command-line tool.
 
 **On this Mac** uses [LiquidAI LFM2.5 1.2B Instruct](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF) (731 MB). The first reply can take several seconds while the model loads. It normally unloads after 90 seconds of inactivity. Autospeak won’t forward a failed local request to a cloud service.
 
@@ -49,7 +49,9 @@ In builds after v0.7.1, when macOS reports low memory, Autospeak finishes pendin
 
 Under **Local context**, **Recent messages** includes up to six earlier messages alongside the latest incoming one. **Selected history** uses more of the [history window](privacy.md#message-history) and can take over a minute for long chats.
 
-To keep **Option–R** local, choose **On this Mac** for both **Inline replies** and **Refresh (⌥R)**. In v0.7.1, turn off **Use Codex for ⌥R** or the equivalent switch for your tool. The menu bar will show **Refresh Locally**. **More Details (⌥D)** uses the command-line tool.
+For local **Option–R** replies, select **On this Mac** for **Refresh**. The menu bar shows **Refresh Locally**. If automatic replies use a tool, it can still receive new messages and draft edits. A failed local refresh waits for you to retry on the same input.
+
+In **v0.7.1**, choose local inline replies and turn off **Use Codex for ⌥R** or the equivalent switch for your tool.
 
 ### When a request fails
 

@@ -524,7 +524,13 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
         get { interimReplies ?? false }
         set { interimReplies = newValue }
     }
-    public var canUseLocalWorker: Bool { isEnabled && (usesLocalModel || temporaryLocalReplies) }
+    public var usesToolForInlineReplies: Bool {
+        !refreshesOnDevice || (conversation.automaticSuggestions && !usesLocalModel)
+    }
+    public var canUseLocalWorker: Bool { isEnabled && (usesLocalModel || refreshesOnDevice || temporaryLocalReplies) }
+    var canPrewarmLocalWorker: Bool {
+        isEnabled && conversation.automaticSuggestions && (usesLocalModel || temporaryLocalReplies)
+    }
     public var includesDetailsImage: Bool {
         provider == .codex && attachScreenshotForDetails && conversation.historyMinutes == 0
     }
@@ -540,6 +546,9 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
     }
     private var localInline: Bool?
     private var remoteRefresh: Bool?
+    // Older versions ignored remoteRefresh when the tool handled inline
+    // replies. Only an explicit choice enables local refresh in that case.
+    private var localRefreshOnly: Bool?
     private var fullHistoryOnDevice: Bool?
     public var usesLocalModel: Bool {
         get { localInline ?? false }
@@ -547,9 +556,27 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
     }
     public var refreshWithCodex: Bool {
         get { remoteRefresh ?? false }
-        set { remoteRefresh = newValue }
+        set {
+            remoteRefresh = newValue
+            if newValue { localRefreshOnly = nil }
+        }
     }
-    public var refreshesOnDevice: Bool { usesLocalModel && !refreshWithCodex }
+    public var refreshesOnDevice: Bool {
+        get { usesLocalModel ? !refreshWithCodex : localRefreshOnly == true }
+        set {
+            remoteRefresh = !newValue
+            localRefreshOnly = !usesLocalModel && newValue ? true : nil
+        }
+    }
+
+    /// Change only the automatic route, preserving the effective Option-R
+    /// choice even for preferences saved before the two could be set apart.
+    public mutating func setInlineRoute(onDevice: Bool) {
+        guard onDevice != usesLocalModel else { return }
+        let refresh = refreshesOnDevice
+        usesLocalModel = onDevice
+        refreshesOnDevice = refresh
+    }
     public var fullLocalHistory: Bool {
         get { fullHistoryOnDevice ?? false }
         set { fullHistoryOnDevice = newValue }

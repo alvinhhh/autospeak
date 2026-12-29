@@ -477,6 +477,9 @@ import XCTest
     XCTAssertTrue(guide.proposal.refreshesOnDevice)
     guide.chooseLocal(false)
     XCTAssertFalse(guide.proposal.usesLocalModel)
+    XCTAssertTrue(guide.proposal.refreshesOnDevice)
+    XCTAssertTrue(guide.routingSummary.contains("Automatic replies send chat text to Codex"))
+    XCTAssertTrue(guide.routingSummary.contains("Refresh runs on this Mac."))
     XCTAssertEqual(guide.proposal.inlineSpeed, .fast)
     guide.cli.changeModel("two", config: config)
     XCTAssertEqual(guide.proposal.codexModel, "two")
@@ -486,6 +489,54 @@ import XCTest
     guide.chooseLocal(false)
     guide.cli.changeModel("one", config: config)
     XCTAssertEqual(guide.proposal.inlineSpeed, .fast)
+  }
+
+  func testEditingToolPreservesLocalRefreshEvenWhenTheModelIsMissing() {
+    var config = AutospeakConfig()
+    config.refreshesOnDevice = true
+    let session = makeSession(ready, local: .missing)
+    let guide = SetupGuide(config: config, session: session, purpose: .edit)
+    guide.selectProvider(.claude)
+    let saved = guide.proposal
+    XCTAssertFalse(saved.usesLocalModel)
+    XCTAssertTrue(saved.refreshesOnDevice)
+    XCTAssertEqual(saved.provider, .claude)
+    XCTAssertTrue(guide.routingSummary.contains("Refresh (⌥R) needs the local model."))
+    XCTAssertTrue(guide.routingSummary.contains("Automatic replies send chat text to Claude Code"))
+    guide.automatic = false
+    XCTAssertFalse(guide.routingSummary.contains("Automatic replies"))
+    XCTAssertTrue(guide.routingSummary.contains("More Details sends chat text to Claude Code."))
+    session.local = .ready
+    XCTAssertTrue(guide.routingSummary.contains("Refresh runs on this Mac."))
+  }
+
+  func testEditingSetupKeepsExplicitRefreshAndChangesMadeElsewhere() {
+    var config = AutospeakConfig(enabledApps: [.discord, .messages])
+    config.refreshesOnDevice = false
+    let guide = SetupGuide(config: config, session: makeSession(ready), purpose: .edit)
+    guide.chooseLocal(true)
+    XCTAssertTrue(guide.proposal.usesLocalModel)
+    XCTAssertFalse(guide.proposal.refreshesOnDevice)
+    XCTAssertTrue(guide.routingSummary.contains("Refresh and More Details send chat text to Codex."))
+    guide.apps.insert(.instagram)
+    var changed = config
+    changed.conversation.automaticSuggestions = false
+    changed.enabledApps.remove(.discord)
+    changed.isEnabled = false
+    let result = guide.applying(to: changed)
+    XCTAssertFalse(result.isEnabled)
+    XCTAssertFalse(result.conversation.automaticSuggestions)
+    XCTAssertEqual(result.enabledApps, [.messages, .instagram])
+    XCTAssertFalse(result.refreshesOnDevice)
+
+    guide.chooseLocal(false)
+    guide.selectProvider(.claude)
+    changed.setInlineRoute(onDevice: true)
+    changed.refreshesOnDevice = true
+    let updated = guide.applying(to: changed)
+    XCTAssertEqual(updated.provider, .claude)
+    XCTAssertTrue(updated.usesLocalModel)
+    XCTAssertTrue(updated.refreshesOnDevice)
   }
 
   func testLocalChoiceUsesSavedProviderPathAndRefreshRoute() async {

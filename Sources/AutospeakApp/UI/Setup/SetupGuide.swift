@@ -209,15 +209,21 @@ struct SetupLaunch {
     if purpose == .repair { return current }
     var config = current
     let editedCLI = !local && cli != CLISelection(original, models: session.models)
-    if purpose == .firstRun || local != original.usesLocalModel || editedCLI {
-      if !local { config = cli.applying(to: current) }
-      if config.usesLocalModel != local {
-        config.usesLocalModel = local
-        if local { config.refreshWithCodex = false }
-      }
+    let changedRoute = purpose == .firstRun || local != original.usesLocalModel
+    if !local && (changedRoute || editedCLI) { config = cli.applying(to: current) }
+    if changedRoute && config.usesLocalModel != local {
+      config.setInlineRoute(onDevice: local)
+      // Local setup includes Refresh unless the user chose the tool for it.
+      if local && !current.refreshWithCodex { config.refreshesOnDevice = true }
     }
-    config.enabledApps = apps
-    if config.conversation.automaticSuggestions != automatic {
+    if purpose == .firstRun {
+      config.enabledApps = apps
+    } else {
+      config.enabledApps.formUnion(apps.subtracting(original.enabledApps))
+      config.enabledApps.subtract(original.enabledApps.subtracting(apps))
+    }
+    if (purpose == .firstRun || automatic != original.conversation.automaticSuggestions),
+       config.conversation.automaticSuggestions != automatic {
       config.conversation.automaticSuggestions = automatic
     }
     if purpose == .firstRun { config.isEnabled = true }
@@ -250,6 +256,18 @@ struct SetupLaunch {
     }
     let actions = config.refreshesOnDevice ? "More Details sends" : "Refresh and More Details send"
     return "\(actions) chat text to \(config.provider.title)."
+  }
+
+  var routingSummary: String {
+    let config = proposal
+    let refresh = session.local == .ready ? "Refresh runs on this Mac."
+      : "Refresh (⌥R) needs the local model. Download it or change Refresh in Models."
+    if !automatic {
+      return config.refreshesOnDevice ? "\(refresh) \(localRoutingNote)" : localRoutingNote
+    }
+    if config.usesLocalModel { return "Inline replies run on this Mac. \(localRoutingNote)" }
+    let tool = "Automatic replies send chat text to \(config.provider.title) and may count toward your plan."
+    return config.refreshesOnDevice ? "\(tool) \(refresh)" : tool
   }
 
   private func suggestInstalledProvider() {

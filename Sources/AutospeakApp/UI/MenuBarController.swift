@@ -734,8 +734,8 @@ struct MenuTickSchedule {
     menu.addItem(.separator())
     action("Continue While Typing", #selector(toggleContinuation), checked: c.config.conversation.continueWhileTyping)
     if localBackend != nil, LocalModel.supported, LocalModel.installed {
-      action("On-Device Replies", #selector(toggleLocal), checked: c.config.usesLocalModel)
-      if !c.config.refreshesOnDevice {
+      action("On-Device Inline Replies", #selector(toggleLocal), checked: c.config.usesLocalModel)
+      if c.config.usesToolForInlineReplies {
         action("Temporary Local Replies", #selector(toggleTemporary), checked: c.config.temporaryLocalReplies)
       }
     }
@@ -773,7 +773,7 @@ struct MenuTickSchedule {
   }
 
   @objc func toggleLocal() {
-    c.config.usesLocalModel.toggle()
+    c.config.setInlineRoute(onDevice: !c.config.usesLocalModel)
   }
 
   @objc func showDetails(_ sender: NSMenuItem) {

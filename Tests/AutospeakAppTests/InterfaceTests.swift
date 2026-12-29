@@ -113,6 +113,14 @@ final class InterfaceTests: XCTestCase {
         let catalog = [CodexModel(id: "one", name: "One", speeds: [.standard])]
         var selection = CLISelection(config, models: catalog)
         XCTAssertEqual(selection.speedLabel(for: config), "Codex reply speed")
+        var manualLocal = config
+        manualLocal.refreshesOnDevice = true
+        XCTAssertEqual(selection.speedLabel(for: manualLocal), "Codex reply speed")
+        XCTAssertFalse(selection.canApply(in: catalog, for: manualLocal))
+        manualLocal.conversation.automaticSuggestions = false
+        XCTAssertNil(selection.speedLabel(for: manualLocal))
+        XCTAssertTrue(selection.canApply(in: catalog, for: manualLocal))
+        XCTAssertEqual(selection.applying(to: manualLocal).inlineSpeed, .fast)
         config.conversation.automaticSuggestions = false
         XCTAssertEqual(selection.speedLabel(for: config), "Refresh speed (⌥R)")
         config.conversation.automaticSuggestions = true
@@ -303,9 +311,25 @@ final class InterfaceTests: XCTestCase {
         state.page = .models
         state.selection = CLISelection(c.config, models: [])
         try await render(window, "install")
+        window.setContentSize(SettingsView.minimum)
+        state.downloadProgress = .downloading(37)
+        state.downloadTask = Task { }
+        try await render(window, "models-download", appearance: .darkAqua)
+        state.downloadProgress = nil
+        state.downloadTask = nil
+        state.downloadIssue = "Download failed. Check your connection and try again."
+        c.config.refreshesOnDevice = true
+        try await render(window, "models-download-retry")
+        state.downloadIssue = nil
+        state.local = .ready
+        c.config = config
+        c.config.refreshesOnDevice = true
+        try await render(window, "models-local-refresh", appearance: .darkAqua)
+        XCTAssertTrue(c.config.refreshesOnDevice)
+        XCTAssertFalse(c.config.usesLocalModel)
+        window.setContentSize(SettingsView.size)
         c.config = config
         c.config.usesLocalModel = true
-        state.local = .ready
         state.access = .init(accessibility: true, recording: true)
         state.selection = CLISelection(c.config, models: [])
         try await render(window, "local-details-only")

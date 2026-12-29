@@ -617,7 +617,7 @@ import Foundation
     /// Overlap startup with the first read when the selected style needs
     /// the model. Give instant replies and prepared results first refusal.
     public var shouldPrewarmLocalModel: Bool {
-        guard interruptedReply == nil, config.canUseLocalWorker, config.conversation.automaticSuggestions,
+        guard interruptedReply == nil, config.canPrewarmLocalWorker,
               let snapshot = activeSnapshot, snapshot.canSuggestInline, currentBundle == nil,
               !config.conversation.instantSuggestions || config.personaStyle == .custom || awaitingDebounce,
               !waitingForIncoming(snapshot), clock() >= retryLocalAt,
@@ -937,6 +937,29 @@ import Foundation
         return ChangeDetector.fingerprint(detector.stableScreenText(transcript))
     }
 
+    // If the first read failed, bind the next successful read of the same
+    // chat and draft before allowing any automatic tool request.
+    private func unreadLocalRefresh(_ snapshot: FocusedComposerSnapshot) -> AutomaticReplyFailures.Key {
+        .init(chat: conversationID(for: snapshot),
+              input: "unread-" + (snapshot.draft.map(ChangeDetector.fingerprint) ?? ""), onDevice: true)
+    }
+
+    private func needsLocalRetry(_ snapshot: FocusedComposerSnapshot, hash: String, force: Bool, now: Date) -> Bool {
+        guard config.refreshesOnDevice, !config.usesLocalModel, !inlineFailures.isEmpty else { return false }
+        let unread = unreadLocalRefresh(snapshot)
+        let key = AutomaticReplyFailures.Key(chat: unread.chat, input: retryFingerprint(snapshot, exact: hash), onDevice: true)
+        if inlineFailures.blocks(unread, at: now) {
+            inlineFailures.succeeded(unread)
+            inlineFailures.requireExplicitRetry(key)
+        }
+        guard !force, inlineFailures.blocks(key, at: now) else { return false }
+        if failedInput != key || lastErrorMessage == nil {
+            lastErrorMessage = "Press ⌥R to retry on this Mac."
+            failedInput = key
+        }
+        return true
+    }
+
     private func delayRetry(onDevice: Bool) {
         if onDevice {
             retryLocalAt = clock().addingTimeInterval(5)
@@ -1211,7 +1234,12 @@ import Foundation
             }
             guard !transcript.isEmpty || snapshot.draft != nil, normalizedFingerprint != dismissedFingerprint else {
                 if awaitingDebounce { awaitingDebounce = false }
-                if force && transcript.isEmpty { lastErrorMessage = contextSummary?.label }
+                if force && transcript.isEmpty {
+                    lastErrorMessage = contextSummary?.label
+                    if onDevice && !config.usesLocalModel && !history.latestIsOutgoing {
+                        inlineFailures.requireExplicitRetry(unreadLocalRefresh(snapshot))
+                    }
+                }
                 updateStatus()
                 return
             }
@@ -1220,6 +1248,11 @@ import Foundation
             let now = clock()
             let baseHash = history.textFingerprint
             let cacheKey = bundleCacheKey(for: snapshot, transcriptFingerprint: normalizedFingerprint)
+            if requireInlineTarget && needsLocalRetry(snapshot, hash: normalizedFingerprint, force: force, now: now) {
+                if awaitingDebounce { awaitingDebounce = false }
+                updateStatus()
+                return
+            }
             var ticket: PreparedReplies.Ticket?
             var resumed: Task<SuggestionBundle, Error>?
             var providerDeadline: Date?
@@ -1289,9 +1322,12 @@ import Foundation
                     if inlineFailures.blocks(key, at: now) {
                         if awaitingDebounce { awaitingDebounce = false }
                         if failedInput != key || lastErrorMessage == nil {
-                            lastErrorMessage = onDevice && !config.refreshesOnDevice
-                                ? "Local replies stopped. Check the model in Settings."
-                                : "Press ⌥R to retry."
+                            if onDevice == config.refreshesOnDevice {
+                                lastErrorMessage = "Press ⌥R to retry."
+                            } else {
+                                lastErrorMessage = onDevice ? "Local replies stopped. Check the model in Settings."
+                                    : "Check \(config.provider.title) in Models. Press ⌥R for a local reply."
+                            }
                         }
                         failedInput = key
                         updateStatus()
@@ -1513,6 +1549,13 @@ import Foundation
                 // The model's runtime already counts toward the minimum interval.
                 detector.markRequestDispatched(transcriptHash: dispatchedHash, now: startedAt, applyCooldown: !onDevice)
             }
+            if let attempt, force, onDevice, !config.usesLocalModel, bundle.suggestions.isEmpty {
+                inlineFailures.requireExplicitRetry(attempt)
+                failedInput = attempt
+                lastErrorMessage = "No local reply. Press ⌥R to try again."
+                updateStatus()
+                return
+            }
             if let attempt { inlineFailures.succeeded(attempt) }
             if showingTemporaryReply && bundle.suggestions.isEmpty {
                 // A model can return full sentences that don't extend the draft.
@@ -1568,7 +1611,13 @@ import Foundation
             // The provider already ran when the final read fails. Delay that
             // input alone so a new message can use the normal provider interval.
             if !wasCapturing { delayRetry(onDevice: onDevice) }
-            if let attempt, !(error is CancellationError) {
+            if force && onDevice && !config.usesLocalModel {
+                let input = attempt ?? (transcript.isEmpty ? unreadLocalRefresh(snapshot)
+                    : .init(chat: conversationID(for: snapshot),
+                            input: retryFingerprint(snapshot, exact: fingerprint(snapshot)), onDevice: true))
+                inlineFailures.requireExplicitRetry(input)
+                failedInput = input
+            } else if let attempt, !(error is CancellationError) {
                 inlineFailures.failed(attempt, error: error, retryAt: wasCapturing ? clock().addingTimeInterval(5) : .distantPast)
                 failedInput = attempt
             }

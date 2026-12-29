@@ -109,13 +109,8 @@ struct SetupView: View {
   }
 
   private var summary: String? {
-    let config = guide.proposal
     if guide.apps.isEmpty { return "Choose at least one app." }
-    if config.usesLocalModel {
-      return "Inline replies run on this Mac. \(guide.localRoutingNote)"
-    }
-    let when = guide.automatic ? "automatically" : "on request"
-    return "Autospeak sends chat text to \(config.provider.title) \(when). Requests may count toward your plan."
+    return guide.routingSummary
   }
 
   private func apps(compact: Bool) -> some View {

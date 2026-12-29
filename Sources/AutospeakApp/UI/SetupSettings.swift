@@ -40,14 +40,19 @@ struct SetupSettings: View {
   }
 
   private var activeModel: String {
-    if c.config.usesLocalModel { return "On this Mac · \(LocalModel.name)" }
+    let local = c.config.conversation.automaticSuggestions ? c.config.usesLocalModel : c.config.refreshesOnDevice
+    if local { return "On this Mac · \(LocalModel.name)" }
     return [c.config.provider.title, c.config.providerModel].compactMap { $0 }.joined(separator: " · ")
   }
 
   private var issue: String? {
-    if c.config.usesLocalModel, session.local != .ready { return "Local model unavailable." }
+    if session.local != .ready {
+      if c.config.usesLocalModel && c.config.conversation.automaticSuggestions { return "Local model unavailable." }
+      if c.config.refreshesOnDevice { return "Refresh (⌥R) needs the local model." }
+    }
     if executableFound == false {
-      return c.config.usesLocalModel ? "Choose a command-line tool for More Details." : "Select an installed tool or download the local model."
+      return c.config.usesToolForInlineReplies ? "Select an installed tool or download the local model."
+        : "Choose a command-line tool for More Details."
     }
     return nil
   }
@@ -73,9 +78,9 @@ struct SetupSettings: View {
       }
       if !ready || !c.config.isEnabled {
         Divider()
-        SettingsHint(c.config.usesLocalModel
-                     ? "More Details sends chat text to \(c.config.provider.title)."
-                     : "Suggestions send chat text to \(c.config.provider.title) and may count toward your plan.")
+        SettingsHint(c.config.usesToolForInlineReplies
+                     ? "Requests to \(c.config.provider.title) include chat text and may count toward your plan."
+                     : "More Details sends chat text to \(c.config.provider.title).")
           .padding(.vertical, 12)
       }
     }

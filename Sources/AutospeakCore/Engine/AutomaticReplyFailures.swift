@@ -41,8 +41,6 @@ struct AutomaticReplyFailures {
 
     mutating func failed(_ key: Key, error: Error, retryAt: Date = .distantPast) {
         let repeated = recent.contains { $0.key == key }
-        recent.removeAll { $0.key == key }
-        if recent.count >= Self.capacity { recent.removeFirst() }
         let repair: Repair?
         switch error {
         case LocalModelFailure.unavailable, LocalModelFailure.inference: repair = .localModel
@@ -51,7 +49,19 @@ struct AutomaticReplyFailures {
         default: repair = nil
         }
         let next = repeated || Self.requiresAction(error) ? Date.distantFuture : retryAt
-        recent.append(Failure(key: key, retryAt: next, repair: repair))
+        record(Failure(key: key, retryAt: next, repair: repair))
+    }
+
+    /// Repairing the model must not redirect a manual local request to a
+    /// tool. A successful explicit retry removes this entry as usual.
+    mutating func requireExplicitRetry(_ key: Key) {
+        record(Failure(key: key, retryAt: .distantFuture, repair: nil))
+    }
+
+    private mutating func record(_ failure: Failure) {
+        recent.removeAll { $0.key == failure.key }
+        if recent.count >= Self.capacity { recent.removeFirst() }
+        recent.append(failure)
     }
 
     private static func requiresAction(_ error: Error) -> Bool {

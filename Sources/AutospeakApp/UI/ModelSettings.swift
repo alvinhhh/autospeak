@@ -28,7 +28,7 @@ struct CLISelection: Equatable {
 
   // Only inline Codex requests set a service tier. Details always uses Standard.
   private func usesSpeed(in config: AutospeakConfig) -> Bool {
-    provider == .codex && !config.refreshesOnDevice
+    provider == .codex && config.usesToolForInlineReplies
   }
 
   func speedLabel(for config: AutospeakConfig) -> String? {
@@ -287,37 +287,39 @@ struct ModelSettings: View {
     session.resetCheck()
   }
 
-  private func destination(_ name: String, onDevice: Binding<Bool>) -> some View {
-    Picker(name, selection: onDevice) {
-      Text(providerName).tag(false)
-      Text("On this Mac").tag(true).disabled(!canUseLocal)
-    }.labelsHidden().pickerStyle(.segmented).frame(width: 232, alignment: .trailing)
-      .disabled(!canUseLocal && !onDevice.wrappedValue)
+  @ViewBuilder private func destination(_ name: String, onDevice: Binding<Bool>) -> some View {
+    if canUseLocal {
+      Picker(name, selection: onDevice) {
+        Text(providerName).tag(false)
+        Text("On this Mac").tag(true)
+      }.labelsHidden().pickerStyle(.segmented).frame(width: 232, alignment: .trailing)
+    } else if onDevice.wrappedValue {
+      Text("On this Mac · Unavailable").foregroundStyle(Color.autospeakSecondary)
+      Button("Use \(providerName)") { onDevice.wrappedValue = false }
+        .accessibilityLabel("Use \(providerName) for \(name)")
+    } else {
+      Text(providerName)
+    }
   }
 
   @ViewBuilder private var routing: some View {
     SettingsCard("Replies") {
       SettingRow("Inline replies") {
-        destination("Inline replies", onDevice: $c.config.usesLocalModel)
+        destination("Inline replies", onDevice: Binding(
+          get: { c.config.usesLocalModel }, set: { c.config.setInlineRoute(onDevice: $0) }))
       }
       Divider()
       SettingRow("Refresh (⌥R)") {
-        if c.config.usesLocalModel {
-          destination("Refresh with Option R", onDevice: Binding(
-            get: { !c.config.refreshWithCodex }, set: { c.config.refreshWithCodex = !$0 }))
-        } else {
-          Text(providerName)
-        }
+        destination("Refresh with Option R", onDevice: $c.config.refreshesOnDevice)
       }
       Divider()
       SettingRow("More Details (⌥D)") { Text(providerName) }
-      if !c.config.refreshesOnDevice {
+      if c.config.usesToolForInlineReplies && (canUseLocal || c.config.temporaryLocalReplies) {
         Divider()
         SettingSwitch("Temporary local replies",
-                      !canUseLocal ? "Requires the on-device model." :
-                        "Show a local reply while \(providerName) responds. Tab cancels queued requests. Requests already sent may count toward your plan.",
+                      !canUseLocal ? "Paused until the local model is available." :
+                        "Show a local reply while \(providerName) responds. Tab cancels queued requests. Sent requests may count toward your plan.",
                       value: $c.config.temporaryLocalReplies)
-          .disabled(!canUseLocal && !c.config.temporaryLocalReplies)
       }
       SettingsHint("Command-line tools can send chat text to cloud providers or run plugins.")
         .padding(.bottom, 12)
@@ -327,7 +329,7 @@ struct ModelSettings: View {
   private var device: some View {
     SettingsCard("On-device model") {
       SettingRow("LiquidAI \(LocalModel.name)", session.local == .unsupported
-                 ? "Bundled helper missing. Reinstall and reopen Autospeak." : nil) {
+                 ? "Reinstall Autospeak to restore the local model helper." : nil) {
         if session.downloadTask != nil {
           ModelProgress(session: session)
         } else {
@@ -345,7 +347,7 @@ struct ModelSettings: View {
       if let issue = session.downloadIssue, session.local == .missing {
         SettingsHint(issue).padding(.bottom, 12)
       }
-      if canUseLocal && (c.config.usesLocalModel || c.config.temporaryLocalReplies) {
+      if canUseLocal && (c.config.usesLocalModel || c.config.refreshesOnDevice || c.config.temporaryLocalReplies) {
         Divider()
         SettingRow("Local context") {
           Picker("Local context", selection: $c.config.fullLocalHistory) {
@@ -363,7 +365,8 @@ struct ModelSettings: View {
 
   var body: some View {
     routing
+    if !canUseLocal { device }
     providerSettings.task { await session.loadCatalog(ifUnchangedFrom: c.config) }
-    device
+    if canUseLocal { device }
   }
 }

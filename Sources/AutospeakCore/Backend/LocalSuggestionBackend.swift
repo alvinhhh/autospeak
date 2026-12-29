@@ -20,7 +20,7 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
         var generation: UInt64 = 0
         var underMemoryPressure = false
         var prewarmGeneration: UInt64? {
-            !underMemoryPressure && config.canUseLocalWorker ? generation : nil
+            !underMemoryPressure && config.canPrewarmLocalWorker ? generation : nil
         }
         // Removing an entry transfers sole ownership of its continuation.
         // A queued block holds only the id, so cancellation drops its input.

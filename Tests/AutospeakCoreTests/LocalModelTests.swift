@@ -26,6 +26,85 @@ import XCTest
         XCTAssertEqual(decoded, config)
     }
 
+    func testLegacyRoutingPreferencesPreserveEffectiveRoutes() throws {
+        let choices: [Bool?] = [nil, false, true]
+        for inline in choices {
+            for refresh in choices {
+                var preferences = try XCTUnwrap(JSONSerialization.jsonObject(
+                    with: JSONEncoder().encode(AutospeakConfig())) as? [String: Any])
+                preferences["localInline"] = inline
+                preferences["remoteRefresh"] = refresh
+                preferences.removeValue(forKey: "localRefreshOnly")
+                let config = try JSONDecoder().decode(AutospeakConfig.self,
+                    from: JSONSerialization.data(withJSONObject: preferences))
+                let localInline = inline == true
+                let localRefresh = localInline && refresh != true
+                XCTAssertEqual(config.usesLocalModel, localInline)
+                XCTAssertEqual(config.refreshWithCodex, refresh == true)
+                XCTAssertEqual(config.refreshesOnDevice, localRefresh)
+                let decoded = try JSONDecoder().decode(AutospeakConfig.self,
+                    from: JSONEncoder().encode(config))
+                XCTAssertEqual(decoded, config)
+                XCTAssertEqual(decoded.usesLocalModel, localInline)
+                XCTAssertEqual(decoded.refreshesOnDevice, localRefresh)
+
+                for onDevice in [false, true] {
+                    var changed = config
+                    changed.setInlineRoute(onDevice: onDevice)
+                    XCTAssertEqual(changed.usesLocalModel, onDevice)
+                    XCTAssertEqual(changed.refreshesOnDevice, localRefresh)
+                    changed.setInlineRoute(onDevice: localInline)
+                    XCTAssertEqual(changed.usesLocalModel, localInline)
+                    XCTAssertEqual(changed.refreshesOnDevice, localRefresh)
+                }
+            }
+        }
+    }
+
+    func testIndependentRoutesSurviveChangesAndCodableRoundTrips() throws {
+        for inline in [false, true] {
+            for refresh in [false, true] {
+                var config = AutospeakConfig()
+                config.setInlineRoute(onDevice: inline)
+                config.refreshesOnDevice = refresh
+                XCTAssertEqual(config.usesLocalModel, inline)
+                XCTAssertEqual(config.refreshesOnDevice, refresh)
+                let decoded = try JSONDecoder().decode(AutospeakConfig.self,
+                    from: JSONEncoder().encode(config))
+                XCTAssertEqual(decoded, config)
+                XCTAssertEqual(decoded.usesLocalModel, inline)
+                XCTAssertEqual(decoded.refreshesOnDevice, refresh)
+
+                var changed = decoded
+                changed.setInlineRoute(onDevice: !inline)
+                XCTAssertEqual(changed.usesLocalModel, !inline)
+                XCTAssertEqual(changed.refreshesOnDevice, refresh)
+                changed = decoded
+                changed.refreshesOnDevice = !refresh
+                XCTAssertEqual(changed.usesLocalModel, inline)
+                XCTAssertEqual(changed.refreshesOnDevice, !refresh)
+            }
+        }
+    }
+
+    func testLocalRefreshAloneDoesNotPrewarmTheModel() {
+        for enabled in [false, true] {
+            for automatic in [false, true] {
+                for temporary in [false, true] {
+                    var config = AutospeakConfig(isEnabled: enabled)
+                    config.setInlineRoute(onDevice: false)
+                    config.refreshesOnDevice = true
+                    config.conversation.automaticSuggestions = automatic
+                    config.temporaryLocalReplies = temporary
+                    XCTAssertFalse(config.usesLocalModel)
+                    XCTAssertTrue(config.refreshesOnDevice)
+                    XCTAssertEqual(config.canUseLocalWorker, enabled)
+                    XCTAssertEqual(config.canPrewarmLocalWorker, enabled && automatic && temporary)
+                }
+            }
+        }
+    }
+
     func testHistoryUsesRelevanceWithSeparateTargetAndDraft() throws {
         let oldest = "[Speaker 1] the flower garden is open"
         let bakery = "[Speaker 2] got a croissant at the bakery"
