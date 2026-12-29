@@ -682,7 +682,7 @@ struct MenuTickSchedule {
       }
     }
     if c.config.conversation.automaticSuggestions {
-      action("Prepare Recent Replies", #selector(togglePreparation), checked: c.config.conversation.prepareRecentReplies)
+      action("Prepare Replies in the Background", #selector(togglePreparation), checked: c.config.conversation.prepareRecentReplies)
     }
     menu.addItem(.separator())
     action("Models…", #selector(openModels), "cpu")

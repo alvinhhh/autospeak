@@ -26,8 +26,19 @@ struct CLISelection: Equatable {
     models.first { $0.id == model }?.speeds ?? [.standard, .fast]
   }
 
-  func canApply(in models: [CodexModel]) -> Bool {
-    valid && (provider != .codex || speeds(in: models).contains(speed))
+  // Only inline Codex requests set a service tier. Details always uses Standard.
+  private func usesSpeed(in config: AutospeakConfig) -> Bool {
+    provider == .codex && !config.refreshesOnDevice
+  }
+
+  func speedLabel(for config: AutospeakConfig) -> String? {
+    guard usesSpeed(in: config) else { return nil }
+    return config.usesLocalModel || !config.conversation.automaticSuggestions
+      ? "Refresh speed (⌥R)" : "Codex reply speed"
+  }
+
+  func canApply(in models: [CodexModel], for config: AutospeakConfig) -> Bool {
+    valid && (!usesSpeed(in: config) || speeds(in: models).contains(speed))
   }
 
   func applying(to current: AutospeakConfig) -> AutospeakConfig {
@@ -35,7 +46,7 @@ struct CLISelection: Equatable {
     result.provider = provider
     result.providerModel = model.isEmpty ? nil : model
     result.providerExecutable = customPath
-    if provider == .codex { result.inlineSpeed = speed }
+    if usesSpeed(in: current) { result.inlineSpeed = speed }
     return result
   }
 
@@ -84,7 +95,7 @@ struct ModelSettings: View {
   private var lookup: Lookup { Lookup(provider: selection.provider, path: selection.customPath) }
   private var proposed: AutospeakConfig { selection.applying(to: c.config) }
   private var changed: Bool { proposed != c.config }
-  private var ready: Bool { resolved == lookup && found != nil && selection.canApply(in: session.models) }
+  private var ready: Bool { resolved == lookup && found != nil && selection.canApply(in: session.models, for: c.config) }
   private var canUseLocal: Bool { session.local == .ready }
   private var providerName: String { c.config.provider.title }
 
@@ -161,10 +172,10 @@ struct ModelSettings: View {
         SettingsHint(selection.model.isEmpty ? "Enter a model ID." : "Use a model ID without spaces or command flags.")
           .padding(.bottom, 10)
       }
-      if selection.provider == .codex {
+      if let label = selection.speedLabel(for: c.config) {
         Divider()
-        SettingRow("Codex inline speed") {
-          Picker("Codex inline speed", selection: $session.selection.speed) {
+        SettingRow(label) {
+          Picker(label, selection: $session.selection.speed) {
             ForEach(speeds, id: \.self) { speed in Text(speed.title).tag(speed) }
             if !speeds.contains(selection.speed) {
               Text("\(selection.speed.title) unavailable").tag(selection.speed).disabled(true)
@@ -251,6 +262,7 @@ struct ModelSettings: View {
   private func apply() {
     guard ready else { return }
     c.config = proposed
+    session.selection = CLISelection(c.config, models: session.models)
     session.resetCheck()
   }
 

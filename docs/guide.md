@@ -37,7 +37,7 @@ Open **Settings → Suggestions**.
 - **Instant suggestions** can handle common greetings, thanks, and short endings without running a model. Custom styles require a model.
 - Turn off **Suggest automatically** to request replies with **Option–R**. Under **Timing**, change the typing delay or the minimum interval between automatic requests. Manual requests can bypass that interval.
 
-[Prepare recent replies](privacy.md#switching-chats) is a separate, opt-in setting for chats you leave.
+[Prepare replies in the background](privacy.md#switching-chats) is off by default.
 
 ## Models
 
@@ -65,7 +65,9 @@ Install the tool and sign in if required. In **Settings → Models**, select **C
 
 If a tool is missing, expand **Executable** and choose the program itself. Autospeak checks ownership and permissions and skips shell aliases and startup scripts. Use the tool’s own sign-in or key store for credentials. **Check Sign-In** is available for Codex and Claude Code.
 
-Autospeak saves the Codex inline speed for each model. Fast and Ultrafast can use more of your plan allowance. If a saved speed is unavailable, choose a supported speed before clicking **Apply**. More Details uses Standard.
+Autospeak saves the reply speed for each Codex model. If you use Codex only for **Refresh (⌥R)** and **More Details**, the speed setting applies only to Refresh. If both inline replies and Refresh run on this Mac, the speed setting is hidden. More Details always uses Standard.
+
+Fast and Ultrafast can use more of your plan allowance. If a saved speed is unavailable, choose a supported speed before clicking **Apply**.
 
 Turn on **Temporary local replies** for a local suggestion while the tool runs. The tool’s reply replaces it only if the chat and draft still match. Accepting the suggestion cancels a queued request. Requests already sent can still count toward your plan. Low Power Mode or high system temperature can disable previews.
 

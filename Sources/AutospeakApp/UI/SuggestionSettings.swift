@@ -91,9 +91,9 @@ struct SuggestionSettings: View {
                     value: $c.config.conversation.continueWhileTyping)
       if automatic {
         Divider()
-        SettingSwitch("Prepare recent replies", c.config.usesLocalModel
-                      ? "Use messages already read to prepare up to eight replies on this Mac. Replies expire after five minutes."
-                      : "Let \(c.config.provider.title) finish pending replies when you switch apps. Keep up to eight for five minutes.",
+        SettingSwitch("Prepare replies in the background", c.config.usesLocalModel
+                      ? "Use previously read messages on this Mac. Keep up to eight replies for five minutes."
+                      : "Let \(c.config.provider.title) finish pending replies when you switch chats. Keep up to eight for five minutes.",
                       value: $c.config.conversation.prepareRecentReplies)
         Divider()
         SettingSwitch("Instant suggestions",

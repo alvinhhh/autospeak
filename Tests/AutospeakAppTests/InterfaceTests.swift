@@ -80,18 +80,50 @@ final class InterfaceTests: XCTestCase {
                        CodexModel(id: "two", name: "Two", speeds: [.standard, .fast, .ultrafast])]
         var selection = CLISelection(cfg, models: catalog)
         selection.path = "/test/tool"
-        XCTAssertFalse(selection.canApply(in: catalog))
+        XCTAssertFalse(selection.canApply(in: catalog, for: cfg))
         selection.speed = .standard
         selection.changeModel("  one \n", config: cfg)
-        XCTAssertTrue(selection.canApply(in: catalog))
+        XCTAssertTrue(selection.canApply(in: catalog, for: cfg))
         XCTAssertEqual(selection.applying(to: cfg).inlineSpeed, .standard)
         XCTAssertEqual(cfg.inlineSpeed, .fast)
         selection.changeModel("two", config: cfg)
         selection.speed = .ultrafast
-        XCTAssertTrue(selection.canApply(in: catalog))
-        XCTAssertFalse(selection.canApply(in: []))
+        XCTAssertTrue(selection.canApply(in: catalog, for: cfg))
+        XCTAssertFalse(selection.canApply(in: [], for: cfg))
         selection.provider = .claude
-        XCTAssertTrue(selection.canApply(in: []))
+        XCTAssertTrue(selection.canApply(in: [], for: cfg))
+    }
+
+    func testCodexSpeedFollowsInlineRoutingAndPreservesInactivePreferences() {
+        var config = AutospeakConfig()
+        config.codexModel = "one"
+        config.inlineSpeed = .fast
+        let catalog = [CodexModel(id: "one", name: "One", speeds: [.standard])]
+        var selection = CLISelection(config, models: catalog)
+        XCTAssertEqual(selection.speedLabel(for: config), "Codex reply speed")
+        config.conversation.automaticSuggestions = false
+        XCTAssertEqual(selection.speedLabel(for: config), "Refresh speed (⌥R)")
+        config.conversation.automaticSuggestions = true
+        config.usesLocalModel = true
+        XCTAssertNil(selection.speedLabel(for: config))
+        selection.path = "/test/tool"
+        XCTAssertTrue(selection.canApply(in: catalog, for: config))
+        selection.speed = .ultrafast
+        config = selection.applying(to: config)
+        XCTAssertEqual(config.codexExecutablePath, "/test/tool")
+        XCTAssertEqual(config.inlineSpeed, .fast)
+        selection = CLISelection(config, models: catalog)
+        selection.changeModel("--invalid", config: config)
+        XCTAssertFalse(selection.canApply(in: catalog, for: config))
+        selection.changeModel("one", config: config)
+        config.refreshWithCodex = true
+        XCTAssertEqual(selection.speedLabel(for: config), "Refresh speed (⌥R)")
+        XCTAssertFalse(selection.canApply(in: catalog, for: config))
+        selection.speed = .standard
+        XCTAssertTrue(selection.canApply(in: catalog, for: config))
+        XCTAssertEqual(selection.applying(to: config).inlineSpeed, .standard)
+        selection.provider = .claude
+        XCTAssertNil(selection.speedLabel(for: config))
     }
 
     @MainActor func testSetupAndPrivacyValues() {
@@ -257,10 +289,15 @@ final class InterfaceTests: XCTestCase {
         try await render(window, "install")
         c.config = config
         c.config.usesLocalModel = true
-        c.config.provider = .claude
-        state.selection = CLISelection(c.config, models: [])
         state.local = .ready
         state.access = .init(accessibility: true, recording: true)
+        state.selection = CLISelection(c.config, models: [])
+        try await render(window, "local-details-only")
+        c.config.refreshWithCodex = true
+        try await render(window, "local-remote-refresh")
+        c.config.refreshWithCodex = false
+        c.config.provider = .claude
+        state.selection = CLISelection(c.config, models: [])
         try await render(window, "local-and-claude")
         c.config.personaStyle = .custom
         c.config.customStylePrompt = "Short replies without punctuation"

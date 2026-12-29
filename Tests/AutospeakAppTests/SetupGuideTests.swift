@@ -468,6 +468,26 @@ import XCTest
     XCTAssertNil(session.loginTask)
   }
 
+  func testSwitchingFromLocalToCodexRestoresOnlyTheSelectedModelsSpeed() {
+    var config = AutospeakConfig()
+    config.codexModel = "one"
+    config.inlineSpeed = .fast
+    config.usesLocalModel = true
+    let guide = SetupGuide(config: config, session: makeSession(ready), purpose: .edit)
+    XCTAssertTrue(guide.proposal.refreshesOnDevice)
+    guide.chooseLocal(false)
+    XCTAssertFalse(guide.proposal.usesLocalModel)
+    XCTAssertEqual(guide.proposal.inlineSpeed, .fast)
+    guide.cli.changeModel("two", config: config)
+    XCTAssertEqual(guide.proposal.codexModel, "two")
+    XCTAssertEqual(guide.proposal.inlineSpeed, .standard)
+    guide.chooseLocal(true)
+    XCTAssertEqual(guide.proposal, config)
+    guide.chooseLocal(false)
+    guide.cli.changeModel("one", config: config)
+    XCTAssertEqual(guide.proposal.inlineSpeed, .fast)
+  }
+
   func testLocalChoiceUsesSavedProviderPathAndRefreshRoute() async {
     var config = AutospeakConfig(isEnabled: false)
     config.provider = .claude
