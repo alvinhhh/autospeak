@@ -2,6 +2,12 @@
 # Replay fictional conversations. Only --codex enables real account usage.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ " $* " == *" --quality "* ]]; then
+  case "$*" in
+    "--local --quality"|"--local --quality --check") ;;
+    *) printf 'Usage: %s --local --quality [--check]\n' "$0" >&2; exit 2 ;;
+  esac
+fi
 if [[ " $* " == *" --history "* ]]; then
   for arg in "$@"; do
     case "$arg" in
@@ -52,7 +58,8 @@ if [[ "${1:-}" == "--switching" ]]; then
   "$scratch/Switching" "$bundle" "$@"
   exit 0
 fi
-if [[ "$*" == "--local" || "$*" == "--local --check" || "$*" == "--local --growth" || "$*" == "--local --growth --check" ]]; then
+if [[ "$*" == "--local" || "$*" == "--local --check" || "$*" == "--local --growth" || "$*" == "--local --growth --check" ||
+      "$*" == "--local --quality" || "$*" == "--local --quality --check" ]]; then
   codesign --verify --deep --strict "$bundle"
   build_worker_test Local
   "$scratch/Local" "$bundle" "$@"
@@ -106,4 +113,5 @@ if [[ "$full" == true ]]; then
   "$scratch/Switching" "$bundle" --local --check
   "$scratch/Switching" "$bundle" --changing --local --check
   "$scratch/Local" "$bundle" --local --growth --check
+  "$scratch/Local" "$bundle" --local --quality --check
 fi

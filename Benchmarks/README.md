@@ -23,6 +23,7 @@ To run individual checks, use the commands below.
 ./scripts/benchmark.sh --switching --local --check
 ./scripts/benchmark.sh --switching --changing --local --check
 ./scripts/benchmark.sh --local --check
+./scripts/benchmark.sh --local --quality --check
 ./scripts/benchmark.sh --local --growth --check
 ~~~
 
@@ -50,6 +51,8 @@ The idle check needs one running copy of Autospeak. Leave an unrelated app in fr
 For the on-device check, build the app bundle with `./scripts/bundle-app.sh` and install the optional model in Settings. Run `./scripts/benchmark.sh --local --check` to exercise the signed helper through the coordinator. It uses fictional chats with 2, 8, 24, 64, 128, 256 and 512 loaded rows in each of the three apps. It also checks an unrelated draft after a send and a partial word in each editor. The run excludes the configured typing pause, live Accessibility calls and screen capture. It performs no Codex requests.
 
 The first request includes worker startup, checksum verification and loading the model. The warm distribution covers the remaining 20 replies. The check requires 21 displayed replies, 21 matching cache hits, 21 silent editors after sending, six draft completions and zero calls to the network backend. The warm median must stay below 1,000 ms and p95 below 1,500 ms. The helper's peak macOS physical footprint must stay below 512 MiB to catch a duplicate heap copy of the weights. The separately reported resident size includes file-backed pages from the mapped model.
+
+`--local --quality --check` runs 11 fictional conversations per app. It checks the first displayed reply for invented personal details, reversed requests, generic responses and guesses about unseen media. Two requests for ideas check for relevant food and pottery terms. The output contains counts and timing only. These checks use patterns and word lists, so they catch specific regressions and cannot establish whether every reply makes sense.
 
 `--local --growth --check` grows full local history from one to 275 prior messages, then returns to 45 messages and finally to one. Before returning to a short chat it cancels a second 275-message read after 125 ms and reports the time to acknowledge cancellation. It requires nonempty suggestions from the same worker for all completed requests and checks that both return visits use less memory than the 275-message chat and stay within 32 MiB of their respective first visits. For the switching tests, `cpuMS` covers the coordinator process and `workerCPUms` covers the helper over the measured visits. `totalCPUms` sums both. GPU time is separate.
 

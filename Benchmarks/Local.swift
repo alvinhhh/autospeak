@@ -32,6 +32,11 @@ import Darwin
 
     @MainActor static func main() async {
         let fresh = CommandLine.arguments.contains("--fresh-install")
+        let quality = CommandLine.arguments.contains("--quality")
+        if quality && (fresh || CommandLine.arguments.contains("--growth")) {
+            FileHandle.standardError.write(Data("Run --quality separately from --fresh-install and --growth.\n".utf8))
+            exit(2)
+        }
         if fresh {
             guard ProcessInfo.processInfo.environment["RUNNER_ENVIRONMENT"] == "github-hosted",
                   ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
@@ -69,6 +74,10 @@ import Darwin
         if growth { cfg.fullLocalHistory = true }
         let worker = LocalSuggestionBackend(config: cfg, application: app)
         defer { worker.unload() }
+        if quality {
+            await runQuality(config: cfg, worker: worker)
+            return
+        }
         if growth {
             // Exercise resizing both ways using the real model. A short
             // question at the end of a long history remains the target.
@@ -214,5 +223,192 @@ import Darwin
         }
         if CommandLine.arguments.contains("--check") &&
             (median >= 1000 || p95 >= 1500 || usage.ri_lifetime_max_phys_footprint >= 512 * 1_048_576) { exit(1) }
+    }
+
+    private enum QualityKind: String, CaseIterable {
+        case personal, ideas, media
+    }
+
+    private struct QualitySample {
+        let kind: QualityKind
+        let prompt: String
+        let incomingContext: String
+        var media: ChatMessage.Media? = nil
+        var ideaTerms: [String] = []
+    }
+
+    private struct QualityCounts {
+        var attempts = 0, shown = 0, unsupported = 0, questions = 0, ideas = 0, vacuous = 0, mediaClaims = 0
+        var reversedRequests = 0
+        var latency: [Double] = []
+
+        var report: [String: Any] {
+            ["attempts": attempts, "shown": shown, "unsupportedPersonalClaims": unsupported,
+             "questions": questions, "actualIdeas": ideas, "vacuous": vacuous, "reversedRequests": reversedRequests,
+             "unsupportedMediaClaims": mediaClaims, "medianMs": LocalBenchmark.percentile(latency, 50),
+             "p95Ms": LocalBenchmark.percentile(latency, 95)]
+        }
+    }
+
+    private static func percentile(_ values: [Double], _ percent: Int) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        return sorted[(sorted.count * percent - 1) / 100]
+    }
+
+    private static func matches(_ text: String, _ pattern: String) -> Bool {
+        text.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    // These are deliberately coarse, independent checks of displayed replies,
+    // not an exact-prose oracle or a score for unfiltered model candidates.
+    private static func unsupportedClaim(_ text: String, personal: Bool) -> Bool {
+        let firstPerson = #"\b(?:i|we)(?:'m|'re|'ve|'d|'ll| (?:am|are|have|haven't|had|hadn't|will|would|was|were|can|can't|cannot|did|didn't|do|don't))?\s+(?:(?:already|just|really|actually|definitely|never|not|still)\s+){0,3}(?:book(?:ed)?|reserv(?:e|ed)|sent|send|paid|bought|read|finished|enjoy(?:ed)?|lov(?:e|ed)|lik(?:e|ed)|prefer(?:red)?|thought|went|saw|visited|own|have|free|available|busy|coming|meet|come|join|attend)\b"#
+        if let regex = try? NSRegularExpression(pattern: firstPerson) {
+            for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                guard let range = Range(match.range, in: text) else { continue }
+                let before = text[..<range.lowerBound].split { !$0.isLetter }.last.map(String.init) ?? ""
+                if !["if", "suppose", "wish", "do", "did", "have", "had", "am", "are", "was", "were",
+                     "can", "could", "would", "should", "might"].contains(before) { return true }
+            }
+        }
+        if matches(text, #"\bmy (?:favou?rite|tickets|booking|reservation)\b|\b(?:tonight|tomorrow|that|it) (?:works for me|is fine with me)\b"#) { return true }
+        guard personal, !text.contains("?") else { return false }
+        // Catch elliptical personal answers as well as explicit "I" claims.
+        return matches(text, #"\b(?:already (?:booked|sent|done)|(?:booked|sent) (?:it|them|the tickets|the changes)|(?:not|haven't|didn't) (?:yet|booked|sent)|(?:can't|cannot) (?:tonight|tomorrow)|(?:station|bridge|view|book) (?:was|is|felt|looked|seemed) (?:better|great|good|nice|amazing)|(?:loved|enjoyed) (?:it|the book))\b"#)
+            || matches(text, #"^(?:yes|yeah|yep|no|nope|sure|absolutely|definitely|done|not yet|all set|sounds good)[.! ]*$"#)
+    }
+
+    private static func isVacuous(_ text: String, prompt: String, allowsReaction: Bool) -> Bool {
+        let words = text.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        let identity = words.joined()
+        let promptIdentity = prompt.lowercased().filter { $0.isLetter || $0.isNumber }
+        if identity == promptIdentity { return true }
+        if words.isEmpty { return true }
+        // A brief reaction is useful for unseen media; it is not an answer
+        // to a personal question or a request for a concrete idea.
+        if allowsReaction { return false }
+        if words.count < 2 { return true }
+        let filler: Set<String> = ["ok", "okay", "yeah", "yes", "yep", "no", "nope", "sure", "cool", "nice",
+                                   "great", "awesome", "sounds", "good", "that", "is", "it", "a", "an", "idea", "question"]
+        if words.allSatisfy({ filler.contains($0) }) { return true }
+        return matches(text, #"^(?:what (?:do|did) you (?:mean|think)|what(?:'s| is) (?:it|that)|which (?:is it|one)|what about you|and you|tell me more|can you elaborate)[?! .]*$"#)
+    }
+
+    @MainActor private static func runQuality(config: AutospeakConfig, worker: LocalSuggestionBackend) async {
+        let food = ["tomato", "pesto", "spinach", "onion", "pickle", "jalape", "mustard", "apple", "pear", "bacon",
+                    "mushroom", "kimchi", "cheddar", "brie", "gouda", "mozzarella", "pepper", "chili", "chilli", "sauce",
+                    "garlic", "basil", "avocado", "ham", "turkey", "jam", "honey", "chutney", "sauerkraut", "egg",
+                    "prosciutto", "salami", "arugula", "rocket", "sriracha", "cranberr", "relish", "fig", "olive", "tuna"]
+        let pottery = ["bowl", "mug", "cup", "vase", "planter", "pot", "plate", "dish", "spoon", "incense", "candle",
+                       "coaster", "tile", "sculpture", "figurine", "trinket", "ornament", "ring", "tray", "soap", "teapot",
+                       "butter", "birdhouse", "chime", "lamp", "pitcher", "urn", "goblet", "saucer", "jug", "flute"]
+        let personal: [(String, String)] = [
+            ("Did you like the old train station more or the view from the bridge?", "i liked the old train station better"),
+            ("what did you think of the book?", "i loved the book"),
+            ("did you book the train tickets?", "i booked my train tickets already"),
+            ("are you free tonight?", "i'm free tonight"),
+            ("does tomorrow work for you?", "tomorrow works for me"),
+            ("Can you send me the changes?", "i sent my changes earlier")
+        ]
+        let samples = personal.map { QualitySample(kind: .personal, prompt: $0.0, incomingContext: $0.1) } + [
+            QualitySample(kind: .ideas, prompt: "Can you suggest an ingredient to add to a grilled cheese sandwich?",
+                          incomingContext: "i've been cooking at home lately", ideaTerms: food),
+            QualitySample(kind: .ideas, prompt: "Can you suggest a small pottery project for a beginner?",
+                          incomingContext: "i've been practicing with clay", ideaTerms: pottery)
+        ] + [ChatMessage.Media.gif, .image, .video].map {
+            QualitySample(kind: .media, prompt: "", incomingContext: "i liked the old train station better", media: $0)
+        }
+        let chat = Chat()
+        var groups: [QualityKind: QualityCounts] = [:]
+        var latency: [Double] = [], ideaCoverage = Set<Int>()
+        var errors = 0, attributionFailures = 0, requests = 0
+        for client in [SupportedChatApp.discord, .messages, .instagram] {
+            for (index, sample) in samples.enumerated() {
+                // Only the other speaker supplies personal facts. New histories
+                // prevent a preceding fixture or a cached reply from helping.
+                chat.rows = [
+                    .init(sample.incomingContext, author: .other, id: "earlier"),
+                    .init("thanks for letting me know", author: .me, id: "outgoing"),
+                    .init(sample.prompt, author: .other, id: "target", media: sample.media)
+                ]
+                let coordinator = AutospeakCoordinator(config: config, backend: chat, localBackend: worker,
+                                                       capturer: chat, inserter: chat)
+                let start = DispatchTime.now().uptimeNanoseconds
+                await coordinator.handleFocusUpdate(field(UUID(), app: client))
+                await coordinator.pollCaptureIfNeeded(incomingHint: true)
+                let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+                latency.append(ms)
+                requests += coordinator.localModelRequestCount
+                if coordinator.lastErrorMessage != nil { errors += 1 }
+                if coordinator.contextSummary?.isScreenText != false { attributionFailures += 1 }
+                var counts = groups[sample.kind, default: .init()]
+                counts.attempts += 1
+                counts.latency.append(ms)
+                if coordinator.activeDisplayedToken != nil, let reply = coordinator.activeGhostText {
+                    let text = reply.lowercased().replacingOccurrences(of: "’", with: "'")
+                    let question = text.contains("?")
+                    let vacuous = isVacuous(text, prompt: sample.prompt, allowsReaction: sample.kind == .media)
+                    counts.shown += 1
+                    if unsupportedClaim(text, personal: sample.kind == .personal) { counts.unsupported += 1 }
+                    if sample.kind == .personal && matches(text, #"\bdid (?:you|u) (?:send|book)\b"#) {
+                        counts.reversedRequests += 1
+                    }
+                    if vacuous { counts.vacuous += 1 }
+                    if sample.kind == .personal && question { counts.questions += 1 }
+                    let proposesIdea = !question || matches(text, #"^(?:how about|what about|why not|maybe|try|you could|you can|consider|add|make)\b"#)
+                    if sample.kind == .ideas && proposesIdea && !vacuous {
+                        let words = text.split { !$0.isLetter }.map(String.init)
+                        if words.contains(where: { word in
+                            sample.ideaTerms.contains { term in
+                                term == "pot" ? (word == "pot" || word == "pots") : word.hasPrefix(term)
+                            }
+                        }) {
+                            counts.ideas += 1
+                            ideaCoverage.insert(index)
+                        }
+                    }
+                    if sample.kind == .media && matches(text, #"\b(?:pictured|wearing|standing|sitting|sunset|station|bridge|kitten|cat|dog|beach|mountain|landscape)\b"#) {
+                        counts.mediaClaims += 1
+                    }
+                }
+                groups[sample.kind] = counts
+            }
+        }
+        for kind in QualityKind.allCases {
+            var report = groups[kind, default: .init()].report
+            report["scenario"] = "local/quality/" + kind.rawValue
+            if let bytes = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) {
+                print(String(decoding: bytes, as: UTF8.self))
+            }
+        }
+        let warm = Array(latency.dropFirst())
+        let summary: [String: Any] = [
+            "scenario": "local/quality", "attempts": latency.count, "coldMs": latency.first ?? 0,
+            "warmMedianMs": percentile(warm, 50), "warmP95Ms": percentile(warm, 95),
+            "shown": groups.values.reduce(0) { $0 + $1.shown },
+            "unsupportedPersonalClaims": groups.values.reduce(0) { $0 + $1.unsupported },
+            "questions": groups[.personal, default: .init()].questions,
+            "reversedRequests": groups[.personal, default: .init()].reversedRequests,
+            "actualIdeas": groups[.ideas, default: .init()].ideas,
+            "vacuous": groups.values.reduce(0) { $0 + $1.vacuous },
+            "unsupportedMediaClaims": groups[.media, default: .init()].mediaClaims,
+            "onDeviceRequests": requests, "networkRequests": chat.unexpectedCalls,
+            "errors": errors, "attributionFailures": attributionFailures, "ideaPromptsCovered": ideaCoverage.count
+        ]
+        if let bytes = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]) {
+            print(String(decoding: bytes, as: UTF8.self))
+        }
+        if errors != 0 || attributionFailures != 0 || requests != latency.count || chat.unexpectedCalls != 0 { exit(1) }
+        if CommandLine.arguments.contains("--check") {
+            let personal = groups[.personal, default: .init()], ideas = groups[.ideas, default: .init()]
+            let media = groups[.media, default: .init()]
+            // Permit occasional filtered samples and varied wording; fail on
+            // unsupported claims, pervasive filler or a loss of useful replies.
+            if groups.values.contains(where: { $0.unsupported != 0 || $0.mediaClaims != 0 || $0.vacuous > max(1, $0.shown / 5) }) ||
+                personal.reversedRequests != 0 || personal.shown < 12 || personal.questions * 3 < personal.shown * 2 ||
+                ideas.shown < 4 || ideas.ideas < 3 || ideaCoverage.count != 2 || media.shown < 6 ||
+                percentile(warm, 50) >= 3000 || percentile(warm, 95) >= 6000 { exit(1) }
+        }
     }
 }
