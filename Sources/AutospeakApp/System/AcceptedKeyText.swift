@@ -8,13 +8,15 @@ import os
 /// The event itself stays on the keyboard thread.
 final class AcceptedKeyText: Sendable {
   let processID: Int32
+  private let layout: ShortcutLayout
   private let deadline: DispatchTime
   private let ready = DispatchSemaphore(value: 0)
   private enum State: Sendable { case waiting, verified(String), applying, finished, applied }
   private let state = OSAllocatedUnfairLock<State>(initialState: .waiting)
 
-  init(processID: Int32, budget: DispatchTimeInterval = .milliseconds(230)) {
+  init(processID: Int32, layout: ShortcutLayout = .us, budget: DispatchTimeInterval = .milliseconds(230)) {
     self.processID = processID
+    self.layout = layout
     deadline = .now() + budget
   }
 
@@ -60,7 +62,8 @@ final class AcceptedKeyText: Sendable {
     guard let text = waitForText() else { return false }
     let applied = perform {
       state.withLockUnchecked { state in
-        guard case .applying = state, DispatchTime.now() < deadline, Self.apply(text, to: event) else { return false }
+        guard case .applying = state, DispatchTime.now() < deadline,
+              Self.apply(text, to: event, layout: layout) else { return false }
         state = .applied
         return true
       }
@@ -94,14 +97,17 @@ final class AcceptedKeyText: Sendable {
     }
   }
 
-  static func apply(_ text: String, to event: CGEvent) -> Bool {
+  static func apply(_ text: String, to event: CGEvent, layout: ShortcutLayout = .us) -> Bool {
+    let code = event.getIntegerValueField(.keyboardEventKeycode)
+    let modifiers = event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift, .maskSecondaryFn])
+    let shiftedDigit = modifiers == .maskShift && layout.shiftedDigit(code) != nil
     guard canInsert(text), event.type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
-          [48, 18, 19, 20, 21, 23].contains(event.getIntegerValueField(.keyboardEventKeycode)),
-          event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift, .maskSecondaryFn]).isEmpty
+          shiftedDigit || (modifiers.isEmpty && (code == 48 || layout[code].number != nil))
     else { return false }
     let units = Array(text.utf16)
     // Change the accepting key to a printable key. The editor receives one text
     // edit, so Backspace, undo and its normal input listeners work as for typing.
+    if shiftedDigit { event.flags.remove(.maskShift) }
     event.setIntegerValueField(.keyboardEventKeycode, value: 0)
     event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
     var received = [UniChar](repeating: 0, count: units.count + 1)

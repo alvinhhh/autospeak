@@ -60,6 +60,126 @@ final class KeyboardInterceptorTests: XCTestCase {
     return (c, editor, field)
   }
 
+  func testShortcutMappingPreservesUSFixturesAndFixedKeysWithoutALayout() throws {
+    func action(_ code: CGKeyCode, _ flags: CGEventFlags = [],
+                layout: ShortcutLayout? = nil) throws -> KeyboardStateMachine.KeyEvent {
+      let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
+      event.flags = flags
+      if let layout { return keyboardAction(for: event, type: .keyDown, layout: layout) }
+      return keyboardAction(for: event, type: .keyDown)
+    }
+    XCTAssertEqual(try action(2, .maskAlternate), .keyD(modifiers: .option))
+    XCTAssertEqual(try action(15, .maskAlternate), .keyR(modifiers: .option))
+    let numbers: [CGKeyCode] = [18, 19, 20, 21, 23]
+    for (index, code) in numbers.enumerated() {
+      XCTAssertEqual(try action(code), .numberKey(index + 1, modifiers: []))
+      XCTAssertEqual(try action(code, layout: .unavailable), .otherPrintableOrEditingKey)
+    }
+    for code: CGKeyCode in [2, 15] {
+      XCTAssertEqual(try action(code, .maskAlternate, layout: .unavailable), .otherPrintableOrEditingKey)
+    }
+    XCTAssertEqual(try action(48, .maskAlternate, layout: .unavailable), .tab(modifiers: .option))
+    XCTAssertEqual(try action(36, layout: .unavailable), .returnOrEnter)
+    XCTAssertEqual(try action(76, layout: .unavailable), .returnOrEnter)
+    XCTAssertEqual(try action(36, .maskShift, layout: .unavailable), .otherPrintableOrEditingKey)
+    XCTAssertEqual(try action(53, layout: .unavailable), .escape)
+    let alternate = ShortcutLayout(optionProducesText: { _ in false }) { code in
+      switch code {
+      case 4: return "d"
+      case 18: return "&"
+      case 20: return "\""
+      case 26: return "3"
+      case 83: return "1" // keypad
+      default: return nil
+      }
+    }
+    XCTAssertEqual(try action(4, .maskAlternate, layout: alternate), .otherPrintableOrEditingKey)
+    XCTAssertEqual(try action(83, layout: alternate), .otherPrintableOrEditingKey)
+    XCTAssertEqual(try action(26, layout: alternate), .numberKey(3, modifiers: []))
+    for flags: CGEventFlags in [[.maskCommand, .maskShift], [.maskControl, .maskCommand, .maskShift]] {
+      for code: CGKeyCode in [20, 21, 23] {
+        XCTAssertTrue(try action(code, flags, layout: .unavailable).isScreenshotShortcut)
+        XCTAssertTrue(try action(code, flags, layout: alternate).isScreenshotShortcut)
+      }
+      XCTAssertTrue(try action(26, flags, layout: alternate).isScreenshotShortcut)
+      XCTAssertFalse(try action(20, flags.union(.maskAlternate), layout: alternate).isScreenshotShortcut)
+    }
+  }
+
+  @MainActor func testDvorakChordsFollowTheLayoutButHeldKeysKeepTheirOriginalPress() async throws {
+    let (c, _, field) = try await Self.nativeComposer()
+    let dvorak = ShortcutLayout { code in
+      switch code {
+      case 2: return "e" // Option-E starts composition on the physical US D key.
+      case 4: return "d"
+      case 15: return "p"
+      case 31: return "r"
+      default: return nil
+      }
+    }
+    var events: [KeyboardStateMachine.KeyEvent] = []
+    let state = TapState(layout: dvorak) { delivery in
+      if delivery.event != .otherPrintableOrEditingKey { events.append(delivery.event) }
+    }
+    state.update(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+                 activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+    XCTAssertEqual(try Self.key(state, 2, flags: .maskAlternate), 2)
+    XCTAssertEqual(try Self.key(state, 15, flags: .maskAlternate), 15)
+    XCTAssertEqual(try Self.key(state, 4, flags: [.maskAlternate, .maskShift]), 4)
+    XCTAssertNil(try Self.key(state, 4, flags: .maskAlternate))
+    state.setLayout(.us)
+    XCTAssertEqual(try Self.key(state, 57, .flagsChanged, flags: [.maskAlternate, .maskAlphaShift]), 57)
+    XCTAssertNil(try Self.key(state, 4, flags: .maskAlternate, repeated: true))
+    XCTAssertNil(try Self.key(state, 4, .keyUp))
+    XCTAssertEqual(try Self.key(state, 4, flags: .maskAlternate), 4)
+    state.setLayout(dvorak)
+    XCTAssertNil(try Self.key(state, 31, flags: .maskAlternate))
+    state.setLayout(.unavailable)
+    XCTAssertNil(try Self.key(state, 31, flags: .maskAlternate, repeated: true))
+    XCTAssertEqual(try Self.key(state, 58, .flagsChanged), 58)
+    XCTAssertEqual(try Self.key(state, 31, repeated: true), 31)
+    XCTAssertEqual(try Self.key(state, 31, .keyUp), 31)
+    XCTAssertEqual(try Self.key(state, 15, flags: .maskAlternate), 15)
+    for _ in 0..<100 where events.count < 2 { try await Task.sleep(for: .milliseconds(2)) }
+    XCTAssertEqual(events.filter { $0 == .keyD(modifiers: .option) }.count, 1)
+    XCTAssertEqual(events.filter { $0 == .keyR(modifiers: .option) }.count, 1)
+  }
+
+  @MainActor func testDetailsOnlyAcceptsAnUnmodifiedDigitAndKeepsTheReleaseAfterALayoutChange() async throws {
+    let (c, _, field) = try await Self.nativeComposer()
+    await c.handleKeyEvent(.keyD(modifiers: .option))
+    let token = try XCTUnwrap(c.currentDisplayedTokens.first)
+    let symbols = ShortcutLayout { code in
+      switch code {
+      case 18: return "&"
+      case 19: return "1"
+      default: return nil
+      }
+    }
+    var deliveries: [InterceptedKeyDelivery] = []
+    let state = TapState(layout: symbols) { deliveries.append($0) }
+    func render() {
+      state.update(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+                   activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+    }
+    render()
+    XCTAssertEqual(try Self.key(state, 18), 18)
+    XCTAssertEqual(try Self.key(state, 18, .keyUp), 18)
+    for _ in 0..<100 where deliveries.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+    XCTAssertEqual(deliveries.map(\.event), [.otherPrintableOrEditingKey])
+    render()
+    XCTAssertEqual(try Self.key(state, 20, flags: [.maskCommand, .maskShift]), 20)
+    XCTAssertNil(try Self.key(state, 19))
+    state.setLayout(.unavailable)
+    XCTAssertNil(try Self.key(state, 19, repeated: true))
+    XCTAssertNil(try Self.key(state, 19, .keyUp))
+    render()
+    XCTAssertEqual(try Self.key(state, 19), 19)
+    for _ in 0..<100 where deliveries.count < 3 { try await Task.sleep(for: .milliseconds(2)) }
+    XCTAssertEqual(deliveries.compactMap(\.expectedToken), [token])
+    XCTAssertEqual(deliveries.filter { $0.event == .numberKey(1, modifiers: []) }.count, 1)
+  }
+
   @MainActor func testHoldingShortcutDoesNotRepeatRefreshOrChangeTheSelectedReply() async throws {
     let (c, editor, field) = try await Self.nativeComposer()
     await c.handleKeyEvent(.keyR(modifiers: .option))
@@ -330,10 +450,15 @@ final class KeyboardInterceptorTests: XCTestCase {
   // Drive the same callback used by the session tap without installing a tap or
   // posting an event. A key sent directly to a process can bypass the session tap.
   private nonisolated static func tab(_ state: TapState, target: Int64) async -> (code: Int64, text: String)? {
+    await editorKey(state, code: 48, flags: [], target: target)
+  }
+
+  private nonisolated static func editorKey(_ state: TapState, code: CGKeyCode, flags: CGEventFlags,
+                                           target: Int64) async -> (code: Int64, text: String)? {
     await Task.detached {
-      guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true),
+      guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
             let proxy = OpaquePointer(bitPattern: 1) else { return nil }
-      event.flags = []
+      event.flags = flags
       event.setIntegerValueField(.eventTargetUnixProcessID, value: target)
       let result = withExtendedLifetime(state) {
         handleKeyboardEvent(proxy, .keyDown, event, Unmanaged.passUnretained(state).toOpaque())
@@ -345,6 +470,38 @@ final class KeyboardInterceptorTests: XCTestCase {
       delivered.keyboardGetUnicodeString(maxStringLength: chars.count, actualStringLength: &length, unicodeString: &chars)
       return (delivered.getIntegerValueField(.keyboardEventKeycode), String(decoding: chars.prefix(length), as: UTF16.self))
     }.value
+  }
+
+  @MainActor func testShiftedDigitInsertsOnlyWhileItsLayoutStillMatches() async throws {
+    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
+    let layout = ShortcutLayout(shifted: { $0 == 18 ? "1" : nil }) { $0 == 18 ? "&" : nil }
+    let field = Self.discordField()
+    let editor = TestComposer()
+    let c = AutospeakCoordinator(backend: MockSuggestionBackend(), capturer: editor, inserter: editor)
+    c.focusRevalidator = { field }
+    await c.handleFocusUpdate(field)
+    await c.handleKeyEvent(.keyD(modifiers: .option))
+    let first = try XCTUnwrap(c.currentDisplayedTokens.first)
+    for changeLayout in [false, true] {
+      weak var current: TapState?
+      let state = TapState(layout: layout) { delivery in
+        XCTAssertEqual(delivery.event, .numberKey(1, modifiers: []))
+        XCTAssertEqual(delivery.expectedToken, first)
+        guard let approval = delivery.acceptedKey else { return XCTFail("Expected an editor key") }
+        if changeLayout { current?.setLayout(.us) }
+        XCTAssertTrue(approval.authorize(first.text, processID: 47))
+        for _ in 0..<100 where !approval.wasApplied && !approval.wasRejected {
+          try? await Task.sleep(for: .milliseconds(1))
+        }
+      }
+      current = state
+      state.update(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+                   activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+      let key = await Self.editorKey(state, code: 18, flags: .maskShift, target: 47)
+      XCTAssertEqual(key?.text, changeLayout ? nil : first.text)
+      XCTAssertEqual(key?.code, changeLayout ? nil : 0)
+      XCTAssertEqual(try Self.key(state, 18, .keyUp, flags: .maskShift), changeLayout ? nil : 0)
+    }
   }
 
   private static func discordField(focus: UUID = UUID(), draft: String? = nil) -> FocusedComposerSnapshot {
@@ -872,6 +1029,18 @@ final class KeyboardInterceptorTests: XCTestCase {
       roundTrip.keyboardGetUnicodeString(maxStringLength: units.count, actualStringLength: &length, unicodeString: &units)
       XCTAssertEqual(Array(units.prefix(length)), Array(value.utf16))
       XCTAssertFalse(AcceptedKeyText.apply("duplicate", to: key))
+    }
+  }
+
+  func testWebEditorChecksTheNumberFromTheSameLayoutAsTheTap() throws {
+    let layout = ShortcutLayout { code in code == 26 ? "3" : (code == 20 ? "#" : nil) }
+    for (code, shouldEdit): (CGKeyCode, Bool) in [(26, true), (20, false), (48, true)] {
+      let key = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
+      key.flags = []
+      let approval = AcceptedKeyText(processID: 47, layout: layout)
+      XCTAssertTrue(approval.authorize("a short reply", processID: 47))
+      XCTAssertEqual(approval.applyIfApproved(to: key, stillCurrent: { true }), shouldEdit)
+      XCTAssertEqual(key.getIntegerValueField(.keyboardEventKeycode), shouldEdit ? 0 : Int64(code))
     }
   }
 
