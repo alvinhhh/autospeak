@@ -4,7 +4,8 @@ import Foundation
 /// All cues passed to the model come from counters or fixed phrases.
 public struct PersonalVoice: Equatable, Sendable {
     public private(set) var sampleCount = 0
-    private var lowercase = 0, uppercase = 0, words = 0
+    private var lowercase = 0, uppercase = 0
+    private var wordSamples = 0, words = 0
     private var questions = 0, questionMarks = 0, periods = 0, exclamations = 0
     private var abbreviatedYou = 0, longYou = 0
     private var spellings: [Int: Int] = [:]
@@ -26,12 +27,19 @@ public struct PersonalVoice: Equatable, Sendable {
             if text.last == "?" || Self.questionWords.contains(first) { questions += 1 }
             if tokens.contains("u") { abbreviatedYou += 1 }
             if tokens.contains("you") { longYou += 1 }
-            words += tokens.count
+            // Splitting on punctuation can count an entire sentence as one
+            // word. Limit this estimate to cased scripts, even in mixed turns.
+            if text.allSatisfy({ !$0.isLetter || $0.isUppercase || $0.isLowercase }) {
+                wordSamples += 1
+                words += tokens.count
+            }
             if tokens.count <= 10 {
-                let key = tokens.joined(separator: " ").hashValue
+                let emoji = text.last.flatMap { Self.commonEmoji.contains($0) ? $0 : nil }
+                let form = Self.expression(emoji == nil ? text : String(text.dropLast()))
+                let key = form.hashValue
                 spellings[key, default: 0] += 1
-                if let last = text.last, Self.commonEmoji.contains(last) {
-                    signoffs[key, default: [:]][last, default: 0] += 1
+                if let emoji, Self.allows(emoji, after: form) {
+                    signoffs[key, default: [:]][emoji, default: 0] += 1
                 }
             }
             if sampleCount == 40 { break }
@@ -40,6 +48,30 @@ public struct PersonalVoice: Equatable, Sendable {
 
     private static let questionWords: Set<String> = ["what", "when", "why", "how", "who", "which", "where", "can", "could", "would", "did", "are", "do"]
     private static let commonEmoji: Set<Character> = ["😂", "😅", "😊", "😭", "🤣", "💀", "❤️", "👍", "🙌", "🙏", "🎉", "✨", "🫶"]
+
+    // Only fold a single terminal stop or exclamation. Questions, quoted
+    // expressions and replies already carrying an emoji stay distinct.
+    private static func expression(_ text: String) -> String {
+        var form = text.trimmingCharacters(in: .whitespaces).lowercased()
+        if form.last == "." || form.last == "!" { form.removeLast() }
+        return form.replacingOccurrences(of: "’", with: "'")
+    }
+
+    private static func allows(_ emoji: Character, after form: String) -> Bool {
+        switch form {
+        case "no worries", "no problem", "no prob", "np", "you're welcome":
+            return "👍😊🫶".contains(emoji)
+        case "thanks", "thank you", "thank u", "thanks so much", "thank you so much", "ty", "tysm", "thx":
+            return "🙏❤️😊🫶".contains(emoji)
+        case "congrats", "congratulations":
+            return "🎉🙌✨❤️🫶".contains(emoji)
+        case "haha", "hahaha", "lol", "lmao":
+            return "😂🤣".contains(emoji)
+        default:
+            return false
+        }
+    }
+
     static func tokens(_ string: String) -> [String] {
         string.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
     }
@@ -48,31 +80,54 @@ public struct PersonalVoice: Equatable, Sendable {
     private var omitsQuestionMarks: Bool { questions >= 2 && questionMarks * 3 < questions }
     private var tendsLowercase: Bool { lowercase >= 2 && lowercase >= uppercase * 2 }
     private var tendsUppercase: Bool { uppercase >= 2 && uppercase >= lowercase * 2 }
-    var brief: Bool { sampleCount >= 3 && words <= 4 * sampleCount }
+    var brief: Bool { wordSamples >= 3 && words <= 4 * wordSamples }
 
     var modelGuidance: String? {
         guard sampleCount > 0 else { return nil }
-        var cues: [String] = ["usually about \(max(1, words / sampleCount)) words"]
+        var cues: [String] = []
+        if wordSamples > 0 {
+            let average = words / wordSamples
+            let length = average == 1 ? "1 word" : "\(average) words"
+            cues.append("usually about \(length)" + (wordSamples == sampleCount ? "" : " in spaced text"))
+        }
         if tendsLowercase { cues.append("lowercase starts") }
         if tendsUppercase { cues.append("capitalized starts") }
         if likesAbbreviations { cues.append("u for you") }
         if omitsQuestionMarks { cues.append("often skips question marks") }
         if periods * 2 > sampleCount { cues.append("uses periods") }
         if exclamations * 3 >= sampleCount { cues.append("uses exclamation marks") }
-        return cues.joined(separator: ", ")
+        return cues.isEmpty ? nil : cues.joined(separator: ", ")
     }
 
-    /// Rank only independently generated options. Untrusted text cannot add a new answer.
+    // These are interchangeable as standalone replies. Leave every other
+    // option in its original slot, including other questions and opinions.
+    private static let variants: [Set<String>] = [
+        ["no worries", "np", "no problem", "no prob", "you're welcome", "anytime"],
+        ["of course", "ofc"],
+        ["thanks", "thank you", "thank u", "ty", "thx"],
+        ["thanks so much", "thank you so much", "tysm"],
+        ["hey", "heyy", "hi", "hello", "yo", "heya"],
+        ["good morning", "morning", "gm"],
+        ["goodnight", "good night", "night", "gn"],
+        ["congrats", "congratulations"],
+        ["what time were you thinking?", "what time?"],
+        ["where did you have in mind?", "where at?"],
+        ["what's up?", "sup?"]
+    ]
+
     func ranked(_ options: [String]) -> [String] {
         guard !spellings.isEmpty else { return options }
-        var scored: [(String, Int)] = []
-        for option in options {
-            let form = Self.tokens(option).joined(separator: " ")
-            let score = max(spellings[form.hashValue, default: 0],
-                            spellings[form.replacingOccurrences(of: "you", with: "u").hashValue, default: 0])
-            scored.append((option, score))
+        let forms = options.map(Self.expression)
+        var result = options
+        for variants in Self.variants {
+            let slots = forms.indices.filter { variants.contains(forms[$0]) }
+            guard slots.count > 1 else { continue }
+            let ranked = slots.sorted {
+                spellings[forms[$0].hashValue, default: 0] > spellings[forms[$1].hashValue, default: 0]
+            }
+            for (slot, source) in zip(slots, ranked) { result[slot] = options[source] }
         }
-        return scored.sorted { $0.1 > $1.1 }.map { $0.0 }
+        return result
     }
 
     func render(_ option: String, persona: ReplyPersonaStyle, suffix: Bool = false) -> String {
@@ -85,6 +140,9 @@ public struct PersonalVoice: Equatable, Sendable {
                     return String(word)
                 }.joined(separator: " ")
         }
+        // Match the chosen spelling before an omitted question mark can
+        // turn a question into an apparent statement.
+        let signoffForm = !suffix && !signoffs.isEmpty ? Self.expression(text) : nil
         if text.last == "?" {
             if omitsQuestionMarks { text.removeLast() }
         } else if !text.isEmpty, text.last?.isLetter == true {
@@ -94,12 +152,10 @@ public struct PersonalVoice: Equatable, Sendable {
         if !suffix && (tendsUppercase || (!tendsLowercase && persona == .naturalFriendly)) {
             text = text.prefix(1).uppercased() + text.dropFirst()
         }
-        // Keep emoji tied to the same expression. A laugh from a joke should
-        // never turn up in an unrelated reply.
-        if !suffix, !signoffs.isEmpty {
-            let key = Self.tokens(text).joined(separator: " ").hashValue
+        if let form = signoffForm {
+            let key = form.hashValue
             if let top = signoffs[key]?.max(by: { $0.value < $1.value }), top.value >= 2,
-               top.value * 2 > spellings[key, default: 0] {
+               top.value * 2 > spellings[key, default: 0], Self.allows(top.key, after: form) {
                 text += " " + String(top.key)
             }
         }
