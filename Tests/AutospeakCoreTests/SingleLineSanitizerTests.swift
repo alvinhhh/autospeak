@@ -72,6 +72,26 @@ final class SingleLineSanitizerTests: XCTestCase {
         }
     }
 
+    func testSingleSpaceUnicodeSuffixesAndLateControlsMatchScalarBehaviorExactly() {
+        let suffixes = [
+            "\u{0301}mark", "\u{0308}\u{034F}mark",
+            "\u{FE0E}text", "\u{FE0F}emoji", "\u{E0100}漢",
+            "\u{1F3FD}👋", "\u{200D}👩🏽‍💻",
+            "한글", "漢字", "العَرَبِيَّة"
+        ]
+        for suffix in suffixes {
+            let input = "ordinary prefix \(suffix) clean tail"
+            assertMatchesScalarBehavior(input)
+            assertMatchesScalarBehavior(input + "\u{0001} late")
+            assertMatchesScalarBehavior(input + " \u{2060}late")
+        }
+        let body = String(repeating: "한글 漢字 العَرَبِيَّة e\u{0301} 👩🏽‍💻 ", count: 128)
+        assertMatchesScalarBehavior(body + "end")
+        assertMatchesScalarBehavior(body + "\u{200B}end")
+        assertMatchesScalarBehavior(body + "\u{061C}end")
+        assertMatchesScalarBehavior(body + "\u{0085}end")
+    }
+
     func testSeededUnicodeSamplesMatchScalarBehaviorExactly() {
         var generator = SeededGenerator(state: 0x554E49434F4445)
         let representative: [UInt32] = [

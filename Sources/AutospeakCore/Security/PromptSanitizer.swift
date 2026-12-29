@@ -5,22 +5,20 @@ public struct PromptSanitizer: Sendable {
     public static let maxTerms = 12
 
     private static let lineSeparators: Set<UInt32> = [0x000A, 0x000B, 0x000C, 0x000D, 0x0085, 0x2028, 0x2029]
-    /// Preserve legitimate emoji joiners & variation selectors while still stripping bidi overrides and invisible spoofing controls.
-    private static let preservedFormatScalars: Set<UInt32> = [0x200D, 0xFE0E, 0xFE0F]
-
-    private static func isAllowedScalar(_ scalar: UnicodeScalar, allowNewlines: Bool) -> Bool {
-        if lineSeparators.contains(scalar.value) { return allowNewlines }
-        if preservedFormatScalars.contains(scalar.value) { return true }
-        if scalar.properties.isWhitespace { return true }
-        return ![.control, .format, .lineSeparator, .paragraphSeparator].contains(scalar.properties.generalCategory)
-    }
 
     private static func clean(_ value: String) -> String {
-        String(value.unicodeScalars.filter { isAllowedScalar($0, allowNewlines: true) })
+        // The multiline prompt keeps the original whitespace.
+        let scalars = value.unicodeScalars
+        guard let removed = scalars.firstIndex(where: { lineScalar($0) == nil }) else { return value }
+        var cleaned = String(scalars[..<removed])
+        for scalar in scalars[removed...] where lineScalar(scalar) != nil {
+            cleaned.unicodeScalars.append(scalar)
+        }
+        return cleaned
     }
 
     static func endsInSpace(_ draft: String) -> Bool {
-        draft.unicodeScalars.last { isAllowedScalar($0, allowNewlines: false) }?.properties.isWhitespace == true
+        draft.unicodeScalars.last { !lineSeparators.contains($0.value) && lineScalar($0) != nil }?.properties.isWhitespace == true
     }
 
     public static func sanitizeSingleLinePreserveEmoji(_ value: String) -> String {
@@ -59,16 +57,50 @@ public struct PromptSanitizer: Sendable {
         }
         if let ascii { return ascii }
 
-        var out = ""
-        out.reserveCapacity(value.utf8.count)
+        // Reuse clean Unicode lines. A combining mark or joiner after a
+        // space can be part of the space itself. Let split handle the
+        // whole cluster if this scalar isn't a character boundary.
+        func unchanged() -> Bool {
+            let scalars = value.unicodeScalars
+            var space = true
+            var idx = scalars.startIndex
+            while idx != scalars.endIndex {
+                let scalar = scalars[idx]
+                if scalar.value < 128 {
+                    if scalar.value < 32 || scalar.value == 127 || (space && scalar.value == 32) { return false }
+                } else {
+                    if lineScalar(scalar) != scalar { return false }
+                    if space && String.Index(idx, within: value) == nil { return false }
+                }
+                space = scalar.value == 32
+                scalars.formIndex(after: &idx)
+            }
+            return !space
+        }
+        if unchanged() { return value }
+        var line = ""
+        line.reserveCapacity(value.utf8.count)
         for scalar in value.unicodeScalars {
-            if lineSeparators.contains(scalar.value) || scalar.properties.isWhitespace {
-                out.append(" ")
-            } else if isAllowedScalar(scalar, allowNewlines: false) {
-                out.unicodeScalars.append(scalar)
+            if let normalized = lineScalar(scalar) { line.unicodeScalars.append(normalized) }
+        }
+        return line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    // A single pass through the Unicode category table is enough for
+    // non-ASCII text. Preserve the emoji joiner and variation selectors.
+    @inline(__always) private static func lineScalar(_ scalar: Unicode.Scalar) -> Unicode.Scalar? {
+        switch scalar.value {
+        case 32...126: return scalar
+        case 9...13, 0x85: return " "
+        case 0...8, 14...31, 127: return nil
+        default:
+            switch scalar.properties.generalCategory {
+            case .lineSeparator, .paragraphSeparator, .spaceSeparator: return " "
+            case .format where scalar.value == 0x200D: return scalar
+            case .control, .format: return nil
+            default: return scalar
             }
         }
-        return out.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     public static func buildPrompt(for request: SuggestionRequest, customStylePrompt: String) -> String {

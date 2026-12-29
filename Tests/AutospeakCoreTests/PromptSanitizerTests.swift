@@ -2,6 +2,19 @@ import XCTest
 @testable import AutospeakCore
 
 final class PromptSanitizerTests: XCTestCase {
+    func testMultilineTranscriptKeepsOriginalWhitespaceAndEmojiWhenRemovingControls() throws {
+        let clean = "  café\r\n明日？\t👩🏽‍💻\u{85}e\u{301}\u{2028}☀️\u{2029}end  "
+        for value in [clean, "\u{202E}" + clean + "\u{2069}", clean.replacingOccurrences(of: "é", with: "é\0", options: .literal)] {
+            let request = SuggestionRequest(generationID: 1, app: .discord, windowTitle: "",
+                                            ocrTranscript: value, mode: .ambientGhost)
+            let prompt = PromptSanitizer.buildPrompt(for: request, customStylePrompt: "")
+            let start = try XCTUnwrap(prompt.range(of: "<UNTRUSTED_CHAT_TRANSCRIPT_"))
+            let content = try XCTUnwrap(prompt[start.upperBound...].range(of: ">\n"))
+            let end = try XCTUnwrap(prompt[content.upperBound...].range(of: "\n</UNTRUSTED_CHAT_TRANSCRIPT_"))
+            XCTAssertEqual(Array(prompt[content.upperBound..<end.lowerBound].utf8), Array(clean.utf8))
+        }
+    }
+
     func testMediaInstructionsRequireVerifiedAttachment() {
         for verified in [true, false] {
             for media: ChatMessage.Media? in [nil, .gif] {

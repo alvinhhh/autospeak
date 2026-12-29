@@ -110,22 +110,29 @@ private struct Counts {
 }
 
 @main private struct Benchmark {
-    @MainActor private static func measureHistory(check: Bool, soak: Bool) async throws {
-        let rowBytes = 8_192, edits = 6
+    @MainActor private static func measureHistory(check: Bool, soak: Bool, multilingual: Bool) async throws {
+        let rowBytes = multilingual ? 1_536 : 8_192, edits = 6
         let codes = (0..<512).map { String(610_000 + $0) }
         let editedCodes = (0..<edits).map { String(710_000 + $0) }
         let email = "history-private@example.invalid"
         let unit = "fictional   telescope\tplans "
         let padding = String(repeating: unit, count: rowBytes / unit.utf8.count + 1)
         func longRow(_ prefix: String, _ suffix: String) -> String {
-            prefix + String(padding.prefix(rowBytes - prefix.utf8.count - suffix.utf8.count - 1)) + suffix + "\u{1}"
+            let available = rowBytes - prefix.utf8.count - suffix.utf8.count
+            if multilingual {
+                let note = "今晚去看星星？ Meet us at the café 💫 ¿Traes el telescopio? 明日でもいいよ。 "
+                let count = available / note.utf8.count
+                let remainder = available % note.utf8.count
+                return prefix + String(repeating: note, count: count) + String(padding.prefix(remainder)) + suffix
+            }
+            return prefix + String(padding.prefix(available - 1)) + suffix + "\u{1}"
         }
         func require(_ condition: Bool, _ detail: String) throws {
             if !condition { throw NSError(domain: "history regression, \(detail)", code: 14) }
         }
         let data = Replay(count: 2, verified: false, model: nil)
         func row(_ index: Int, _ text: String, _ author: ChatMessage.Author) -> ChatMessage {
-            ChatMessage(text, author: author, sentAt: data.anchor.addingTimeInterval(Double(index - 512)),
+            ChatMessage(text, author: author, sentAt: data.anchor.addingTimeInterval(Double(min(index - 512, 0))),
                         id: "history-row-\(index)", visible: index >= 506)
         }
         data.rows = (0..<508).map { index in
@@ -191,7 +198,7 @@ private struct Counts {
             let after = Counts()
             latencies.sort()
             let stats: [String: Any] = [
-                "scenario": "history/" + name, "n": times, "rows": data.rows.count,
+                "scenario": (multilingual ? "history/multilingual/" : "history/") + name, "n": times, "rows": data.rows.count,
                 "sourceBytes": data.rows.reduce(0) { $0 + $1.text.utf8.count },
                 "rowBytes": rowBytes, "contextLimit": 500, "maxContextCharacters": maxContext,
                 "requests": data.calls - priorCalls, "inspectedRequests": inspected - priorInspected,
@@ -228,6 +235,17 @@ private struct Counts {
             let previous = c.activeDisplayedToken
             await c.pollCaptureIfNeeded()
             try require(c.activeDisplayedToken != previous, "edited target reused a stale reply")
+        }
+        if multilingual {
+            try await sample("arrival", times: edits, calls: edits, reads: edits * 2, patches: 0) { index in
+                target = "¿A qué hora llegamos? 今晩はどう？ 💫 \(index)"
+                let message = longRow("another incoming post ", " contact \(email) login code: \(editedCodes[index]) \(target)")
+                data.rows.removeFirst()
+                data.rows.append(row(512 + index, message, .participant("Synthetic Incoming 1")))
+                let previous = c.activeDisplayedToken
+                await c.pollCaptureIfNeeded()
+                try require(c.activeDisplayedToken != previous, "new message reused a stale reply")
+            }
         }
         guard let edited = c.activeDisplayedToken else { throw NSError(domain: "history lost edited reply", code: 14) }
         try await sample("edited-unchanged", times: polls, calls: 0, reads: polls, patches: 0) { _ in
@@ -446,7 +464,8 @@ private struct Counts {
         }
         if args.contains("--history") {
             guard !focused else { throw NSError(domain: "--focused is for the default replay", code: 10) }
-            try await measureHistory(check: check, soak: soak)
+            try await measureHistory(check: check, soak: soak, multilingual: false)
+            try await measureHistory(check: check, soak: soak, multilingual: true)
             return
         }
         if args.contains("--render") {
