@@ -2,6 +2,12 @@
 # Replay fictional conversations. Only --codex enables real account usage.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ " $* " == *" --redaction "* ]]; then
+  case "$*" in
+    "--redaction"|"--redaction --check") ;;
+    *) printf 'Usage: %s --redaction [--check]\n' "$0" >&2; exit 2 ;;
+  esac
+fi
 if [[ " $* " == *" --rejoin "* ]]; then
   case "$*" in
     "--switching --rejoin"|"--switching --rejoin --check"|"--switching --rejoin --local"|"--switching --rejoin --local --check") ;;
@@ -53,6 +59,12 @@ build_panel() {
     Sources/AutospeakApp/Simulation/VisualSimulationHarness.swift \
     Benchmarks/Panel.swift -o "$scratch/panel"
 }
+if [[ "${1:-}" == "--redaction" ]]; then
+  shift
+  build_worker_test Redaction
+  "$scratch/Redaction" "$@"
+  exit 0
+fi
 if [[ "$*" == "--wait" || "$*" == "--wait --check" ]]; then
   build_worker_test Waiting
   "$scratch/Waiting" "$@"
@@ -102,6 +114,8 @@ if [[ " $* " == *" --check "* && " $* " != *" --mixed "* && " $* " != *" --rende
   "$scratch/Switching" --check
   "$scratch/Switching" --changing --check
   "$scratch/Switching" --rejoin --check
+  build_worker_test Redaction
+  "$scratch/Redaction" --check
 fi
 
 if [[ "$full" == true ]]; then

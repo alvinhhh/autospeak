@@ -11,6 +11,7 @@ To run individual checks, use the commands below.
 ./scripts/benchmark.sh --check --soak > /tmp/autospeak-replay.jsonl
 ./scripts/benchmark.sh --editor --check
 ./scripts/benchmark.sh --history --check
+./scripts/benchmark.sh --redaction --check
 ./scripts/benchmark.sh --panel
 ./scripts/benchmark.sh --panel --local --check
 ./scripts/benchmark.sh --panel --preview --check
@@ -41,6 +42,7 @@ The idle check needs one running copy of Autospeak. Leave an unrelated app in fr
 - `--render` draws flat, translucent and typing variants and reports SHA-256 pixel digests. Compare on the same Mac, display scale, fonts and OS.
 - `--check` runs the engine and rendering workloads above and enforces request routing, prompt volume, capture counts, UI notifications, bounded footprint growth, latency and insertion checks. `publications` counts changes announced to the menu and views. The panel replay counts rendering attempts, image replacements and frame repairs. It supplies fresh captures with a blinking caret, then changes a sampled background row to verify that the mask redraws. `--soak` repeats the polling, typing and revisit paths 50 times as often.
 - `--panel` requires a graphical Mac session. It draws the native nonactivating AppKit panel beyond the rightmost display using a simulated 50 ms read. It checks focus, placement, local completions, one capture per editor, and Tab through a mock inserter. `--panel-serial` measures the same work with panel setup deferred until the read finishes. Neither command types into a real application.
+- `--redaction --check` checks 512 fictional 8 KiB messages with scattered private values, 512 ordinary messages of the same size and 64 shorter Unicode cases. Each timed sample finds the ranges, checks for a match and redacts the text. The check compares the original UTF-16 offsets, exact output bytes and presence of a match against the fixture. It also runs under `--check`.
 - `--wait --check` runs the production process runner against a silent six-second local child. The check counts interrupt wakeups while the parent waits. It fails at 20 wakeups and never launches a model.
 - `--panel --preview --check` uses the installed on-device model and a simulated three-second CLI. The offscreen panel must show an interactive local reply, replace it once, reject its obsolete Tab token and insert the final choice once. Run with Low Power Mode off and normal thermal conditions. The check allows 2.8 seconds for the cold launch and 1.5 seconds per warm preview, including a simulated 50 ms read. It makes no real CLI requests.
 - `--panel --preview --interval --check` adds a follow-up message immediately after a simulated first response. It times the second message from its arrival in an already drawn editor. With the typing pause disabled and a two-second minimum between provider calls, the local reply must appear before the second call. The check allows 5 ms between recording a request start and entering the mock backend. It also verifies that only the final reply can be inserted after replacement.

@@ -74,8 +74,67 @@ public struct PrivacyGuard: Sendable {
         }
     }
 
+    /// For a long ASCII page, find possible word starts once. The regular
+    /// expressions still decide every match against the complete string.
+    /// Non-ASCII, short, and densely labelled inputs use the normal search.
+    private struct ASCIIRegions {
+        var labels: [Int] = []
+        var addresses: [NSRange] = []
+
+        // Three leading bytes suffice to reject most ordinary words. Folding
+        // case and punctuation into five bits can only add candidates.
+        private static func key(_ a: UInt8, _ b: UInt8, _ c: UInt8) -> Int {
+            (Int(a & 31) << 10) | (Int(b & 31) << 5) | Int(c & 31)
+        }
+
+        private static let possible: [Bool] = {
+            var table = [Bool](repeating: false, count: 1 << 15)
+            for stem in ["eyJ", "authorization", "bearer",
+                         "sk-", "ghp", "gho", "ghu", "ghs", "ghr", "github", "AKIA", "xox", "AIza",
+                         "password", "pwd", "pin", "secret", "api", "access", "private",
+                         "verification", "security", "login", "one", "2fa", "otp", "passcode", "auth"] {
+                let bytes = Array(stem.utf8.prefix(3))
+                table[key(bytes[0], bytes[1], bytes[2])] = true
+            }
+            return table
+        }()
+
+        static func find(in text: String) -> Self? {
+            guard text.utf8.count >= 2_048 else { return nil }
+            return text.utf8.withContiguousStorageIfAvailable { bytes -> Self? in
+                let limit = min(4_096, bytes.count / 64)
+                let table = possible
+                var regions = Self()
+                var endOfAddress = 0
+                var afterWord = false
+                for i in bytes.indices {
+                    let byte = bytes[i]
+                    guard byte < 128 else { return nil }
+                    let letter = (97...122).contains(byte | 32)
+                    if !afterWord, letter || byte == 50, i + 2 < bytes.count,
+                       table[key(byte, bytes[i + 1], bytes[i + 2])] {
+                        guard regions.labels.count < limit else { return nil }
+                        regions.labels.append(i)
+                    }
+                    // An email must contain @ and cannot cross a space or
+                    // a control character. Keep adjacent addresses together.
+                    if byte == 64, i >= endOfAddress {
+                        guard regions.addresses.count < limit else { return nil }
+                        var start = i
+                        while start > 0, bytes[start - 1] > 32 { start -= 1 }
+                        endOfAddress = i + 1
+                        while endOfAddress < bytes.count, bytes[endOfAddress] > 32 { endOfAddress += 1 }
+                        regions.addresses.append(NSRange(location: start, length: endOfAddress - start))
+                    }
+                    afterWord = letter || (48...57).contains(byte) || byte == 95
+                }
+                return regions
+            } ?? nil
+        }
+    }
+
     private struct Rule {
-        enum Requirement { case pem, jwt, authorization, key, assignment, digits(Int), atSign }
+        enum Requirement { case pem, jwt, authorization, key, assignment, labeledCode, digits(Int), atSign }
         let regex: NSRegularExpression
         let requires: Requirement
         let valueInLookahead: Bool
@@ -93,8 +152,16 @@ public struct PrivacyGuard: Sendable {
             case .authorization: features.hasAssignment || features.hasBearerPrefix
             case .key: features.hasKeyMarker || features.dashes > 0
             case .assignment: features.hasAssignment || features.hasSecretSeparator || features.dashes > 0
+            case .labeledCode: features.maxDigitsBetweenLetters >= 4
             case .digits(let minimum): features.maxDigitsBetweenLetters >= minimum
             case .atSign: features.hasAtSign
+            }
+        }
+
+        var startsWithLabel: Bool {
+            switch requires {
+            case .jwt, .authorization, .key, .assignment, .labeledCode: true
+            case .pem, .digits, .atSign: false
             }
         }
     }
@@ -123,7 +190,9 @@ public struct PrivacyGuard: Sendable {
         pattern: #"(?i)\b(?:(\#(assignmentLead))|(\#(codeLead))|(authorization\s*[:=]\s*(?:(?:basic|bearer|digest|token|api[- ]?key)\s+)?)|(bearer\s+))\z"#)
 
     static func trailingLabel(in text: String) -> TrailingLabel? {
-        guard let last = text.utf8.last, !(48...57).contains(last) else { return nil }
+        // Neither a digit nor the closing bracket of a masked value can
+        // finish a label. Avoid scanning a full row again after redaction.
+        guard let last = text.utf8.last, last != 93, !(48...57).contains(last) else { return nil }
         let value = text.unicodeScalars.contains(where: Features.invisible)
             ? String(text.unicodeScalars.filter { !Features.invisible($0) }) : text
         let probe = value + "\n"
@@ -157,7 +226,7 @@ public struct PrivacyGuard: Sendable {
         Rule(#"(?i)\b\#(assignmentLead)(?=(\#(secretValue)))"#,
              requires: .assignment, valueInLookahead: true),
         // Allow a newline before a code, but keep grouped digits on the same line.
-        Rule(#"(?i)\b\#(codeLead)\#(codeDigits)"#, requires: .digits(4)),
+        Rule(#"(?i)\b\#(codeLead)\#(codeDigits)"#, requires: .labeledCode),
         Rule(#"(?i)\b\#(codeDigits)\s+is\s+your\s+\#(codeLabel)\b"#, requires: .digits(4)),
         // US SSN
         Rule(#"\b\d{3}-\d{2}-\d{4}\b"#, requires: .digits(9)),
@@ -411,21 +480,17 @@ public struct PrivacyGuard: Sendable {
         }
         func search(_ value: String, features: Features, onMatch: @escaping (NSRange) -> Void) -> Bool {
             let full = NSRange(location: 0, length: value.utf16.count)
+            lazy var regions = ASCIIRegions.find(in: value)
             for rule in Self.rules where rule.applies(to: features) {
-                if collect == nil {
-                    if rule.regex.firstMatch(in: value, range: full) != nil { return true }
-                    continue
-                }
                 var unquotedEnd = 0
-                rule.regex.enumerateMatches(in: value, range: full) { match, _, stop in
-                    guard let match, match.range.length > 0 else { return }
+                func record(_ match: NSTextCheckingResult) -> Bool {
                     var range = match.range
                     if rule.valueInLookahead {
                         let start = match.range(at: 2).location
                         if start == NSNotFound {
                             range = NSUnionRange(range, match.range(at: 1))
                         } else {
-                            if start < unquotedEnd { return }
+                            if start < unquotedEnd { return false }
                             let remainder = NSRange(location: start, length: full.length - start)
                             let word = Self.unquotedValue.rangeOfFirstMatch(in: value, options: .anchored, range: remainder)
                             // The lookahead already matched a non-space character.
@@ -434,8 +499,34 @@ public struct PrivacyGuard: Sendable {
                         }
                     }
                     // A nested label can extend coverage only if the value stops before EOF.
-                    if NSMaxRange(range) == full.length { stop.pointee = true }
                     onMatch(range)
+                    return NSMaxRange(range) == full.length
+                }
+                if rule.startsWithLabel, let regions {
+                    var next = 0
+                    for offset in regions.labels where offset >= next {
+                        let suffix = NSRange(location: offset, length: full.length - offset)
+                        guard let match = rule.regex.firstMatch(in: value, options: [.anchored, .withTransparentBounds],
+                                                                range: suffix) else { continue }
+                        if collect == nil { return true }
+                        if record(match) { break }
+                        // Skip only the regex match. A captured value may
+                        // itself start another label inside the lookahead.
+                        next = NSMaxRange(match.range)
+                    }
+                } else {
+                    func scanRange(_ range: NSRange) -> Bool {
+                        if collect == nil { return rule.regex.firstMatch(in: value, range: range) != nil }
+                        rule.regex.enumerateMatches(in: value, range: range) { match, _, stop in
+                            if let match, record(match) { stop.pointee = true }
+                        }
+                        return false
+                    }
+                    if case .atSign = rule.requires, let regions {
+                        if regions.addresses.contains(where: scanRange) { return true }
+                    } else if scanRange(full) {
+                        return true
+                    }
                 }
             }
             return false

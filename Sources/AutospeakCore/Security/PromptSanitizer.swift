@@ -20,40 +20,43 @@ public struct PromptSanitizer: Sendable {
     }
 
     public static func sanitizeSingleLinePreserveEmoji(_ value: String) -> String {
-        // Most chat lines need no changes. Return their original storage directly.
-        if value.utf8.first != 32, value.utf8.last != 32 {
-            var space = false
-            let unchanged = value.utf8.allSatisfy { byte in
-                guard byte >= 32 && byte < 127, byte != 32 || !space else { return false }
+        var source = value
+        let ascii = source.withUTF8 { bytes -> String? in
+            // Reuse clean strings. Only allocate a replacement when a space
+            // needs folding or a control character must be removed.
+            var space = true
+            var start = 0
+            while start < bytes.count {
+                let byte = bytes[start]
+                guard byte < 128 else { return nil }
+                if byte < 32 || byte == 127 || (byte == 32 && space) { break }
                 space = byte == 32
-                return true
+                start += 1
             }
-            if unchanged { return value }
-        }
-        // ASCII can be folded without scalar properties or grapheme splitting.
-        var ascii: [UInt8] = []
-        ascii.reserveCapacity(value.utf8.count)
-        var pendingSpace = false
-        var isASCII = true
-        for byte in value.utf8 {
-            guard byte < 128 else {
-                isASCII = false
-                break
-            }
-            if byte == 32 || (9...13).contains(byte) {
-                pendingSpace = !ascii.isEmpty
-            } else if byte > 32 && byte < 127 {
-                if pendingSpace {
-                    ascii.append(32)
-                    pendingSpace = false
+            if start == bytes.count && !space { return value }
+            if space && start > 0 { start -= 1 }
+            var output: [UInt8] = []
+            output.reserveCapacity(bytes.count)
+            output.append(contentsOf: bytes[..<start])
+            var pendingSpace = false
+            for byte in bytes[start...] {
+                guard byte < 128 else { return nil }
+                if byte == 32 || (9...13).contains(byte) {
+                    pendingSpace = !output.isEmpty
+                } else if byte > 32 && byte < 127 {
+                    if pendingSpace {
+                        output.append(32)
+                        pendingSpace = false
+                    }
+                    output.append(byte)
                 }
-                ascii.append(byte)
             }
+            return String(decoding: output, as: UTF8.self)
         }
-        if isASCII { return String(decoding: ascii, as: UTF8.self) }
+        if let ascii { return ascii }
 
         var out = ""
-        out.reserveCapacity(value.count)
+        out.reserveCapacity(value.utf8.count)
         for scalar in value.unicodeScalars {
             if lineSeparators.contains(scalar.value) || scalar.properties.isWhitespace {
                 out.append(" ")
