@@ -162,15 +162,38 @@ struct ConversationHistory {
         }
     }
 
+    private enum AlignmentKey: Hashable {
+        case stable(String)
+        case anonymous(String, ChatMessage.Media?)
+    }
+
     private struct Row {
         let key: String
         let hasStableID: Bool
         let text: String
+        let concealedBody: SHA256.Digest?
         let author: ChatMessage.Author
         let sentAt: Date?
         let media: ChatMessage.Media?
         let masks: Set<SplitMask>
         var firstSeen: Date
+
+        var alignmentKey: AlignmentKey {
+            hasStableID ? .stable(key) : .anonymous(key, media)
+        }
+
+        // Compare the sanitized body before masking. Two different values
+        // can render identically, and a hidden row retains no readable text.
+        private var bodyDigest: SHA256.Digest {
+            concealedBody ?? SHA256.hash(data: Data(text.utf8))
+        }
+
+        // Called only for equal alignment keys. Allow an edit or a sender
+        // correction, but a change to both is evidence of a recycled ID.
+        func continuesObservation(of previous: Row) -> Bool {
+            !hasStableID || author == previous.author ||
+                (media == previous.media && bodyDigest == previous.bodyDigest)
+        }
     }
 
     static let rowLimit = 512
@@ -236,6 +259,69 @@ struct ConversationHistory {
 
     func canReusePage(at date: Date) -> Bool {
         verifiedInterval?.contains(date) == true
+    }
+
+    private static func uniquePositions(in page: [Row]) -> [AlignmentKey: Int] {
+        var positions: [AlignmentKey: Int] = [:]
+        var seen: Set<AlignmentKey> = []
+        for index in page.indices {
+            let key = page[index].alignmentKey
+            positions[key] = seen.insert(key).inserted ? index : nil
+        }
+        return positions
+    }
+
+    // Find the first full occurrence, or the longest suffix matching the
+    // start of this page. KMP avoids rescanning long runs of identical rows.
+    private func overlapStart(with page: [Row]) -> Int {
+        var fallback = [Int](repeating: 0, count: page.count)
+        func advance(_ length: Int, with key: AlignmentKey) -> Int {
+            var length = length
+            while length > 0, page[length].alignmentKey != key { length = fallback[length - 1] }
+            return page[length].alignmentKey == key ? length + 1 : 0
+        }
+        for index in page.indices.dropFirst() {
+            fallback[index] = advance(fallback[index - 1], with: page[index].alignmentKey)
+        }
+        var length = 0
+        for index in rows.indices {
+            length = advance(length, with: rows[index].alignmentKey)
+            if length == page.count { return index + 1 - length }
+        }
+        return rows.count - length
+    }
+
+    private func reconcile(_ page: inout [Row], cutoff: Date) -> [Row] {
+        guard let first = page.first, !rows.isEmpty else { return [] }
+        let start = overlapStart(with: page)
+        let length = min(rows.count - start, page.count)
+        var contiguous = true
+        for index in 0..<length {
+            let old = rows[start + index]
+            if page[index].continuesObservation(of: old) {
+                page[index].firstSeen = old.firstSeen
+            } else {
+                contiguous = false
+            }
+        }
+        // An unchanged run at the start consumes one of the two pages.
+        guard start > 0 else { return [] }
+
+        // A deletion elsewhere on the page cannot reset an observation's
+        // age. Outside the run, only transfer keys unique on both pages.
+        let previous = Self.uniquePositions(in: rows)
+        let current = Self.uniquePositions(in: page)
+        for (key, index) in current where index >= length {
+            if let old = previous[key], page[index].continuesObservation(of: rows[old]) {
+                page[index].firstSeen = rows[old].firstSeen
+            }
+        }
+        // Only a unique anchor and an uninterrupted match through the end
+        // of the old page justify bringing older, dated content forward.
+        guard contiguous, previous[first.alignmentKey] == start,
+              current[first.alignmentKey] == 0, start + length == rows.count,
+              length >= 2 || first.sentAt != nil else { return [] }
+        return rows[..<start].filter { ($0.sentAt ?? .distantPast) >= cutoff }
     }
 
     mutating func read(
@@ -355,32 +441,20 @@ struct ConversationHistory {
             }
             let id = message.id ?? ChangeDetector.fingerprint("\(message.author)\u{0}\(message.sentAt?.timeIntervalSince1970 ?? 0)\u{0}\(text)")
             let author: ChatMessage.Author
-            if !include {
+            if !include && message.id == nil {
                 author = .unknown
             } else if case .participant(let sender) = message.author {
                 author = .participant(ChangeDetector.fingerprint(sender))
             } else {
                 author = message.author
             }
-            incoming.append(.init(key: id, hasStableID: message.id != nil, text: redacted, author: author,
+            let concealedBody = message.id != nil && (!include || !indices.isEmpty)
+                ? SHA256.hash(data: Data(text.utf8)) : nil
+            incoming.append(.init(key: id, hasStableID: message.id != nil, text: redacted,
+                                  concealedBody: concealedBody, author: author,
                                   sentAt: message.sentAt, media: message.media, masks: masks, firstSeen: now))
         }
-        var prefix: [Row] = []
-        if !onlyVisible, let first = incoming.first {
-            let candidates = rows.indices.filter { rows[$0].key == first.key }
-            // Prefer the longest matching run. A repeated anonymous "ok"
-            // cannot establish which intervening rows are still present.
-            if let start = candidates.first(where: { start in
-                zip(rows[start...], incoming).allSatisfy { $0.key == $1.key }
-            }) {
-                let length = min(rows.count - start, incoming.count)
-                for index in 0..<length { incoming[index].firstSeen = rows[start + index].firstSeen }
-                let unique = first.hasStableID || (candidates.count == 1 && !incoming.dropFirst().contains { $0.key == first.key })
-                if start > 0, unique, start + length == rows.count, length >= 2 || first.sentAt != nil {
-                    prefix = rows[..<start].filter { ($0.sentAt ?? .distantPast) >= cutoff }
-                }
-            }
-        }
+        let prefix = onlyVisible ? [] : reconcile(&incoming, cutoff: cutoff)
         rows = prefix.isEmpty ? incoming : Array((prefix + incoming).suffix(Self.rowLimit))
         let clear = sensitive.isEmpty && !rows.contains(where: { !$0.masks.isEmpty }) &&
             !page.reachedReadLimit && page.messages.count <= Self.rowLimit

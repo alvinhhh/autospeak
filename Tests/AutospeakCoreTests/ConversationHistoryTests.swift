@@ -253,6 +253,105 @@ final class ConversationHistoryTests: XCTestCase {
         XCTAssertTrue(history.read(page, identity: "B", now: now.addingTimeInterval(62), settings: settings).text.isEmpty)
     }
 
+    func testDeletingADatedRowCannotRefreshAnUnchangedUndatedRow() {
+        var settings = ConversationPreferences()
+        settings.historyMinutes = 1
+        for id in [nil, "a"] {
+            var history = ConversationHistory()
+            let a = ChatMessage("A", author: .other, id: id)
+            let b = ChatMessage("B", author: .other, sentAt: now)
+            let c = ChatMessage("C", author: .other, sentAt: now.addingTimeInterval(1))
+            func read(_ messages: [ChatMessage], at seconds: TimeInterval) -> String {
+                history.read(.init(transcript: "", page: .init(messages: messages)), identity: "chat",
+                             now: now.addingTimeInterval(seconds), settings: settings).text
+            }
+            XCTAssertEqual(read([a, b, c], at: 0), "[Other] A\n[Other] B\n[Other] C")
+            XCTAssertEqual(read([a, b, c], at: 60), "[Other] A\n[Other] B\n[Other] C")
+            XCTAssertEqual(read([a, c], at: 61), "[Other] C")
+            XCTAssertEqual(history.turns.map(\.text), ["C"])
+            XCTAssertTrue(read([a, c], at: 62).isEmpty)
+            XCTAssertNil(history.incomingID)
+        }
+    }
+
+    func testIndependentAgeMatchesDoNotProveAnOlderPrefix() {
+        var settings = ConversationPreferences()
+        settings.historyMinutes = 1
+        var history = ConversationHistory()
+        let date = now.addingTimeInterval(5)
+        let prefix = ChatMessage("older", author: .other, sentAt: date)
+        let anchor = ChatMessage("anchor", author: .other, sentAt: date)
+        let deleted = ChatMessage("deleted", author: .other, sentAt: date)
+        let sample = ChatMessage("my words", author: .me)
+        let tail = ChatMessage("question?", author: .other, id: "tail")
+        let initial = ConversationPage(messages: [prefix, anchor, deleted, sample, tail])
+        _ = history.read(.init(transcript: "", page: initial), identity: "chat", now: now, settings: settings)
+        XCTAssertEqual(history.voice.sampleCount, 1)
+        let changed = ConversationPage(messages: [anchor, sample, tail])
+        let result = history.read(.init(transcript: "", page: changed), identity: "chat",
+                                  now: now.addingTimeInterval(61), settings: settings)
+        XCTAssertEqual(result.text, "[Other] anchor")
+        XCTAssertFalse(result.summary.includesUndated)
+        XCTAssertEqual(history.voice.sampleCount, 0)
+    }
+
+    func testRecycledIDRequiresBothSenderAndBodyToChange() {
+        var settings = ConversationPreferences()
+        settings.historyMinutes = 1
+        let original = ChatMessage("old", author: .participant("one"), id: "slot")
+        let prefix = ChatMessage("prefix", author: .other, sentAt: now.addingTimeInterval(5))
+        let tail = ChatMessage("tail", author: .other, id: "tail")
+        for replacement in [
+            ChatMessage("new", author: .participant("two"), id: "slot"),
+            ChatMessage("edit", author: original.author, id: "slot"),
+            ChatMessage("old", author: .participant("two"), id: "slot")
+        ] {
+            var history = ConversationHistory()
+            let initial = ConversationPage(messages: [prefix, original, tail])
+            _ = history.read(.init(transcript: "", page: initial), identity: "chat", now: now, settings: settings)
+            let changed = ConversationPage(messages: [replacement, tail])
+            let result = history.read(.init(transcript: "", page: changed), identity: "chat",
+                                      now: now.addingTimeInterval(61), settings: settings)
+            // A recycled slot also breaks the evidence for keeping the prefix.
+            XCTAssertEqual(result.text, replacement.text == "new" ? "[Speaker 1] new" : "[Other] prefix")
+        }
+    }
+
+    func testRecycledIDUsesBodyBeforeRedactionWithoutExposingIt() {
+        var settings = ConversationPreferences()
+        settings.historyMinutes = 1
+        var history = ConversationHistory()
+        func read(_ sender: String, _ code: String, at seconds: TimeInterval) -> String {
+            let row = ChatMessage("login code: " + code, author: .participant(sender), id: "slot")
+            return history.read(.init(transcript: "", page: .init(messages: [row])), identity: "chat",
+                                now: now.addingTimeInterval(seconds), settings: settings).text
+        }
+        let original = read("first", "123456", at: 0)
+        XCTAssertTrue(original.contains("[REDACTED]"))
+        XCTAssertFalse(original.contains("123456"))
+        XCTAssertTrue(read("second", "123456", at: 61).isEmpty)
+        XCTAssertEqual(read("third", "654321", at: 62), original)
+        XCTAssertNil(history.checkedPage)
+    }
+
+    func testRepeatedUndatedTextTransfersAgeOnlyWithinTheMatchedRun() {
+        var settings = ConversationPreferences()
+        settings.historyMinutes = 1
+        let ok = ChatMessage("ok", author: .other)
+        let before = ChatMessage("before", author: .other)
+        let after = ChatMessage("after", author: .other)
+        var history = ConversationHistory()
+        func read(_ messages: [ChatMessage], at seconds: TimeInterval) -> String {
+            history.read(.init(transcript: "", page: .init(messages: messages)), identity: "chat",
+                         now: now.addingTimeInterval(seconds), settings: settings).text
+        }
+        _ = read([before, ok, ok], at: 0)
+        XCTAssertEqual(read([ok, ok, ok], at: 61), "[Other] ok")
+        XCTAssertEqual(read([ok, ok, ok], at: 121), "[Other] ok")
+        XCTAssertTrue(read([ok, ok, ok], at: 122).isEmpty)
+        XCTAssertEqual(read([after, ok], at: 123), "[Other] after\n[Other] ok")
+    }
+
     func testCrossMessageRedactionBeforeSpeakerLabels() {
         var history = ConversationHistory()
         let lines: [ChatMessage] = [
