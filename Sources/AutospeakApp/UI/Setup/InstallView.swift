@@ -17,6 +17,8 @@ struct InstallView: View {
     switch guide.status {
     case .install, .moveBack: "Install Autospeak"
     case .nameTaken: "Autospeak.app already exists"
+    case .incomplete: "Incomplete copy of Autospeak"
+    case .newerCopy: "Newer version in Applications"
     case .update: "Update Autospeak"
     case .moveOutAndBack: "Move Autospeak out of Applications"
     case .movedElsewhere: "Autospeak has moved"
@@ -35,6 +37,8 @@ struct InstallView: View {
       let to = sameVersion ? guide.version.label : guide.version.short
       return "\(from) → \(to)"
     case .nameTaken: return "Check the existing file in Finder or install Autospeak in another folder."
+    case .incomplete: return "Wait for Finder to finish copying. If it stopped, drag Autospeak from the disk image again and choose Replace."
+    case .newerCopy: return "This installer is older. If Finder stopped copying, download the latest version and try again."
     case .moveOutAndBack:
       return "macOS opened a temporary copy. Move Autospeak to the Desktop, then back to Applications."
     case .moveBack: return "Drag Autospeak back to Applications, then open it there."
@@ -92,20 +96,20 @@ struct InstallView: View {
     switch guide.status {
     case .installed: path(guide.destination)
     case .update(let installed): "\(path(guide.folder)) · Autospeak \(installed.label)"
-    case .nameTaken: path(guide.destination)
+    case .nameTaken, .incomplete, .newerCopy: path(guide.destination)
     default: path(guide.folder)
     }
   }
 
   private var locations: some View {
     VStack(alignment: .leading, spacing: 11) {
-      if guide.status != .installed && guide.status != .moveBack {
+      if ![.installed, .moveBack, .newerCopy, .nameTaken].contains(guide.status) {
         let source = guide.status == .moveOutAndBack ? guide.destination : guide.copy.source
         row("Autospeak", source.map { path($0.deletingLastPathComponent()) } ?? "Downloaded app") { AutospeakIcon() }
-      }
-      if ![.installed, .moveBack, .moveOutAndBack].contains(guide.status) {
-        Image(systemName: "arrow.down").font(.system(size: 16, weight: .medium))
-          .foregroundStyle(Color.autospeak).frame(width: 48).accessibilityHidden(true)
+        if guide.status != .moveOutAndBack {
+          Image(systemName: "arrow.down").font(.system(size: 16, weight: .medium))
+            .foregroundStyle(Color.autospeak).frame(width: 48).accessibilityHidden(true)
+        }
       }
       if guide.status != .moveOutAndBack {
         row("Applications", folderDetail) {

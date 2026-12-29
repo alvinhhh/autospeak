@@ -66,7 +66,9 @@ struct AppVersion: Hashable {
 enum InstalledCopy: Equatable {
   case missing
   case app(AppVersion)
-  /// Another app, an incomplete copy or anything else already using the name.
+  /// The version is readable, but the packaged app isn't complete yet.
+  case incomplete(AppVersion)
+  /// Another app or anything else already using the name.
   case unrecognized
 
   static func read(_ url: URL, identifier: String) -> Self {
@@ -85,19 +87,69 @@ enum InstalledCopy: Equatable {
     let plist = contents.appendingPathComponent("Info.plist")
     let executable = macOS.appendingPathComponent("AutospeakApp")
     guard (try? files.attributesOfItem(atPath: contents.path)[.type]) as? FileAttributeType == .typeDirectory,
-          (try? files.attributesOfItem(atPath: macOS.path)[.type]) as? FileAttributeType == .typeDirectory,
-          let metadata = try? files.attributesOfItem(atPath: plist.path),
-          metadata[.type] as? FileAttributeType == .typeRegular,
-          let size = metadata[.size] as? NSNumber, size.uint64Value <= 1_048_576,
-          let data = try? Data(contentsOf: plist),
-          let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+          let info = metadata(plist),
           info["CFBundleIdentifier"] as? String == identifier,
           info["CFBundleExecutable"] as? String == "AutospeakApp",
           let short = info["CFBundleShortVersionString"] as? String, validVersion(short),
-          let build = info["CFBundleVersion"] as? String, validVersion(build),
+          let build = info["CFBundleVersion"] as? String, validVersion(build) else { return .unrecognized }
+    let version = AppVersion(short: short, build: build)
+    // The first public disk image (build 15) and later include the inference
+    // runtime even when the user only configures a command-line tool.
+    let packaged = build.compare("15", options: .numeric) != .orderedAscending
+    guard (try? files.attributesOfItem(atPath: macOS.path)[.type]) as? FileAttributeType == .typeDirectory,
           (try? files.attributesOfItem(atPath: executable.path)[.type]) as? FileAttributeType == .typeRegular,
-          files.isExecutableFile(atPath: executable.path), MacExecutable.isComplete(executable) else { return .unrecognized }
-    return .app(.init(short: short, build: build))
+          files.isExecutableFile(atPath: executable.path),
+          let cpus = MacExecutable.architectures(executable) else {
+      return packaged ? .incomplete(version) : .unrecognized
+    }
+    if packaged, !completePayload(in: contents, cpus: cpus) { return .incomplete(version) }
+    return .app(version)
+  }
+
+  private static func metadata(_ url: URL) -> [String: Any]? {
+    BundleFile.inspect(url) { file in
+      guard file.size <= 1_048_576, let data = file.read(0, Int(file.size)) else { return nil }
+      return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+    }
+  }
+
+  private static func completePayload(in contents: URL, cpus: Set<cpu_type_t>) -> Bool {
+    let files = FileManager.default
+    let framework = "Frameworks/llama.framework"
+    let runtime = framework + "/Versions/A"
+    func item(_ name: String) -> URL { contents.appendingPathComponent(name, isDirectory: false) }
+    // Check the directories before any children. Only the framework's
+    // three relative aliases may be links.
+    for path in ["Resources", "Resources/Licenses", "_CodeSignature", "Frameworks", framework,
+                 framework + "/Versions", runtime, runtime + "/Resources", runtime + "/_CodeSignature"] {
+      var info = stat()
+      guard lstat(item(path).path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return false }
+    }
+    for (link, value) in [("Versions/Current", "A"), ("llama", "Versions/Current/llama"),
+                          ("Resources", "Versions/Current/Resources")] {
+      guard (try? files.destinationOfSymbolicLink(atPath: item(framework + "/" + link).path)) == value else { return false }
+    }
+    let helper = item("MacOS/AutospeakInference")
+    let library = item(runtime + "/llama")
+    guard MacExecutable.architectures(helper) == cpus, MacExecutable.architectures(library, library: true) == cpus,
+          files.isExecutableFile(atPath: helper.path), files.isExecutableFile(atPath: library.path) else { return false }
+
+    func size(_ name: String) -> Int {
+      var info = stat()
+      guard lstat(item(name).path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return 0 }
+      return Int(info.st_size)
+    }
+    guard size("PkgInfo") == 8, size("Resources/Licenses/llama.cpp.txt") > 0,
+          size("Resources/Licenses/LiquidAI.txt") > 0,
+          metadata(item(runtime + "/Resources/Info.plist"))?["CFBundleExecutable"] as? String == "llama",
+          metadata(item("_CodeSignature/CodeResources"))?["files2"] is [String: Any],
+          metadata(item(runtime + "/_CodeSignature/CodeResources"))?["files2"] is [String: Any] else { return false }
+    // Only the icon's header is needed to compare its declared and actual lengths.
+    return BundleFile.inspect(item("Resources/AppIcon.icns")) { file in
+      guard file.size > 8, let header = file.read(0, 8)?.machField(UInt64.self),
+            header.bigEndian >> 32 == 0x69636e73 else { return false }
+      return header.bigEndian & 0xffff_ffff == file.size
+    } ?? false
   }
 
   private static func validVersion(_ value: String) -> Bool {
@@ -106,23 +158,22 @@ enum InstalledCopy: Equatable {
   }
 }
 
-/// Finder can copy the plist and the start of the executable first. Read only
-/// headers and load commands, even for a large universal build. This checks
-/// declared file extents, not code authenticity. Development builds may be unsigned.
-private struct MacExecutable {
-  let fd: Int32
+/// Finder can replace a file mid-check. Bound reads by the size of the
+/// opened file and never wait for a writer on a named pipe.
+private struct BundleFile {
+  private let fd: Int32
   let size: UInt64
 
-  static func isComplete(_ url: URL) -> Bool {
+  static func inspect<T>(_ url: URL, _ body: (Self) -> T?) -> T? {
     let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-    guard fd >= 0 else { return false }
+    guard fd >= 0 else { return nil }
     defer { Darwin.close(fd) }
     var info = stat()
-    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return false }
-    return Self(fd: fd, size: UInt64(info.st_size)).check()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return nil }
+    return body(Self(fd: fd, size: UInt64(info.st_size)))
   }
 
-  private func read(_ offset: UInt64, _ count: Int) -> Data? {
+  func read(_ offset: UInt64, _ count: Int) -> Data? {
     guard count > 0, offset <= size, UInt64(count) <= size - offset else { return nil }
     var data = Data(count: count)
     let bytes = data.withUnsafeMutableBytes { buffer -> Int in
@@ -131,9 +182,25 @@ private struct MacExecutable {
     }
     return bytes == count ? data : nil
   }
+}
 
-  private func check() -> Bool {
-    guard let start = read(0, MemoryLayout<mach_header_64>.size),
+/// A copy can have a plist and the start of an executable long before the
+/// runtime arrives. Check file extents and architectures, not authenticity.
+private struct MacExecutable {
+  let file: BundleFile
+  let library: Bool
+  private var cpus = Set<cpu_type_t>()
+
+  static func architectures(_ url: URL, library: Bool = false) -> Set<cpu_type_t>? {
+    BundleFile.inspect(url) { file in
+      var binary = Self(file: file, library: library)
+      return binary.check() ? binary.cpus : nil
+    }
+  }
+
+  private mutating func check() -> Bool {
+    let size = file.size
+    guard let start = file.read(0, MemoryLayout<mach_header_64>.size),
           let header = start.machField(mach_header_64.self) else { return false }
     if header.magic == MH_MAGIC_64 { return checkSlice(header, offset: 0, length: size) }
 
@@ -144,7 +211,7 @@ private struct MacExecutable {
     let stride = wide ? MemoryLayout<fat_arch_64>.size : MemoryLayout<fat_arch>.size
     let table = MemoryLayout<fat_header>.size
     guard wide || fat.magic.bigEndian == FAT_MAGIC, (1...8).contains(count),
-          let entries = read(UInt64(table), count * stride) else { return false }
+          let entries = file.read(UInt64(table), count * stride) else { return false }
     var slices = [Range<UInt64>]()
     for index in 0..<count {
       let offset, length: UInt64
@@ -158,23 +225,25 @@ private struct MacExecutable {
       }
       guard offset >= UInt64(table + entries.count), offset <= size, length <= size - offset,
             length >= UInt64(start.count), !slices.contains(where: { $0.overlaps(offset..<(offset + length)) }),
-            let slice = read(offset, start.count)?.machField(mach_header_64.self), slice.cputype == cpu,
+            let slice = file.read(offset, start.count)?.machField(mach_header_64.self), slice.cputype == cpu,
             checkSlice(slice, offset: offset, length: length) else { return false }
       slices.append(offset..<(offset + length))
     }
     return true
   }
 
-  private func checkSlice(_ header: mach_header_64, offset: UInt64, length: UInt64) -> Bool {
+  private mutating func checkSlice(_ header: mach_header_64, offset: UInt64, length: UInt64) -> Bool {
     let start = UInt64(MemoryLayout<mach_header_64>.size)
     let end = start + UInt64(header.sizeofcmds)
-    guard header.magic == MH_MAGIC_64, header.filetype == MH_EXECUTE,
+    guard header.magic == MH_MAGIC_64, header.filetype == (library ? MH_DYLIB : MH_EXECUTE),
           header.cputype == CPU_TYPE_ARM64 || header.cputype == CPU_TYPE_X86_64,
+          cpus.insert(header.cputype).inserted,
           header.ncmds > 0, header.ncmds <= header.sizeofcmds / 8, header.sizeofcmds <= 256 * 1024, end <= length,
-          let commands = read(offset + start, Int(header.sizeofcmds)) else { return false }
+          let commands = file.read(offset + start, Int(header.sizeofcmds)) else { return false }
     var cursor = 0
     var textEnd: UInt64 = 0
     var entry: UInt64?
+    var hasLibraryID = false
     for _ in 0..<header.ncmds {
       guard let command = commands.machField(load_command.self, at: cursor) else { return false }
       let count = Int(command.cmdsize)
@@ -186,6 +255,9 @@ private struct MacExecutable {
               count == MemoryLayout<segment_command_64>.size + Int(segment.nsects) * MemoryLayout<section_64>.size,
               segment.fileoff <= length, segment.filesize <= length - segment.fileoff else { return false }
         if segment.fileoff == 0, segment.initprot & VM_PROT_EXECUTE != 0 { textEnd = segment.filesize }
+      } else if command.cmd == LC_ID_DYLIB {
+        guard library, count >= MemoryLayout<dylib_command>.size else { return false }
+        hasLibraryID = true
       } else if command.cmd == LC_MAIN {
         guard count >= MemoryLayout<entry_point_command>.size,
               let main = commands.machField(entry_point_command.self, at: cursor) else { return false }
@@ -197,7 +269,9 @@ private struct MacExecutable {
       }
       cursor += count
     }
-    guard cursor == commands.count, let entry else { return false }
+    guard cursor == commands.count else { return false }
+    if library { return hasLibraryID && entry == nil && textEnd > end }
+    guard let entry else { return false }
     return entry >= end && entry < textEnd
   }
 }
@@ -218,6 +292,8 @@ private extension Data {
   enum Status: Equatable {
     case install
     case update(AppVersion)
+    case incomplete
+    case newerCopy
     case nameTaken
     /// macOS can still isolate a copy already in Applications until Finder moves it.
     case moveOutAndBack
@@ -382,6 +458,11 @@ private extension Data {
       }
     }
     let home = isolatedFolder
+    // A later release may also use a different bundle layout. Never offer
+    // this installer as a repair for a newer build.
+    func partial(_ installed: AppVersion) -> Status {
+      version.isOlder(than: installed) ? .newerCopy : .incomplete
+    }
     for case (let folder, .app(let installed)) in found where folder != home && !installed.isOlder(than: version) {
       return (folder, .installed)
     }
@@ -390,8 +471,12 @@ private extension Data {
         leftFolder = true
         return (home, .moveBack)
       }
+      if case .incomplete(let installed) = item { return (home, partial(installed)) }
       guard case .app(let installed) = item, !installed.isOlder(than: version) else { return (home, .nameTaken) }
       return (home, leftFolder || installed != version ? .installed : .moveOutAndBack)
+    }
+    for case (let folder, .incomplete(let installed)) in found where system.canInstall(folder) {
+      return (folder, partial(installed))
     }
     if !sourceExists { return (preferred, .movedElsewhere) }
     for case (let folder, .app(let installed)) in found where system.canInstall(folder) { return (folder, .update(installed)) }
@@ -404,7 +489,7 @@ private extension Data {
     refresh()
     guard !finished else { return }
     switch status {
-    case .installed, .nameTaken, .moveOutAndBack:
+    case .installed, .incomplete, .newerCopy, .nameTaken, .moveOutAndBack:
       openFailed = false
       system.reveal(destination)
     case .moveBack, .movedElsewhere: openFailed = !system.open(finderFolder)

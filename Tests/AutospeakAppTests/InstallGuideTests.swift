@@ -13,6 +13,7 @@ import XCTest
   private let personal = URL(filePath: "/Users/test/Applications", directoryHint: .isDirectory)
   private let current = AppVersion(short: "0.7.0", build: "14")
   private let older = AppVersion(short: "0.6.0", build: "13")
+  private let shipped = AppVersion(short: "0.7.1", build: "16")
 
   private final class Finder {
     var installed = [String: InstalledCopy]()
@@ -26,8 +27,8 @@ import XCTest
     var quits = 0
   }
 
-  private func guide(_ copy: TemporaryCopy, _ finder: Finder) -> InstallGuide {
-    InstallGuide(copy: copy, version: current, folders: [shared, personal], system: .init(
+  private func guide(_ copy: TemporaryCopy, _ finder: Finder, version: AppVersion? = nil) -> InstallGuide {
+    InstallGuide(copy: copy, version: version ?? current, folders: [shared, personal], system: .init(
       read: { finder.installed[$0.path] ?? .missing }, exists: { !finder.missing.contains($0.path) },
       canInstall: { !finder.unwritable.contains($0.path) }, otherCopies: { finder.copies },
       location: { pid in
@@ -204,6 +205,55 @@ import XCTest
     setup.refresh()
     setup.refresh()
     XCTAssertEqual(finder.quits, 1)
+  }
+
+  func testIncompleteCopyCannotHandOffUntilItIsComplete() {
+    let path = shared.appendingPathComponent("Autospeak.app").path
+    let finder = Finder()
+    finder.installed[path] = .incomplete(shipped)
+    let setup = guide(.diskImage(image), finder, version: shipped)
+    XCTAssertEqual(setup.status, .incomplete)
+    finder.copies = [42]
+    for _ in 0..<6 { setup.refresh() }
+    XCTAssertEqual(setup.status, .incomplete)
+    XCTAssertFalse(setup.installedCopyOpen)
+    XCTAssertEqual(finder.quits, 0)
+
+    finder.installed[path] = .app(older)
+    setup.refresh()
+    XCTAssertEqual(setup.status, .update(older))
+    finder.installed[path] = .incomplete(shipped)
+    setup.refresh()
+    XCTAssertEqual(setup.status, .incomplete)
+    finder.installed[path] = .app(shipped)
+    setup.refresh()
+    XCTAssertEqual(setup.status, .installed)
+    XCTAssertFalse(setup.installedCopyOpen)
+    XCTAssertEqual(finder.quits, 0)
+    finder.copies.insert(43)
+    setup.refresh()
+    XCTAssertEqual(finder.quits, 1)
+  }
+
+  func testAnOlderInstallerDoesNotOfferToReplaceANewerUnverifiedCopy() {
+    let newer = AppVersion(short: "0.7.1", build: "17")
+    for folder in [shared, personal] {
+      let app = folder.appendingPathComponent("Autospeak.app")
+      for source in [TemporaryCopy.diskImage(image), .translocated(original: app)] {
+        let finder = Finder()
+        if folder == personal { finder.unwritable.insert(shared.path) }
+        finder.installed[app.path] = .incomplete(newer)
+        let setup = guide(source, finder, version: shipped)
+        XCTAssertEqual(setup.status, .newerCopy)
+        XCTAssertEqual(setup.destination.path, app.path)
+        setup.showInFinder()
+        XCTAssertEqual(finder.actions, ["reveal " + app.path])
+        finder.installed[app.path] = .app(newer)
+        setup.refresh()
+        XCTAssertEqual(setup.status, .installed)
+        XCTAssertEqual(finder.quits, 0)
+      }
+    }
   }
 
   func testAnUnrelatedRunningCopyDoesNotMakeTheInstalledCopyOpen() {
@@ -471,9 +521,9 @@ import XCTest
     }
   }
 
-  // Synthetic 64-bit Mach-O with a __text section, __LINKEDIT and LC_MAIN.
+  // Synthetic 64-bit Mach-O with __text, __LINKEDIT and LC_MAIN or LC_ID_DYLIB.
   // Fields are written independently of the reader's imported Mach-O structs.
-  private func thinExecutable(intel: Bool = false, signature: Bool = false) -> Data {
+  private func thinExecutable(intel: Bool = false, signature: Bool = false, dylib: Bool = false) -> Data {
     var data = Data()
     func words(_ values: UInt32...) {
       for word in values { withUnsafeBytes(of: word.littleEndian) { data.append(contentsOf: $0) } }
@@ -482,8 +532,10 @@ import XCTest
       data.append(contentsOf: value.utf8)
       data.append(Data(count: 16 - value.utf8.count))
     }
-    words(0xfeedfacf, intel ? 0x01000007 : 0x0100000c, intel ? 3 : 0, 2,
-          signature ? 4 : 3, signature ? 264 : 248, 0x200085, 0)
+    let identifier = "@rpath/llama.framework/Versions/Current/llama"
+    let finalCommandSize = dylib ? (24 + identifier.utf8.count + 1 + 7) / 8 * 8 : 24
+    words(0xfeedfacf, intel ? 0x01000007 : 0x0100000c, intel ? 3 : 0, dylib ? 6 : 2,
+          signature ? 4 : 3, UInt32(224 + finalCommandSize + (signature ? 16 : 0)), dylib ? 0x100085 : 0x200085, 0)
     words(0x19, 152)
     name("__TEXT")
     words(0, 1, 0x4000, 0, 0, 0, 0x4000, 0, 5, 5, 1, 0)
@@ -493,7 +545,13 @@ import XCTest
     words(0x19, 72)
     name("__LINKEDIT")
     words(0x4000, 1, 0x4000, 0, 0x4000, 0, 0x400, 0, 1, 1, 0, 0)
-    words(0x80000028, 24, 0x1000, 0, 0, 0)
+    if dylib {
+      words(0xd, UInt32(finalCommandSize), 24, 0, 0x10000, 0x10000)
+      data.append(contentsOf: identifier.utf8)
+      data.append(Data(count: finalCommandSize - 24 - identifier.utf8.count))
+    } else {
+      words(0x80000028, 24, 0x1000, 0, 0, 0)
+    }
     if signature { words(0x1d, 16, 0x4200, 0x200) }
     data.append(Data(count: 0x1000 - data.count))
     words(intel ? 0x909090c3 : 0xd65f03c0)
@@ -505,7 +563,7 @@ import XCTest
     return data
   }
 
-  private func universalExecutable(wide: Bool) -> Data {
+  private func universalExecutable(wide: Bool, dylib: Bool = false) -> Data {
     var data = Data()
     func words(_ values: UInt32...) {
       for word in values { withUnsafeBytes(of: word.bigEndian) { data.append(contentsOf: $0) } }
@@ -518,10 +576,106 @@ import XCTest
       else { words(offset, 0x4400, 14) }
     }
     data.append(Data(count: 0x4000 - data.count))
-    data.append(thinExecutable(intel: true))
+    data.append(thinExecutable(intel: true, dylib: dylib))
     data.append(Data(count: 0xc000 - data.count))
-    data.append(thinExecutable(signature: true))
+    data.append(thinExecutable(signature: true, dylib: dylib))
     return data
+  }
+
+  private func packagedApp(at app: URL, executable: Data, library: Data) throws {
+    let files = FileManager.default
+    let runtime = "Contents/Frameworks/llama.framework"
+    for path in ["Contents/MacOS", "Contents/Resources/Licenses", "Contents/_CodeSignature",
+                 runtime + "/Versions/A/Resources", runtime + "/Versions/A/_CodeSignature"] {
+      try files.createDirectory(at: app.appending(path: path), withIntermediateDirectories: true)
+    }
+    func plist(_ info: [String: Any], _ path: String) throws {
+      try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        .write(to: app.appending(path: path))
+    }
+    try plist(["CFBundleIdentifier": InstallGuide.identifier, "CFBundleExecutable": "AutospeakApp",
+               "CFBundlePackageType": "APPL", "CFBundleShortVersionString": shipped.short,
+               "CFBundleVersion": shipped.build], "Contents/Info.plist")
+    try plist(["CFBundleExecutable": "llama", "CFBundlePackageType": "FMWK"],
+              runtime + "/Versions/A/Resources/Info.plist")
+    for path in ["Contents/_CodeSignature/CodeResources", runtime + "/Versions/A/_CodeSignature/CodeResources"] {
+      try plist(["files2": [String: String]()], path)
+    }
+    for (path, data) in [("Contents/MacOS/AutospeakApp", executable),
+                         ("Contents/MacOS/AutospeakInference", executable), (runtime + "/Versions/A/llama", library)] {
+      let url = app.appending(path: path)
+      try data.write(to: url)
+      try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+    for (path, target) in [("Versions/Current", "A"), ("llama", "Versions/Current/llama"),
+                           ("Resources", "Versions/Current/Resources")] {
+      try files.createSymbolicLink(atPath: app.appending(path: runtime + "/" + path).path, withDestinationPath: target)
+    }
+    try Data("APPL????".utf8).write(to: app.appending(path: "Contents/PkgInfo"))
+    let icon = Data([0x69, 0x63, 0x6e, 0x73, 0, 0, 0, 16, 0x69, 0x63, 0x30, 0x37, 0, 0, 0, 8])
+    try icon.write(to: app.appending(path: "Contents/Resources/AppIcon.icns"))
+    for name in ["llama.cpp", "LiquidAI"] {
+      try Data("License fixture\n".utf8).write(to: app.appending(path: "Contents/Resources/Licenses/" + name + ".txt"))
+    }
+  }
+
+  func testPackagedCopiesNeedTheirRuntimeAndResources() throws {
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appending(path: "install-package-test-" + UUID().uuidString)
+    defer { try? files.removeItem(at: root) }
+    let runtime = "Contents/Frameworks/llama.framework"
+    let helper = "Contents/MacOS/AutospeakInference"
+    let library = runtime + "/Versions/A/llama"
+    let resources = [runtime + "/Versions/A/Resources/Info.plist", "Contents/PkgInfo",
+                     "Contents/_CodeSignature/CodeResources", runtime + "/Versions/A/_CodeSignature/CodeResources",
+                     "Contents/Resources/AppIcon.icns", "Contents/Resources/Licenses/llama.cpp.txt",
+                     "Contents/Resources/Licenses/LiquidAI.txt"]
+    let links = [runtime + "/Versions/Current", runtime + "/llama", runtime + "/Resources"]
+    for (name, executable, dylib) in [
+      ("arm64", thinExecutable(), thinExecutable(dylib: true)),
+      ("x86_64", thinExecutable(intel: true), thinExecutable(intel: true, dylib: true)),
+      ("fat", universalExecutable(wide: false), universalExecutable(wide: false, dylib: true)),
+      ("fat64", universalExecutable(wide: true), universalExecutable(wide: true, dylib: true))
+    ] {
+      let app = root.appending(path: name + "/Autospeak.app")
+      try packagedApp(at: app, executable: executable, library: dylib)
+      func read() -> InstalledCopy { .read(app, identifier: InstallGuide.identifier) }
+      func replace(_ path: String, with replacement: ((URL) throws -> Void)? = nil) throws {
+        let url = app.appending(path: path)
+        let saved = root.appending(path: "saved")
+        try files.moveItem(at: url, to: saved)
+        if let replacement { try replacement(url) }
+        XCTAssertEqual(read(), .incomplete(shipped), name + ": " + path)
+        if replacement != nil { try files.removeItem(at: url) }
+        try files.moveItem(at: saved, to: url)
+        XCTAssertEqual(read(), .app(shipped), name + ": restored " + path)
+      }
+      XCTAssertEqual(read(), .app(shipped), name)
+      let main = "Contents/MacOS/AutospeakApp"
+      for path in ["Contents/MacOS", main, helper, library] + resources + links { try replace(path) }
+      for (path, data) in [(main, executable), (helper, executable), (library, dylib)] {
+        try replace(path) { url in
+          try data.dropLast().write(to: url)
+          try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+      }
+      for path in resources {
+        let data = try Data(contentsOf: app.appending(path: path))
+        try replace(path) { try data.prefix(path.hasSuffix(".txt") ? 0 : 7).write(to: $0) }
+      }
+      for path in links {
+        try replace(path) { try files.createSymbolicLink(atPath: $0.path, withDestinationPath: "missing") }
+      }
+      // A valid binary of the wrong kind or architecture is not the packaged runtime.
+      for (path, data) in [(helper, dylib), (library, executable),
+                           (helper, thinExecutable(intel: name != "x86_64")),
+                           (library, thinExecutable(intel: name != "x86_64", dylib: true))] {
+        try replace(path) { url in
+          try data.write(to: url)
+          try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+      }
+    }
   }
 
   func testReadsReplacedAndDamagedAppsFromDisk() throws {
@@ -655,6 +809,10 @@ import XCTest
       $0.copies = [7]
     }
     try await render("install-name-taken", .diskImage(image)) { $0.installed[app] = .unrecognized }
+    try await render("install-incomplete", .diskImage(image)) { $0.installed[app] = .incomplete(self.current) }
+    try await render("install-newer", .diskImage(image), dark: true, compact: true) {
+      $0.installed[app] = .incomplete(self.shipped)
+    }
     try await render("install-in-place", .translocated(original: URL(filePath: app)), compact: true) {
       $0.installed[app] = .app(self.current)
     }

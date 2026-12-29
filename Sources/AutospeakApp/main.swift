@@ -4,6 +4,13 @@ import AutospeakCore
 let args = Array(CommandLine.arguments.dropFirst())
 if args == ["--check-install-location"] {
   // Exercise the same decision as Finder without starting the menu bar app.
+  let url = Bundle.main.bundleURL
+  if url.pathExtension == "app" {
+    guard case .app = InstalledCopy.read(url, identifier: InstallGuide.identifier) else {
+      FileHandle.standardError.write(Data("The installation guide could not confirm the app is complete.\n".utf8))
+      exit(1)
+    }
+  }
   print(TemporaryCopy.detect() == nil ? "ready" : "move")
 } else if args.first == "--simulate-render", args.count == 2 {
   let directory = URL(fileURLWithPath: args[1], isDirectory: true)

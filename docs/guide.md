@@ -85,6 +85,10 @@ Accepting a preview cancels a queued request. Requests already sent can still co
 
 ## Troubleshooting
 
+### Finder stopped copying Autospeak
+
+Wait for the copy to finish before opening Autospeak. If Finder stopped, quit Autospeak, reopen the [latest disk image](https://github.com/alvinhhh/autospeak/releases/latest), then drag Autospeak into Applications and choose **Replace**. If Applications contains a newer version, keep the newer copy.
+
 ### Setup still asks for permission
 
 Open Autospeak from **Applications**. Choose **Open System Settings** in setup and turn on **Autospeak**. For screen access, use the top list in **Screen & System Audio Recording**. For typing, open **Device Control and Data Access** (called **Accessibility** on older versions of macOS).
