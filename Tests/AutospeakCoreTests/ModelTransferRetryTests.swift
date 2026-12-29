@@ -211,6 +211,42 @@ final class ModelTransferRetryTests: XCTestCase, @unchecked Sendable {
         try assertContents(fixture, installed: true)
     }
 
+    func testConnectionLossAfterLastByteStillVerifiesFullAndResumedDownloads() async throws {
+        let total = RetryBytes.payload.count
+        for code in [URLError.Code.networkConnectionLost, .timedOut] {
+            let full = RetryReply.interrupted(code, count: total)
+            let resumed = RetryReply(status: 206, range: RetryBytes.range, body: RetryBytes.suffix,
+                                     error: code, received: total)
+            for responses in [[full], [.interrupted(code), resumed], [.interrupted(code), full]] {
+                let fixture = try RetryCase(responses)
+                defer { fixture.cleanUp() }
+                try await fixture.download()
+                assertTransfer(fixture, attempts: responses.count, verifications: 1)
+                XCTAssertEqual(fixture.events.filter { $0 == .downloading(100) }.count, 1)
+                try assertContents(fixture, installed: true)
+            }
+        }
+    }
+
+    func testCorruptFinalByteWithTimeoutCannotReplaceInstalledModel() async throws {
+        var corrupt = RetryBytes.suffix
+        corrupt[corrupt.count - 1] ^= 1
+        let fixture = try RetryCase([.interrupted(.networkConnectionLost),
+            RetryReply(status: 206, range: RetryBytes.range, body: corrupt, error: .timedOut,
+                       received: RetryBytes.payload.count)], preservingInstall: true)
+        defer { fixture.cleanUp() }
+        try await expectFailure(fixture, verifications: 1, code: .cannotDecodeContentData)
+    }
+
+    func testOtherFailuresAfterFinalByteCannotReplaceInstalledModel() async throws {
+        for code in [URLError.Code.cancelled, .secureConnectionFailed, .badServerResponse] {
+            let fixture = try RetryCase([.interrupted(code, count: RetryBytes.payload.count)], preservingInstall: true)
+            defer { fixture.cleanUp() }
+            try await expectFailure(fixture, attempts: 1, code: code)
+            XCTAssertTrue(fixture.events.contains(.downloading(100)))
+        }
+    }
+
     func testResumeHeadersSurviveHTTPSRedirectButNoRequestUsesHTTP() async throws {
         for scheme in ["https", "http"] {
             let fixture = try RetryCase([.interrupted(.networkConnectionLost),

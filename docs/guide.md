@@ -128,7 +128,9 @@ In v0.7.1, separate names with commas in **Other display names**. In builds with
 
 In **Settings → Models**, click **Verify**, then **Repair** if offered.
 
-You can close setup while the model downloads. Leave Autospeak running. If the connection drops after part of the file arrives, Autospeak tries once to resume. If the server sends the full file, the download starts over. After you cancel or quit Autospeak, the next download starts from the beginning.
+You can close setup while the model downloads. Leave Autospeak running. If the connection drops partway through, Autospeak tries once to resume. A server that doesn't support resuming will send the whole file again. If the connection drops at 100%, Autospeak checks the completed file before installing it.
+
+If you cancel or quit Autospeak, the next download starts from the beginning.
 
 ### A suggestion disappears
 

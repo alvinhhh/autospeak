@@ -255,11 +255,16 @@ private final class ModelTransfer: NSObject, URLSessionDataDelegate, @unchecked 
         self.report = report
     }
 
+    private static func isInterruption(_ error: Error) -> Bool {
+        guard let error = error as? URLError else { return false }
+        return error.code == .networkConnectionLost || error.code == .timedOut
+    }
+
     static func fetch(_ source: URL, config: URLSessionConfiguration, to file: FileHandle, bytes: Int,
                       report: @escaping @Sendable (LocalModel.DownloadProgress) -> Void) async throws {
         do {
             try await transfer(source, config: config, to: file, bytes: bytes, start: 0, report: report)
-        } catch let error as URLError where error.code == .networkConnectionLost || error.code == .timedOut {
+        } catch where isInterruption(error) {
             // The previous delegate has finished. Continue once using the same
             // open file and directory lock. Never reopen an old partial file.
             try Task.checkCancellation()
@@ -352,8 +357,15 @@ private final class ModelTransfer: NSObject, URLSessionDataDelegate, @unchecked 
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error = failure ?? error { completion.resume(throwing: error) }
-        else { completion.resume() }
+        // The connection can drop after the last write. Only the full byte
+        // count can proceed to the pinned checksum, including after a resume.
+        if let failure {
+            completion.resume(throwing: failure)
+        } else if let error, written != bytes || !Self.isInterruption(error) {
+            completion.resume(throwing: error)
+        } else {
+            completion.resume()
+        }
     }
 }
 
