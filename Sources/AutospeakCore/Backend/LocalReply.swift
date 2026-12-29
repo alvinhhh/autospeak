@@ -24,16 +24,31 @@ struct LocalReply {
         func accepts(_ text: String, opening: String) -> Bool {
             if !opening.isEmpty && !text.hasPrefix(opening + " ") &&
                 !(opening == "what" && text.hasPrefix("what's ")) { return false }
-            if case .request(let action) = self {
-                // "Can you send it?" shouldn't prompt "What did you send?"
-                let words = text.split { !$0.isLetter }.joined(separator: " ") + " "
-                if words.contains(" did you \(action) ") || words.contains(" did u \(action) ") { return false }
+            if case .request(let action) = self, let forms = LocalReply.requestActions[action] {
+                // Keep the requested action with the writer, including completed
+                // and ongoing forms such as "What have you already sent?".
+                let words = text.replacingOccurrences(of: "n't", with: " not").split { !$0.isLetter }
+                for i in words.indices where i > 0 && (words[i] == "you" || words[i] == "u") {
+                    let auxiliary = words[i - 1] == "not" ? i - 2 : i - 1
+                    guard auxiliary >= 0, ["did", "d", "have", "ve", "had", "are", "re", "were"].contains(words[auxiliary]) else { continue }
+                    var predicate = words[(i + 1)...].drop(while: Self.modifiers.contains)
+                    if predicate.starts(with: ["end", "up"]) || predicate.starts(with: ["ended", "up"]) {
+                        predicate = predicate.dropFirst(2).drop(while: Self.modifiers.contains)
+                    }
+                    guard let verb = predicate.first else { continue }
+                    if verb == action || verb == forms.completed || verb == forms.ongoing { return false }
+                }
             }
             return (text.hasSuffix("?") || text.hasSuffix("？")) &&
                 ![" did i ", " have i ", " was i ", " do i prefer "].contains(where: text.contains) &&
                 !["what do you mean?", "what do you think?", "what did you think?",
                   "what is it?", "which is it?", "which one?"].contains(text)
         }
+
+        private static let modifiers: Set<Substring> = [
+            "already", "just", "ever", "never", "even", "actually", "really", "recently", "previously",
+            "still", "finally", "only", "also", "not", "been"
+        ]
     }
     private let followUp: FollowUp?
 
@@ -110,6 +125,12 @@ struct LocalReply {
         fields = [policy, earlier, body, opening ?? PromptSanitizer.sanitizeSingleLinePreserveEmoji(prefix)]
     }
 
+    private static let requestActions: [String: (completed: String, ongoing: String)] = [
+        "book": ("booked", "booking"), "order": ("ordered", "ordering"), "send": ("sent", "sending"),
+        "pay": ("paid", "paying"), "buy": ("bought", "buying"), "reserve": ("reserved", "reserving"),
+        "email": ("emailed", "emailing"), "ship": ("shipped", "shipping")
+    ]
+
     // For questions about the writer's own actions, possessions or availability,
     // ask for context instead of guessing what the writer did or promising to act.
     private static func personalQuestion(_ text: String) -> FollowUp? {
@@ -118,7 +139,7 @@ struct LocalReply {
         if ["can you ", "could you ", "did you ", "will you "].contains(where: words.hasPrefix) {
             let verb = words.split(separator: " ").dropFirst(2).drop(while: { ["please", "maybe"].contains($0) }).first
             if !words.hasPrefix("did "), verb == "suggest" || verb == "recommend" { return nil }
-            if let verb, ["book", "order", "send", "pay", "buy", "reserve", "email", "ship"].contains(verb) {
+            if let verb, requestActions[String(verb)] != nil {
                 return .request(String(verb))
             }
         }

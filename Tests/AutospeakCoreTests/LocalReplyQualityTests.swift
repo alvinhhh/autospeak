@@ -38,6 +38,18 @@ final class LocalReplyQualityTests: XCTestCase {
         XCTAssertEqual(reply.bundle(from: good).suggestions.map(\.text), good)
     }
 
+    func testShortUpdatesDoNotChangeSpeakersButAcknowledgmentsRemainUseful() throws {
+        for post in ["I’m almost home", "I'm outside", "we're here", "my car broke", "we left"] {
+            let reply = try turn("[Speaker 2] \(post)\n[Speaker 1] where should we meet?")
+            XCTAssertTrue(reply.bundle(from: [post + "!"]).suggestions.isEmpty, post)
+        }
+        for reaction in ["i agree", "i get it", "my bad", "i’m sorry", "well done", "were you there?",
+                         "i don’t know", "i hope so", "i'm not sure"] {
+            let reply = try turn("[Speaker 2] \(reaction)\n[Speaker 1] that's a shame")
+            XCTAssertEqual(reply.bundle(from: [reaction]).suggestions.map(\.text), [reaction], reaction)
+        }
+    }
+
     func testCompletedActionsDoNotComeFromTheModel() throws {
         let reply = try turn("[Other] any news about the trip?")
         for text in ["I booked the train", "yeah, I’ve paid for it", "hey, I sent the tickets", "i just bought them",
@@ -64,6 +76,24 @@ final class LocalReplyQualityTests: XCTestCase {
                      "I can pick you up", "I can send the tickets"] {
             XCTAssertTrue(reply.bundle(from: [text]).suggestions.isEmpty, text)
         }
+    }
+
+    func testGroupCommitmentsMustComeFromTheWriter() throws {
+        let reply = try turn("[Other] any news about the trip?")
+        for text in ["we'll send the tickets", "We have just booked a train", "we’re coming too",
+                     "we've paid already", "we will bring dinner", "we're going to reserve two seats",
+                     "we can pick you up", "we're still busy", "it's our favorite place", "ive booked a train",
+                     "we'll just send them", "we'll both be there", "i can go later"] {
+            XCTAssertTrue(reply.bundle(from: [text]).suggestions.isEmpty, text)
+        }
+        for text in ["have we booked the train?", "what if we booked the train?", "we could try the train",
+                     "should we meet tomorrow?", "we'll see", "we could meet there", "i could go for pizza",
+                     "i can go with either", "any idea when we should leave?"] {
+            XCTAssertEqual(reply.bundle(from: [text]).suggestions.map(\.text), [text], text)
+        }
+        let typed = try turn("[Other] any news about the trip?", draft: "we'll send")
+        XCTAssertEqual(typed.bundle(from: ["we'll send the tickets", "we'll send them, we've paid"]).suggestions.map(\.text),
+                       ["we'll send the tickets"])
     }
 
     func testKeepsChoicesAndHypotheticalQuestionsWithoutPersonalClaims() throws {

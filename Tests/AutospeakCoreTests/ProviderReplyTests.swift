@@ -74,7 +74,9 @@ final class ProviderReplyTests: XCTestCase {
     func testIncomingTargetAndEarlierFirstPersonQuotesAreRejected() throws {
         let cases = [
             ("[Other] I love spicy rice.", "I love spicy rice."),
-            ("[Other] I'm on the train.\n[You] got it\n[Other] What should we have for dinner?", "I'm on the train.")
+            ("[Other] I'm on the train.\n[You] got it\n[Other] What should we have for dinner?", "I'm on the train."),
+            ("[Speaker 1] I'm almost home.\n[Speaker 2] What should we have for dinner?", "I’m almost home!"),
+            ("[Speaker 1] We're outside.\n[Speaker 2] How far away?", "we're outside")
         ]
         for provider in providers {
             for (transcript, quote) in cases {
@@ -257,6 +259,20 @@ final class ProviderReplyTests: XCTestCase {
         for provider in providers {
             let bundle = try response(details(["I'll send the tickets"]), for: input, provider: provider)
             XCTAssertEqual(bundle.suggestions.map(\.text), ["I'll send the tickets"], "\(provider)")
+        }
+    }
+
+    func testGroupPromisesRequireTypedOrExplicitlyRequestedWording() throws {
+        let promise = "we'll send the tickets"
+        for provider in providers {
+            let candidates = ["we've booked the train", promise, "what if we took the train?"]
+            let bundle = try response(["suggestions": candidates], for: request(), provider: provider)
+            XCTAssertEqual(bundle.suggestions.map(\.text), ["what if we took the train?"], "\(provider)")
+            let typed = try response(["suggestions": [promise]], for: request(draft: "we'll send"), provider: provider)
+            XCTAssertEqual(typed.suggestions.map(\.text), [promise], "\(provider)")
+            let input = request(mode: .steerOrAsk, steering: "Tell them we'll send the tickets")
+            let requested = try response(details([promise]), for: input, provider: provider)
+            XCTAssertEqual(requested.suggestions.map(\.text), [promise], "\(provider)")
         }
     }
 

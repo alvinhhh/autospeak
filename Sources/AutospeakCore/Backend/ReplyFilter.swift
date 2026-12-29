@@ -86,16 +86,28 @@ struct ReplyFilter {
         text.lowercased().filter { !$0.isPunctuation && !$0.isWhitespace }
     }
 
-    // A previous speaker's first-person account can read like our own reply.
-    // Match whole posts only, leaving short reactions reusable.
+    // Even "I'm home" can put someone else's words in the writer's mouth.
+    // Compare whole posts, keeping common acknowledgments reusable.
+    private static let reactions = Set([
+        "I agree", "I guess", "I get it", "I know", "I don't know", "I see", "I understand",
+        "I think so", "I hope so", "I hope not", "I'm not sure", "I'm sorry", "my bad", "we'll see"
+    ].map(identity))
+    private static let firstPerson: Set<String> = [
+        "i", "im", "i'm", "ive", "i've", "i'd", "i'll", "my", "we", "we're", "weve", "we've", "we'll", "our"
+    ]
+
     private static func incomingIdentities(_ target: String, context: String) -> Set<String> {
         var copies: Set<String> = [identity(target)]
         for line in context.split(separator: "\n") {
             guard line.first == "[", let end = line.firstIndex(of: "]") else { continue }
             let post = line[line.index(after: end)...]
-            let words = post.split(maxSplits: 3, whereSeparator: \.isWhitespace)
-            guard words.count == 4, ["i", "im", "ive", "my"].contains(identity(String(words[0]))) else { continue }
-            copies.insert(identity(String(post)))
+            let words = post.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard words.count == 2 else { continue }
+            let subject = words[0].lowercased().trimmingCharacters(in: .punctuationCharacters)
+                .replacingOccurrences(of: "’", with: "'")
+            guard firstPerson.contains(subject) else { continue }
+            let key = identity(String(post))
+            if !reactions.contains(key) { copies.insert(key) }
         }
         return copies
     }
@@ -109,13 +121,14 @@ struct ReplyFilter {
     }
 
     private static let personalClaimPattern = try! NSRegularExpression(pattern:
-        #"\bi(?:'ve|'d| have| had)?(?:\s+(?:already|just|really|actually|never|previously)){0,2}\s+(?:sent|paid|booked|ordered|emailed|transferred|shipped|reserved|bought|preferred|tried|visited|stayed|enjoyed|liked|loved|took|went|ate|drank|saw|been)\b"#
-        + #"|\bi (?:really |actually )?prefer\b|\bi(?:'m| am) good for (?!now\b)"#
+        #"\b(?:i|we)(?:'?ve|'d| have| had)?(?:\s+(?:already|just|really|actually|never|previously)){0,2}\s+(?:sent|paid|booked|ordered|emailed|transferred|shipped|reserved|bought|preferred|tried|visited|stayed|enjoyed|liked|loved|took|went|ate|drank|saw|been)\b"#
+        + #"|\b(?:i|we) (?:really |actually )?prefer\b|\b(?:i(?:'?m| am)|we(?:'re| are)) good for (?!now\b)"#
         + #"|\bestoy (?:libre|disponible|ocupad[oa])\b|\bme (?:gustó|encantó)\b"#
-        + #"|\bi(?:'m| am)(?:\s+(?:not|usually|still)){0,2}\s+(?:free|available|around|busy|coming(?!\s+around\b))\b"#
-        + #"|\bi (?:can|can't|cannot|could|couldn't)(?:\s+(?:also|still|not)){0,2}\s+(?:meet|come|join|attend|make\s+it|be\s+(?:there|here|available))\b"#
-        + #"|\bmy(?:\s+(?:absolute|all[ -]time|very|personal|current|new)){0,2}\s+favou?rite\b|\bfavou?rite\s+of\s+mine\b"#
-        + #"|\bi(?:'ll| will|(?:'m| am) going to|(?:'ve)? already)\s+[\p{L}']+\b|\blet me grab\b|\bi can (?:bring|pick you up|send)\b"#)
+        + #"|\b(?:i(?:'?m| am)|we(?:'re| are))(?:\s+(?:not|usually|still)){0,2}\s+(?:free|available|around|busy|coming(?!\s+around\b))\b"#
+        + #"|\bi (?:can|can't|cannot|could|couldn't)(?:\s+(?:also|still|not|just)){0,2}\s+(?:meet|come|join|attend|go(?!\s+(?:for|with|either|through|ahead)\b)|make\s+it|be\s+(?:there|here|available))\b"#
+        + #"|\b(?:my|our)(?:\s+(?:absolute|all[ -]time|very|personal|current|new)){0,2}\s+favou?rite\b|\bfavou?rite\s+of\s+(?:mine|ours)\b"#
+        + #"|\bi(?:'ll| will|(?:'?m| am) going to|(?:'?ve)? already)\s+[\p{L}']+\b|\blet me grab\b|\b(?:i|we) can (?:bring|pick you up|send)\b"#
+        + #"|\bwe(?:'ll| will|(?:'re| are) going to)(?:\s+(?:just|also|still|both|all|probably|definitely)){0,2}\s+(?:send|bring|book|reserve|order|buy|pay|email|ship|transfer|meet|come|go|join|attend|pick up|be there)\b"#)
 
     private func makesPersonalClaim(_ text: String) -> Bool {
         let written = !draft.isEmpty && text.hasPrefix(draft) ? draft.utf16.count : 0
@@ -129,8 +142,8 @@ struct ReplyFilter {
             // such as "I booked it, right?" or claims in a later clause.
             if ["if", "suppose", "supposing", "wish"].contains(before) { continue }
             if ["instead", "maybe"].contains(before), words.dropLast().last == "if" { continue }
-            if text[range.lowerBound] == "i",
-               ["do", "did", "have", "had", "am", "was", "were", "can", "could", "would", "should", "might"].contains(before) { continue }
+            if text[range.lowerBound] == "i" || text[range.lowerBound...].hasPrefix("we "),
+               ["do", "did", "have", "had", "am", "are", "was", "were", "can", "could", "would", "should", "might"].contains(before) { continue }
             return true
         }
         return false

@@ -41,8 +41,14 @@ enum InstantSuggestions {
             }
             let fragment = lastClause(lower)
             if config.conversation.matchMyStyle {
-                completions += familiarEndings(in: history.familiarPhrases, fragment: fragment,
-                                               space: draft.last?.isWhitespace == true).map { prefix + $0 }
+                let learned = familiarEndings(in: history.familiarPhrases, fragment: fragment,
+                                             space: draft.last?.isWhitespace == true).map { prefix + $0 }
+                if !learned.isEmpty {
+                    // Repetition supplies style, not current availability or commitments.
+                    let filter = ReplyFilter(target: latest?.text ?? "", context: "", draft: prefix,
+                                             media: latest?.media != nil)
+                    completions += learned.filter { filter.accepts($0, as: $0) }
+                }
             }
             let endings = continuations(of: fragment, in: intent)
             completions += endings.map { prefix + voice.render($0, persona: config.personaStyle, suffix: true) }

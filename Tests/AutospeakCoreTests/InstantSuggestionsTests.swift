@@ -244,6 +244,53 @@ final class InstantSuggestionsTests: XCTestCase {
         XCTAssertTrue(answer([recent], draft: "Let me know", config: config).isEmpty)
     }
 
+    func testFamiliarEndingsDoNotInventAvailabilityFromEarlierMessages() {
+        var config = AutospeakConfig()
+        config.conversation.continueWhileTyping = true
+        let incoming = ChatMessage("want to grab dinner tomorrow?", author: .other)
+        for phrase in ["i think i can be there", "i think i could be there", "i think i can go later"] {
+            let row = ChatMessage(phrase, author: .me)
+            let history = context([row, row, incoming], settings: config.conversation)
+            XCTAssertEqual(history.familiarPhrases, [phrase])
+            for draft in ["I think", "I think ", "I think I c", "OK, I think", String(phrase.dropLast(7))] {
+                XCTAssertNil(InstantSuggestions.suggest(in: history, draft: draft, config: config),
+                             "\(phrase), draft: \(draft)")
+            }
+        }
+    }
+
+    func testFamiliarEndingsPreserveHarmlessStyleAndClaimsAlreadyInTheDraft() {
+        var config = AutospeakConfig()
+        config.conversation.continueWhileTyping = true
+        let incoming = ChatMessage("want to grab dinner tomorrow?", author: .other)
+        let cases = [
+            ("i think that sounds good", "I think", "I think that sounds good"),
+            ("i think i can be there later", "I think I can be there", "I think I can be there later"),
+            ("where do we go?", "I can be there, where do", "I can be there, where do we go?"),
+            ("where do we go?", "Not tonight but where do", "Not tonight but where do we go?"),
+            ("what if i can be there", "What if", "What if i can be there")
+        ]
+        for (phrase, draft, expected) in cases {
+            let row = ChatMessage(phrase, author: .me)
+            XCTAssertEqual(answer([row, row, incoming], draft: draft, config: config), [expected], draft)
+        }
+    }
+
+    func testRejectedFamiliarEndingsLeaveSafeAlternativesAndInstantRulesAvailable() {
+        var config = AutospeakConfig()
+        config.conversation.continueWhileTyping = true
+        let incoming = ChatMessage("want to grab dinner tomorrow?", author: .other)
+        let claim = ChatMessage("i think i can be there", author: .me)
+        let safe = ChatMessage("i think that sounds good", author: .me)
+        XCTAssertEqual(answer([claim, claim, safe, safe, incoming], draft: "I think", config: config),
+                       ["I think that sounds good"])
+
+        let commitment = ChatMessage("let me know and i can be there", author: .me)
+        let replies = answer([commitment, commitment, incoming], draft: "Let me know", config: config)
+        XCTAssertEqual(replies, answer([incoming], draft: "Let me know", config: config))
+        XCTAssertEqual(replies.first, "Let me know what you think")
+    }
+
     func testEmojiBelongToSpecificExpressionsAndTypingKeepsCapitalization() {
         let own = ChatMessage("no worries 👍", author: .me)
         XCTAssertEqual(answer([own, own, .init("thanks", author: .other)]).first, "no worries 👍")
