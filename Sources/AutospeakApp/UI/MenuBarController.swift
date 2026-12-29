@@ -108,6 +108,50 @@ struct MenuTickSchedule {
   }
 }
 
+@MainActor final class MenuPermissionRecovery {
+  private(set) var access: SystemAccess?
+  private(set) var tracking = false
+  private var reading: UInt64 = 0
+
+  func suspend() {
+    reading &+= 1
+    tracking = false
+  }
+
+  // Tracking can synchronously publish focus changes and reschedule the menu.
+  // Reference state keeps those callbacks outside a mutable value access.
+  @discardableResult
+  func apply(_ access: SystemAccess, coordinator: AutospeakCoordinator,
+             guide: @autoclosure () -> SetupGuide?, session: @autoclosure () -> SettingsSession?,
+             startTracking: () -> Void, stopTracking: () -> Void,
+             record: (StaticString, StaticString) -> Void) -> Bool {
+    reading &+= 1
+    let shouldTrack = access.ready && coordinator.config.isEnabled
+    if shouldTrack != tracking {
+      tracking = shouldTrack
+      let started = reading
+      if shouldTrack { startTracking() } else { stopTracking() }
+      // A synchronous recheck owns the newer decision.
+      guard started == reading else { return tracking }
+    }
+    if self.access != access {
+      self.access = access
+      if let guide = guide() { guide.updateAccess(access) } else { session()?.access = access }
+      guard self.access == access else { return tracking }
+      record("DeviceControl", access.accessibility ? "Device Control granted" : "Enable Device Control (Accessibility) in System Settings.")
+      record("ScreenRecording", access.recording ? "Screen Recording granted" : "Enable Screen & System Audio Recording in System Settings.")
+    }
+    coordinator.setPermissionsRequired(accessibility: access.accessibility, screenRecording: access.recording)
+    return tracking
+  }
+
+  func needsPolling(enabled: Bool,
+                    windows: @autoclosure () -> [(isVisible: Bool, isMiniaturized: Bool)]) -> Bool {
+    MenuTickSchedule.needsPermissionPolling(permissionsMissing: access?.ready == false,
+                                           enabled: enabled, windows: windows())
+  }
+}
+
 @MainActor final class MenuBarController: NSObject, NSMenuDelegate, NSWindowDelegate, NSApplicationDelegate {
   let capture: ScreenCaptureService
   private var overlay: GhostTextOverlayPanel?
@@ -291,7 +335,7 @@ struct MenuTickSchedule {
     tracker.onPrivacyBoundary = { [weak self] in self?.c.discardPreparedReplies() }
     tracker.onDiscardInterruptedReply = { [weak self] in self?.c.discardInterruptedReply() }
     tracker.onStableFocus = { [weak self] in
-      guard let self, self.tracking, let snapshot = self.latest,
+      guard let self, self.permissionRecovery.tracking, let snapshot = self.latest,
             self.tickSchedule.needsIdleCheck(now: self.pollClock.now) else { return }
       // The successful AX read already checked Accessibility access.
       guard self.chatDemand?.needsHeartbeat == false, self.capture.hasScreenRecordingPermission() else {
@@ -306,7 +350,7 @@ struct MenuTickSchedule {
       guard let snapshot else {
         self.dropFocus(appSwitch: false)
         // Finish any synchronous focus reset before stopping the tracker.
-        if self.tracking && !AXIsProcessTrusted() {
+        if self.permissionRecovery.tracking && !AXIsProcessTrusted() {
           DispatchQueue.main.async { [weak self] in self?.tick() }
         }
         return
@@ -370,7 +414,7 @@ struct MenuTickSchedule {
     }
     if needsSetup {
       presentGuide(.firstRun, skipWelcome: launch.skipWelcome)
-    } else if permissionState.contains(false) {
+    } else if permissionState?.ready == false {
       if mock == nil { presentGuide(.repair) } else { presentSettings(.setup) }
     }
   }
@@ -401,7 +445,7 @@ struct MenuTickSchedule {
       timer?.invalidate()
       timer = nil
       tickSchedule.consume()
-      tracking = false
+      permissionRecovery.suspend()
       tracker.stop()
       dropFocus(appSwitch: false)
       localBackend?.unload()
@@ -429,8 +473,8 @@ struct MenuTickSchedule {
     }
   }
 
-  private var tracking = false
-  private var permissionState: [Bool] = []
+  private let permissionRecovery = MenuPermissionRecovery()
+  private var permissionState: SystemAccess? { permissionRecovery.access }
 
   private func applyPreferences() {
     quickPollTask?.cancel()
@@ -439,7 +483,7 @@ struct MenuTickSchedule {
     lastRenderResult = .hidden
     keyboard.stop()
     overlay?.hide()
-    if tracking && c.config.isEnabled { tracker.recheckFocus() }
+    if permissionRecovery.tracking && c.config.isEnabled { tracker.recheckFocus() }
     tick()
   }
 
@@ -463,7 +507,7 @@ struct MenuTickSchedule {
   }
 
   private var chatDemand: MenuTickSchedule.ChatDemand? {
-    guard tracking, let latest, suspendedUntil.isEmpty, c.config.isEnabled else { return nil }
+    guard permissionRecovery.tracking, let latest, suspendedUntil.isEmpty, c.config.isEnabled else { return nil }
     return .init(hasActiveSnapshot: c.activeSnapshot != nil, canSuggestInline: latest.canSuggestInline,
                  needsInlineCheck: c.needsInlineCheck, busy: c.isBusy, detailsOpen: c.isDetailsOpen,
                  temporaryReply: c.showingTemporaryReply, checkingPage: c.isCheckingPage)
@@ -471,8 +515,8 @@ struct MenuTickSchedule {
 
   private func scheduleTick() {
     let now = pollClock.now
-    let waitingOnPermission = MenuTickSchedule.needsPermissionPolling(
-      permissionsMissing: permissionState.contains(false), enabled: c.config.isEnabled,
+    let waitingOnPermission = permissionRecovery.needsPolling(
+      enabled: c.config.isEnabled,
       windows: [setupWindow, settings].compactMap { window in
         guard let window else { return nil }
         return (isVisible: window.isVisible, isMiniaturized: window.isMiniaturized)
@@ -504,28 +548,15 @@ struct MenuTickSchedule {
     let ax = AXIsProcessTrusted()
     let sc = capture.hasScreenRecordingPermission()
     tickSchedule.checkedAccess(now: pollClock.now)
-    let shouldTrack = ax && sc && c.config.isEnabled
-    if shouldTrack != tracking {
-      tracking = shouldTrack
-      if shouldTrack {
-        tracker.start()
-      } else {
+    let shouldTrack = permissionRecovery.apply(.init(accessibility: ax, recording: sc), coordinator: c,
+      guide: guide, session: session, startTracking: { tracker.start() }, stopTracking: {
         quickPollTask?.cancel()
         tracker.stop()
         latest = nil
         lastRender = nil
         lastRenderResult = .hidden
         overlay?.hide()
-      }
-    }
-    if permissionState != [ax, sc] {
-      permissionState = [ax, sc]
-      let access = SystemAccess(accessibility: ax, recording: sc)
-      if let guide { guide.updateAccess(access) } else { session?.access = access }
-      RuntimeDiagnostics.record("DeviceControl", ax ? "Device Control granted" : "Enable Device Control (Accessibility) in System Settings.")
-      RuntimeDiagnostics.record("ScreenRecording", sc ? "Screen Recording granted" : "Enable Screen & System Audio Recording in System Settings.")
-    }
-    c.setPermissionsRequired(accessibility: ax, screenRecording: sc)
+      }, record: { RuntimeDiagnostics.record($0, $1) })
     guard shouldTrack, let snapshot = latest else {
       keyboard.stop()
       return
@@ -627,7 +658,7 @@ struct MenuTickSchedule {
     let status: String
     if corruptedConfigOnLaunch && !c.config.isEnabled {
       status = "Settings reset · Run Setup"
-    } else if needsSetup || permissionState.contains(false) {
+    } else if needsSetup || permissionState?.ready == false {
       status = "Setup needed"
     } else if c.showingTemporaryReply {
       status = "Local reply · Waiting for \(c.config.provider.title)"
@@ -655,11 +686,11 @@ struct MenuTickSchedule {
       let samples = count == 1 ? "1 style sample" : "\(count) style samples"
       label(summary.label + (count > 0 ? " · " + samples : ""))
     }
-    if permissionState.contains(false) || corruptedConfigOnLaunch && !c.config.isEnabled {
+    if permissionState?.ready == false || corruptedConfigOnLaunch && !c.config.isEnabled {
       action("Set Up Autospeak…", #selector(openSetup), "slider.horizontal.3")
     }
     action(c.config.isEnabled ? "Pause Autospeak" : "Enable Autospeak", #selector(toggle),
-           c.config.isEnabled ? "pause.circle" : "play.circle", enabled: c.config.isEnabled || !permissionState.contains(false))
+           c.config.isEnabled ? "pause.circle" : "play.circle", enabled: c.config.isEnabled || permissionState?.ready != false)
     menu.addItem(.separator())
     let active = c.config.isEnabled && c.activeSnapshot != nil
     let provider = c.config.provider.title
@@ -759,7 +790,7 @@ struct MenuTickSchedule {
     if needsSetup {
       presentGuide(.firstRun, skipWelcome: UserDefaults.standard.bool(forKey: SetupLaunch.startedKey))
     } else {
-      presentGuide(permissionState.contains(false) ? .repair : .edit)
+      presentGuide(permissionState?.ready == false ? .repair : .edit)
     }
   }
   @objc private func openModels() { presentSettings(.models) }
