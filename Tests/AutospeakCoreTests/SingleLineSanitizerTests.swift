@@ -92,6 +92,16 @@ final class SingleLineSanitizerTests: XCTestCase {
         assertMatchesScalarBehavior(body + "\u{0085}end")
     }
 
+    func testSpaceRunsAroundJoinedCharactersAndRemovedControls() {
+        for space in ["  ", "\u{2003}\t", "\0 \u{2060} ", "\r\n\u{85}", " \u{200B}"] {
+            for next in ["\u{301}a", "\u{FE0F}字", "\u{200D}👩", "👩🏽‍💻", "العربية", "résumé"] {
+                assertMatchesScalarBehavior(space + next + space)
+                assertMatchesScalarBehavior("prefix\u{0D4E}" + space + next + space + "end")
+                assertMatchesScalarBehavior("a" + space + "\0" + next + "  b")
+            }
+        }
+    }
+
     func testSeededUnicodeSamplesMatchScalarBehaviorExactly() {
         var generator = SeededGenerator(state: 0x554E49434F4445)
         let representative: [UInt32] = [

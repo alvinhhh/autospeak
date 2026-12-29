@@ -95,12 +95,10 @@ public struct PrivacyGuard: Sendable {
                 case " "..."~", "\t"..."\r": break
                 case "\0"..."\u{8}", "\u{E}"..."\u{1F}", "\u{7F}": hasInvisible = true
                 default:
-                    // A joiner or presentation selector after a pictograph cannot
-                    // interrupt a label, token or number. Leave real emoji alone.
-                    let emojiFormat = (scalar == "\u{200D}" || scalar == "\u{FE0F}" || scalar == "\u{FE0E}")
-                        && !previous.isASCII && previous.properties.isEmoji
                     let facts = lookup.facts(scalar)
-                    if facts.invisible && !emojiFormat { hasInvisible = true }
+                    // A pictograph can also be a separator. Scan through
+                    // joiners and selectors, but redact the original text.
+                    if facts.invisible { hasInvisible = true }
                     if facts.decimal { digits += 1 }
                     // ICU supports Unicode case folding and non-ASCII dashes.
                     if facts.alphabetic {

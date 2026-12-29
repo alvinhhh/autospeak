@@ -78,12 +78,62 @@ public struct PromptSanitizer: Sendable {
             return !space
         }
         if unchanged() { return value }
-        var line = ""
-        line.reserveCapacity(value.utf8.count)
-        for scalar in value.unicodeScalars {
-            if let normalized = lineScalar(scalar) { line.unicodeScalars.append(normalized) }
+
+        // Copy intact UTF-8 spans, including ordinary spaces. Lines with
+        // only excess spaces need no intermediate allocation.
+        let original = source
+        var normalized = source.withUTF8 { bytes -> String in
+            var output: [UInt8] = []
+            var start = 0
+            var offset = 0
+            for scalar in original.unicodeScalars {
+                let replacement = lineScalar(scalar)
+                let next = offset + scalar.utf8.count
+                if replacement != scalar {
+                    if start == 0 { output.reserveCapacity(bytes.count) }
+                    output.append(contentsOf: bytes[start..<offset])
+                    if let replacement { output.append(contentsOf: replacement.utf8) }
+                    start = next
+                }
+                offset = next
+            }
+            if start == 0 { return original }
+            output.append(contentsOf: bytes[start...])
+            return String(decoding: output, as: UTF8.self)
         }
-        return line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+
+        // Removed controls can expose a combining mark or joiner. Check
+        // both edges of each space run in the normalized text before folding.
+        let line = normalized
+        func isBoundary(_ offset: Int) -> Bool {
+            let index = line.utf8.index(line.startIndex, offsetBy: offset)
+            return String.Index(index, within: line) != nil
+        }
+        return normalized.withUTF8 { bytes in
+            var output: [UInt8] = []
+            var start = 0
+            var i = 0
+            while i < bytes.count {
+                guard bytes[i] == 32 else {
+                    i += 1
+                    continue
+                }
+                let first = i
+                repeat { i += 1 } while i < bytes.count && bytes[i] == 32
+                if (first > 0 && bytes[first - 1] >= 128 && !isBoundary(first)) ||
+                    (i < bytes.count && bytes[i] >= 128 && !isBoundary(i)) {
+                    return line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                }
+                let copyEnd = first > 0 && i < bytes.count ? first + 1 : first
+                if copyEnd == i { continue }
+                if start == 0 { output.reserveCapacity(bytes.count) }
+                output.append(contentsOf: bytes[start..<copyEnd])
+                start = i
+            }
+            if start == 0 { return line }
+            output.append(contentsOf: bytes[start...])
+            return String(decoding: output, as: UTF8.self)
+        }
     }
 
     // A single pass through the Unicode category table is enough for
