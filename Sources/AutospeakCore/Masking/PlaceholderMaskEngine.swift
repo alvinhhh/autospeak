@@ -213,39 +213,45 @@ public struct PlaceholderMaskEngine: Sendable {
         var fontSize = max(1, p.fontSize)
         var baseline: CGFloat?
         var nativeColor: RGBA8Color?
+        let placeholder = reference.flatMap { prior -> GhostOverlayRenderPlan? in
+            guard continuing, prior.app == app, prior.scaleFactor == display.scaleFactor,
+                  !prior.maskRectLocal.isEmpty, prior.fontSize.isFinite, (1...256).contains(prior.fontSize) else { return nil }
+            return prior
+        }
+        var lineBox = box.height
         if compact {
+            // A wrapped draft ends on the last line. Its center includes
+            // the same bottom padding as the original single-line editor.
+            // The earlier capture may predate a zoom or text-size change.
+            if continuing, let caret = snapshot.caretFrameAX, caret.midY - box.midY > caret.height / 4 {
+                lineBox = max(caret.height, 2 * (box.maxY - caret.midY))
+            } else if app == .discord, let placeholder, let caret = snapshot.caretFrameAX {
+                // Discord sometimes centers the reported caret in the whole
+                // box. Use the original field height, since rounding the font
+                // before counting lines accumulates error at fractional zoom.
+                let original = placeholder.overlayFrameAppKit.height
+                let step = original * 22 / 56
+                let extra = ((box.height - original) / step).rounded()
+                let tolerance = 1 / display.scaleFactor
+                if original.isFinite, original > 0, caret.height <= step + tolerance,
+                   extra >= 1, abs(box.height - original - extra * step) <= tolerance {
+                    lineBox = original
+                }
+            }
             switch app {
-            case .messages: fontSize = min(19, max(11, box.height * 0.405))
+            case .messages: fontSize = min(19, max(11, lineBox * 0.405))
             case .instagram:
                 // Chrome scales the 15 pt font and 19 pt line together. Ink
                 // height changes with the caret and the letters in the field.
-                var line = box.height
-                if continuing, let caret = snapshot.caretFrameAX,
-                   caret.midY - box.midY > caret.height / 4, line > 1.5 * caret.height {
-                    line = caret.height
-                }
-                fontSize = min(24, max(10, (line * 15 / 19 * 4).rounded() / 4))
+                fontSize = min(24, max(10, (lineBox * 15 / 19 * 4).rounded() / 4))
             case .discord:
-                // A 56 pt field holds a 16 pt line. When opening an existing
-                // wrapped draft, the bottom padding and final caret still give
-                // us the single-line height. Ignore small baseline offsets.
-                var lineBox = box.height
-                if continuing, let caret = snapshot.caretFrameAX,
-                   caret.midY - box.midY > caret.height / 4 {
-                    lineBox = 2 * (box.maxY - caret.midY)
-                }
                 fontSize = min(22, max(12, (lineBox * 16 / 56 * 2).rounded() / 2))
             default: break
             }
         }
-        if continuing, let reference, reference.app == app,
-           reference.scaleFactor == display.scaleFactor, !reference.maskRectLocal.isEmpty,
-           reference.fontSize.isFinite, (1...256).contains(reference.fontSize) {
-            // A wrapped draft may have a taller field. Only the current caret
-            // controls placement. No part of the previous mask is drawn.
-            color = reference.sampledBackgroundColor
-            fontSize = reference.fontSize
-            nativeColor = reference.ghostTextColor
+        if let placeholder {
+            color = placeholder.sampledBackgroundColor
+            nativeColor = placeholder.ghostTextColor
         } else if let image = composerPatchImage {
             let sx = CGFloat(image.width) / box.width
             let sy = CGFloat(image.height) / box.height
@@ -291,7 +297,7 @@ public struct PlaceholderMaskEngine: Sendable {
         if continuing, let caret = snapshot.caretFrameAX {
             mask = .zero
             let center = box.maxY - caret.midY
-            let height = min(box.height, max(caret.height, fontSize + 5))
+            let height = min(lineBox, max(caret.height, fontSize + 5))
             text.origin.y = max(0, min(box.height - height, center - height * 0.5))
             text.size.height = height
         } else if compact && app == .messages && text.width >= 2 {

@@ -8,14 +8,15 @@ final class PlaceholderMaskEngineTests: XCTestCase {
     private func compactPlan(_ app: SupportedChatApp, width: CGFloat = 400, height: CGFloat = 56,
                              scale: CGFloat = 2, focus: Bool = true, draft: String? = nil,
                              image: CGImage? = nil, tabHintEnabled: Bool = true,
-                             reference: GhostOverlayRenderPlan? = nil) throws -> GhostOverlayRenderPlan {
+                             reference: GhostOverlayRenderPlan? = nil, caretHeight: CGFloat = 15) throws -> GhostOverlayRenderPlan {
         let box = CGRect(x: 80, y: 450, width: width, height: height)
         let screen = DisplayDescriptor(id: 1, appKitFrame: CGRect(x: 0, y: 0, width: 1360, height: 900),
                                        scaleFactor: scale, isPrimary: true)
         let x = draft != nil ? 72 : (app == .messages ? 5 : 0)
         let s = FocusedComposerSnapshot(
             bundleIdentifier: "", appName: "", windowTitle: "", windowFrameAX: screen.appKitFrame,
-            inputFrameAX: box, caretFrameAX: CGRect(x: box.minX + CGFloat(x), y: box.midY - 7.5, width: 0, height: 15),
+            inputFrameAX: box, caretFrameAX: CGRect(x: box.minX + CGFloat(x), y: box.midY - caretHeight / 2,
+                                                   width: 0, height: caretHeight),
             axRole: app == .messages ? "AXTextField" : "AXTextArea", isSecureField: false,
             isEmpty: draft == nil, hasKeyboardFocus: focus, draft: draft)
         return try engine.buildRenderPlan(snapshot: s, app: app, displays: [screen],
@@ -168,9 +169,25 @@ final class PlaceholderMaskEngineTests: XCTestCase {
         XCTAssertTrue(wrapped.maskRectLocal.isEmpty)
         XCTAssertEqual(wrapped.textRectLocal.minX, 73)
         XCTAssertEqual(wrapped.baseline, 33.5)
+        let zoomed = try compactPlan(.discord, height: 78, draft: "zoomed", reference: first, caretHeight: 31)
+        XCTAssertEqual(zoomed.fontSize, try compactPlan(.discord, height: 78).fontSize)
+        XCTAssertGreaterThan(zoomed.fontSize, wrapped.fontSize)
         let plain = try compactPlan(.discord, height: 70, draft: "new appearance")
         for other in [try compactPlan(.messages, height: 31), try compactPlan(.discord, scale: 1), wrapped] {
             XCTAssertEqual(try compactPlan(.discord, height: 70, draft: "new appearance", reference: other), plain)
+        }
+    }
+
+    func testDiscordCenteredCaretKeepsFractionalZoomAcrossManyLines() throws {
+        for zoom: CGFloat in [0.90, 1.10, 1.25] {
+            let empty = try compactPlan(.discord, height: 56 * zoom)
+            for lines: CGFloat in [2, 5, 9] {
+                let height = (56 + (lines - 1) * 22) * zoom
+                let draft = try compactPlan(.discord, height: height, draft: "a long draft",
+                                            reference: empty, caretHeight: 22 * zoom)
+                XCTAssertEqual(draft.fontSize, empty.fontSize)
+                XCTAssertEqual(draft.textRectLocal.midY, height / 2, accuracy: 0.001)
+            }
         }
     }
 
@@ -192,6 +209,57 @@ final class PlaceholderMaskEngineTests: XCTestCase {
                 XCTAssertEqual(plan.textRectLocal.midY, box.maxY - caret.midY)
                 XCTAssertEqual(plan.textRectLocal.minX, 49)
                 XCTAssertTrue(plan.maskRectLocal.isEmpty)
+            }
+        }
+    }
+
+    func testChangingZoomDoesNotKeepThePreviousPlaceholderFont() throws {
+        for scale: CGFloat in [1, 2] {
+            for (app, from, to) in [(SupportedChatApp.discord, 56.0, 70.0), (.instagram, 19, 24),
+                                    (.messages, 31, 38)] {
+                for (original, resized) in [(from, to), (to, from)] {
+                    let reference = try compactPlan(app, height: original, scale: scale)
+                    let draft = try compactPlan(app, height: resized, scale: scale, draft: "maybe", reference: reference)
+                    let fresh = try compactPlan(app, height: resized, scale: scale, draft: "maybe")
+                    XCTAssertNotEqual(reference.fontSize, fresh.fontSize)
+                    XCTAssertEqual(draft.fontSize, fresh.fontSize, "\(app) at \(resized) pt")
+                    XCTAssertEqual(draft.baseline, fresh.baseline)
+                    XCTAssertTrue(draft.maskRectLocal.isEmpty)
+                }
+            }
+        }
+    }
+
+    func testWrappedDraftUsesTheFinalLineWithOrWithoutAnEarlierPlaceholder() throws {
+        for scale: CGFloat in [1, 2] {
+            let screen = DisplayDescriptor(id: 1, appKitFrame: CGRect(x: 0, y: 0, width: 1280, height: 1024),
+                                           scaleFactor: scale, isPrimary: true)
+            for (app, single, line, caretHeight) in [(SupportedChatApp.messages, 31.0, 22.0, 15.0),
+                                                     (.discord, 70, 27.5, 27.5), (.instagram, 19, 19, 17)] {
+                let empty = try compactPlan(app, height: single, scale: scale)
+                let previous = try compactPlan(app, height: single * 0.8, scale: scale)
+                let moved = try compactPlan(app, height: single, scale: scale == 1 ? 2 : 1)
+                for lines: CGFloat in [2, 4] {
+                    let height = single + (lines - 1) * line
+                    let box = CGRect(x: 80, y: 870 - height, width: 350, height: height)
+                    let caret = CGRect(x: box.minX + 50, y: box.maxY - (single + caretHeight) / 2,
+                                       width: 0, height: caretHeight)
+                    let field = FocusedComposerSnapshot(bundleIdentifier: "", appName: "", windowTitle: "",
+                        windowFrameAX: screen.appKitFrame, inputFrameAX: box, caretFrameAX: caret,
+                        axRole: app == .messages ? "AXTextField" : "AXTextArea",
+                        isSecureField: false, isEmpty: false, draft: "we could try")
+                    for reference in [nil, empty, previous, moved] {
+                        let plan = try engine.buildRenderPlan(snapshot: field, app: app,
+                            displays: [screen], reusingPlaceholder: reference)
+                        XCTAssertEqual(plan.fontSize, empty.fontSize, "\(app) at \(scale)×")
+                        XCTAssertEqual(plan.baseline, empty.baseline, "\(app) at \(scale)×")
+                        let rendered = try engine.renderOverlayImageDetailed(plan: plan, ghostText: " this")
+                        XCTAssertTrue(rendered.didDrawText)
+                        XCTAssertEqual(rendered.image.height, Int(ceil(height * scale)))
+                        XCTAssertTrue(plan.maskRectLocal.isEmpty)
+                        XCTAssertGreaterThanOrEqual(plan.textRectLocal.minX, 51)
+                    }
+                }
             }
         }
     }
