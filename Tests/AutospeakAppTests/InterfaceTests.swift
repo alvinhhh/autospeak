@@ -230,7 +230,15 @@ final class InterfaceTests: XCTestCase {
                 XCTAssertEqual(c.requestCount + c.localModelRequestCount, 0)
             }
         }
+        state.page = .privacy
+        var aliases = config
+        aliases.conversation.discordDisplayNames = ["Parker, Robin", "Sky 🌙", "The Stargazer at the Far End of the Blue Observatory on the Hill"]
+        c.config = aliases
+        try await render(window, "discord-nicknames-small", appearance: .darkAqua)
         window.setContentSize(SettingsView.size)
+        try await render(window, "discord-nicknames")
+        XCTAssertEqual(c.config, aliases)
+        c.config = config
         state.page = .models
         for provider in ReplyProvider.allCases where provider != .codex {
             var selected = config

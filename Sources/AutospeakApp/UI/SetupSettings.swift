@@ -171,7 +171,6 @@ struct PrivacySettings: View {
   @ObservedObject var c: AutospeakCoordinator
   @State private var hosts: String?
   @State private var exclusions: String?
-  @State private var discordNames: String?
 
   static func commaList(_ value: String) -> [String] {
     value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -210,6 +209,11 @@ struct PrivacySettings: View {
         SettingsHint("Enter exact host names, separated by commas.").padding(.vertical, 10)
       }
     }
+    if c.config.enabledApps.contains(.discord) {
+      SettingsCard("Discord nicknames") {
+        DiscordNicknameList(names: $c.config.conversation.discordDisplayNames)
+      }
+    }
     SettingsCard("Excluded titles and URLs") {
       SettingsHint("Separate keywords with commas. Some browsers don’t identify private windows.")
         .padding(.top, 12)
@@ -218,15 +222,100 @@ struct PrivacySettings: View {
       }, axis: .vertical)
       .lineLimit(2...6).textFieldStyle(.roundedBorder).accessibilityLabel("Excluded titles and URLs").padding(.vertical, 12)
     }
-    if c.config.enabledApps.contains(.discord) {
-      SettingsCard("Discord nicknames") {
-        TextField("Other display names", text: list($discordNames, current: c.config.conversation.discordDisplayNames) {
-          c.config.conversation.discordDisplayNames = $0
-        }, prompt: Text("Other display names"))
-        .textFieldStyle(.roundedBorder).accessibilityLabel("Other Discord display names").padding(.vertical, 12)
-        SettingsHint("Enter up to 20 names, separated by commas. Autospeak treats matches as your messages.")
-          .padding(.bottom, 12)
+  }
+}
+
+struct DiscordNicknameEntry {
+  static let maximumCount = 20
+  static let maximumLength = 80
+
+  enum Issue: Equatable {
+    case empty, surroundingWhitespace, controlCharacters, tooLong, duplicate, limitReached
+
+    var message: String {
+      switch self {
+      case .empty: "Enter a server nickname."
+      case .surroundingWhitespace: "Remove spaces at the start or end."
+      case .controlCharacters: "Use a nickname without line breaks or control characters."
+      case .tooLong: "Use 80 characters or fewer."
+      case .duplicate: "This nickname is already added."
+      case .limitReached: "Remove a nickname before adding another (20 maximum)."
       }
     }
+  }
+
+  var text = ""
+  private(set) var attemptedAdd = false
+
+  func issue(in names: [String]) -> Issue? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return .empty }
+    if text != trimmed { return .surroundingWhitespace }
+    if text.unicodeScalars.contains(where: { $0.properties.generalCategory == .control || CharacterSet.newlines.contains($0) }) {
+      return .controlCharacters
+    }
+    if text.count > Self.maximumLength { return .tooLong }
+    if names.contains(text) { return .duplicate }
+    if names.count >= Self.maximumCount { return .limitReached }
+    return nil
+  }
+
+  mutating func add(to names: inout [String]) -> Bool {
+    attemptedAdd = true
+    guard issue(in: names) == nil else { return false }
+    names.append(text)
+    text = ""
+    attemptedAdd = false
+    return true
+  }
+}
+
+struct DiscordNicknameList: View {
+  @Binding var names: [String]
+  @State private var entry = DiscordNicknameEntry()
+  @FocusState private var editing: Bool
+
+  private func add() {
+    var updated = names
+    if entry.add(to: &updated) { names = updated }
+    editing = true
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      SettingsHint("Add nicknames you use on servers. Autospeak treats these names as yours.")
+      HStack(spacing: 8) {
+        TextField("Server nickname", text: $entry.text)
+          .textFieldStyle(.roundedBorder)
+          .accessibilityLabel("Discord server nickname")
+          .focused($editing)
+          .onSubmit(add)
+        Button("Add", action: add).accessibilityLabel("Add Discord nickname")
+      }
+      if let issue = entry.issue(in: names), !entry.text.isEmpty || entry.attemptedAdd {
+        Text(issue.message).font(.callout).foregroundStyle(.red)
+          .fixedSize(horizontal: false, vertical: true)
+      } else if !entry.text.isEmpty {
+        SettingsHint("Press Return or click Add to save this nickname.")
+      } else if names.count >= DiscordNicknameEntry.maximumCount {
+        SettingsHint(DiscordNicknameEntry.Issue.limitReached.message)
+      }
+      ForEach(Array(names.enumerated()), id: \.offset) { index, name in
+        HStack(spacing: 8) {
+          Text(verbatim: name).frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+          Button {
+            guard names.indices.contains(index), names[index] == name else { return }
+            names.remove(at: index)
+          } label: {
+            Image(systemName: "minus.circle").frame(width: 22, height: 22)
+          }
+          .buttonStyle(.borderless)
+          .accessibilityLabel("Remove Discord nickname \(name)")
+          .help("Remove nickname")
+        }
+      }
+    }
+    .padding(.vertical, 12)
   }
 }

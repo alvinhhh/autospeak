@@ -91,7 +91,9 @@ Check the menu bar for **Paused** and the app list in **Apps & Privacy**. Click 
 
 ### Autospeak replies to your own Discord messages
 
-Add server nicknames under **Apps & Privacy → Discord nicknames → Other display names**. Names must match exactly. Autospeak can confuse two people with the same name.
+Under **Apps & Privacy → Discord nicknames**, enter the name you use on each server. Autospeak treats exact matches as your messages. It can confuse people with the same name.
+
+In v0.7.1, separate names with commas in **Other display names**. In builds with an **Add** button, enter one full name at a time, including any commas, and press Return.
 
 ### The local model won’t load
 
