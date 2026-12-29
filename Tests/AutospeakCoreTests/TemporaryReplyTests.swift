@@ -1347,6 +1347,217 @@ final class TemporaryReplyTests: XCTestCase {
         }
     }
 
+    @MainActor func testCLIRefreshReusesAnUnusedLocalAlternativeOnlyAfterAFreshRead() async throws {
+        for replacedPreview in [false, true] {
+            let chat = ActiveChat()
+            let c = chat.coordinator()
+            c.config.usesLocalModel = true
+            c.config.refreshWithCodex = true
+            await c.handleFocusUpdate(chat.current)
+            if replacedPreview {
+                let initial = await chat.start(c, force: true)
+                defer { chat.primary.finish() }
+                try await chat.waitFor { c.showingTemporaryReply && chat.primary.wait != nil }
+                chat.primary.finish()
+                await initial.value
+                XCTAssertEqual(c.activeGhostText, "primary")
+            } else {
+                await c.pollCaptureIfNeeded()
+                XCTAssertEqual(c.activeGhostText, "preview")
+            }
+            XCTAssertEqual(chat.local.calls, 1)
+            let old = try XCTUnwrap(c.activeDisplayedToken)
+            let primaryCalls = chat.primary.calls
+            let reads = chat.reads + chat.checks
+            chat.holdReadAt = reads + 1
+            chat.primary.held = true
+            let refresh = Task { await c.handleKeyEvent(.keyR(modifiers: .option)) }
+            defer {
+                chat.heldRead?.resume()
+                chat.heldRead = nil
+                chat.primary.finish()
+            }
+            try await chat.waitFor { chat.heldRead != nil }
+            let capture = try XCTUnwrap(chat.heldRead)
+            chat.heldRead = nil
+            XCTAssertTrue(c.currentDisplayedTokens.isEmpty)
+            XCTAssertEqual(chat.local.calls, 1)
+            XCTAssertEqual(chat.primary.calls, primaryCalls)
+            let duringCapture = await c.handleKeyEvent(.tab(modifiers: []), expectedToken: old)
+            XCTAssertEqual(duringCapture, .passThrough)
+            capture.resume()
+
+            try await chat.waitFor { chat.primary.wait != nil && c.showingTemporaryReply }
+            let alternative = try XCTUnwrap(c.activeDisplayedToken)
+            XCTAssertEqual(alternative.text, "preview 2")
+            XCTAssertNotEqual(alternative, old)
+            XCTAssertGreaterThan(chat.reads + chat.checks, reads)
+            XCTAssertEqual(chat.local.calls, 1)
+            XCTAssertEqual(chat.primary.calls, primaryCalls + 1)
+            XCTAssertEqual(c.keyAction(for: .tab(modifiers: [])),
+                           .consumeAndAcceptSuggestion(index: 0, text: "preview 2"))
+            let stale = await c.handleKeyEvent(.tab(modifiers: []), expectedToken: old)
+            XCTAssertEqual(stale, .passThrough)
+            XCTAssertEqual(c.activeDisplayedToken, alternative)
+
+            chat.primary.finish()
+            _ = await refresh.value
+            XCTAssertEqual(c.activeGhostText, replacedPreview ? "primary 2" : "primary")
+            XCTAssertFalse(c.showingTemporaryReply)
+            XCTAssertNotEqual(c.activeDisplayedToken, alternative)
+            let replaced = await c.handleKeyEvent(.tab(modifiers: []), expectedToken: alternative)
+            XCTAssertEqual(replaced, .passThrough)
+            XCTAssertEqual(chat.local.calls, 1)
+            XCTAssertEqual(chat.primary.calls, primaryCalls + 1)
+            XCTAssertTrue(chat.inserted.isEmpty)
+            XCTAssertFalse(c.isBusy)
+        }
+    }
+
+    @MainActor func testSecondRefreshDuringAReadKeepsTheSameUnseenChoice() async throws {
+        let chat = ActiveChat()
+        let c = chat.coordinator()
+        c.config.usesLocalModel = true
+        c.config.refreshWithCodex = true
+        await c.handleFocusUpdate(chat.current)
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "preview")
+        chat.holdReadAt = chat.reads + chat.checks + 1
+        chat.primary.held = true
+        defer { chat.heldRead?.resume(); chat.primary.finish() }
+        let first = Task { await c.handleKeyEvent(.keyR(modifiers: .option)) }
+        try await chat.waitFor { chat.heldRead != nil }
+        XCTAssertNil(c.activeDisplayedToken)
+        let second = Task { await c.handleKeyEvent(.keyR(modifiers: .option)) }
+        try await chat.waitFor { c.showingTemporaryReply && chat.primary.wait != nil }
+        let token = try XCTUnwrap(c.activeDisplayedToken)
+        XCTAssertEqual(token.text, "preview 2")
+        chat.heldRead?.resume()
+        chat.heldRead = nil
+        _ = await first.value
+        XCTAssertEqual(c.activeDisplayedToken, token)
+        chat.primary.finish()
+        _ = await second.value
+        XCTAssertEqual(c.activeGhostText, "primary")
+        XCTAssertEqual(chat.local.calls, 1)
+        XCTAssertEqual(chat.primary.calls, 1)
+    }
+
+    @MainActor func testRegeneratingLocalChoicesCannotMakeSeenAlternativesUnusedAgain() async throws {
+        let chat = ActiveChat()
+        let c = chat.coordinator()
+        c.config.usesLocalModel = true
+        c.config.refreshWithCodex = true
+        await c.handleFocusUpdate(chat.current)
+        await c.pollCaptureIfNeeded()
+        let next = try XCTUnwrap(c.displayedToken(forSuggestionAt: 1))
+        await c.handleKeyEvent(.tab(modifiers: .option), expectedToken: next)
+        XCTAssertEqual(c.activeGhostText, "preview 2")
+        for call in 1...2 {
+            let pending = await chat.start(c, force: true)
+            defer { chat.primary.finish() }
+            try await chat.waitFor { chat.primary.wait != nil && c.showingTemporaryReply }
+            XCTAssertEqual(chat.local.calls, 1 + call)
+            chat.primary.finish()
+            await pending.value
+            XCTAssertEqual(chat.primary.calls, call)
+        }
+    }
+
+    @MainActor func testCLIRefreshDoesNotReuseLocalAlternativesAcrossChangedInput() async throws {
+        for change in ["new ID", "edited", "draft", "focus", "expired", "memory pressure"] {
+            let chat = ActiveChat()
+            let c = chat.coordinator()
+            c.config.usesLocalModel = true
+            c.config.refreshWithCodex = true
+            await c.handleFocusUpdate(chat.current)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.local.calls, 1, change)
+            let old = try XCTUnwrap(c.activeDisplayedToken)
+            switch change {
+            case "new ID": chat.messages = [.init(chat.messages[0].text, author: .other, id: "2")]
+            case "edited": chat.messages = [.init("Which jazz album is worth hearing?", author: .other, id: "1")]
+            case "draft": chat.current = chat.typing("I think ")
+            case "expired": chat.clock.withLock { $0.addTimeInterval(31) }
+            case "memory pressure": c.releaseUnusedMemory()
+            default: chat.current = composerFixture(title: "Another chat")
+            }
+            let refresh = await chat.start(c, force: true)
+            defer { chat.primary.finish() }
+            try await chat.waitFor { chat.primary.wait != nil && c.showingTemporaryReply }
+            XCTAssertEqual(chat.local.calls, 2, change)
+            XCTAssertEqual(chat.primary.calls, 1, change)
+            let stale = await c.handleKeyEvent(.tab(modifiers: []), expectedToken: old)
+            XCTAssertEqual(stale, .passThrough, change)
+            chat.primary.finish()
+            await refresh.value
+            XCTAssertEqual(chat.local.calls, 2, change)
+            XCTAssertEqual(chat.primary.calls, 1, change)
+            XCTAssertTrue(chat.inserted.isEmpty, change)
+            XCTAssertFalse(c.isBusy, change)
+        }
+    }
+
+    @MainActor func testCLIRefreshDoesNotReuseDismissedOrAlreadyCycledLocalAlternatives() async throws {
+        for escape in [false, true] {
+            let chat = ActiveChat()
+            let c = chat.coordinator()
+            c.config.usesLocalModel = true
+            c.config.refreshWithCodex = true
+            await c.handleFocusUpdate(chat.current)
+            await c.pollCaptureIfNeeded()
+            if escape {
+                await c.handleKeyEvent(.escape)
+            } else {
+                let next = try XCTUnwrap(c.displayedToken(forSuggestionAt: 1))
+                await c.handleKeyEvent(.tab(modifiers: .option), expectedToken: next)
+                XCTAssertEqual(c.activeDisplayedToken, next)
+            }
+            XCTAssertEqual(chat.local.calls, 1)
+            let refresh = await chat.start(c, force: true)
+            defer { chat.primary.finish() }
+            try await chat.waitFor { chat.primary.wait != nil && c.showingTemporaryReply }
+            XCTAssertEqual(chat.local.calls, 2)
+            XCTAssertEqual(chat.primary.calls, 1)
+            chat.primary.finish()
+            await refresh.value
+            XCTAssertEqual(chat.local.calls, 2)
+            XCTAssertEqual(chat.primary.calls, 1)
+            XCTAssertFalse(c.isBusy)
+        }
+    }
+
+    @MainActor func testDetailsAndSteeringDoNotUseAnInlineLocalAlternative() async throws {
+        for steering in [false, true] {
+            let chat = ActiveChat()
+            let c = chat.coordinator()
+            c.config.usesLocalModel = true
+            c.config.refreshWithCodex = true
+            await c.handleFocusUpdate(chat.current)
+            await c.pollCaptureIfNeeded()
+            let local = try XCTUnwrap(c.activeDisplayedToken)
+            await c.handleKeyEvent(.tab(modifiers: []), expectedToken: local, isGhostTruncated: true)
+            XCTAssertTrue(c.isDetailsOpen)
+            chat.primary.held = true
+            let refresh = Task {
+                if steering { await c.submitSteeringPrompt("Make it shorter") }
+                else { await c.refreshDetails() }
+            }
+            defer { chat.primary.finish() }
+            try await chat.waitFor { chat.primary.wait != nil }
+            XCTAssertEqual(chat.local.calls, 1)
+            XCTAssertEqual(chat.primary.calls, 1)
+            XCTAssertFalse(c.showingTemporaryReply)
+            XCTAssertNil(c.activeGhostText)
+            chat.primary.finish()
+            await refresh.value
+            XCTAssertEqual(c.currentBundle?.suggestions.first?.text, "primary")
+            XCTAssertEqual(chat.local.calls, 1)
+            XCTAssertEqual(chat.primary.calls, 1)
+            XCTAssertFalse(c.isBusy)
+        }
+    }
+
     @MainActor func testRepeatedCLIRefreshRotatesOnlyOnTheSameInput() async throws {
         let chat = ActiveChat()
         let c = chat.coordinator(enabled: false)

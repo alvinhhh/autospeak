@@ -69,7 +69,9 @@ Autospeak saves the reply speed for each Codex model. If you use Codex only for 
 
 Fast and Ultrafast can use more of your plan allowance. If a saved speed is unavailable, choose a supported speed before clicking **Apply**.
 
-Turn on **Temporary local replies** for a local suggestion while the tool runs. The tool’s reply replaces it only if the chat and draft still match. Accepting the suggestion cancels a queued request. Requests already sent can still count toward your plan. Low Power Mode or high system temperature can disable previews.
+Turn on **Temporary local replies** for a suggestion while the tool runs. When **Option–R** uses a tool, Autospeak can show an unused local choice as soon as it rechecks the chat and draft. The tool still receives the refresh request. Its reply replaces the preview only if the chat and draft still match.
+
+Accepting a preview cancels a queued request. Requests already sent can still count toward your plan. Low Power Mode or high system temperature can disable previews.
 
 ## Troubleshooting
 

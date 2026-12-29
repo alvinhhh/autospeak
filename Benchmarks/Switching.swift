@@ -16,7 +16,7 @@ import Foundation
     ]
     let pages: [[ChatMessage]]
     var index = 0
-    var reads = 0, patches = 0, calls = 0, bytes = 0
+    var reads = 0, patches = 0, calls = 0, bytes = 0, insertions = 0
     var answered = false
     var revision = 0
     var expected: String { "reply \(index)-\(revision)" }
@@ -62,7 +62,10 @@ import Foundation
         if answered { rows.append(.init("my answer", author: .me, sentAt: Date(), id: "answer")) }
         return .init(transcript: "", page: .init(messages: rows), composerBackgroundPatch: image)
     }
-    func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool { false }
+    func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
+        insertions += 1
+        return false
+    }
     func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
         precondition(request.ocrTranscript.contains(samples[index].2))
         calls += 1
@@ -129,12 +132,14 @@ private struct Usage {
     let chat: Chat
     let gate: RejoinGate?
     let worker: LocalSuggestionBackend?
+    let choices: Int
     private(set) var calls = 0, bytes = 0, completions = 0
 
-    init(chat: Chat, gate: RejoinGate? = nil, worker: LocalSuggestionBackend? = nil) {
+    init(chat: Chat, gate: RejoinGate? = nil, worker: LocalSuggestionBackend? = nil, choices: Int = 1) {
         self.chat = chat
         self.gate = gate
         self.worker = worker
+        self.choices = choices
     }
 
     func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
@@ -160,7 +165,9 @@ private struct Usage {
         }
         try Task.checkCancellation()
         completions += 1
-        return .init(suggestions: [.init(text: text, tone: "casual")])
+        return .init(suggestions: (0..<choices).map {
+            .init(text: $0 == 0 ? text : "\(text) alternative \($0)", tone: "casual")
+        })
     }
 }
 
@@ -200,6 +207,7 @@ private struct Usage {
     @MainActor static func main() async throws {
         if CommandLine.arguments.contains("--rejoin") {
             try await rejoin()
+            try await cliRefresh()
             return
         }
         let local = CommandLine.arguments.contains("--local")
@@ -312,9 +320,6 @@ private struct Usage {
         var previewTimes: [Double] = [], rejoinTimes: [Double] = [], verifiedTimes: [Double] = [], finalTimes: [Double] = []
         let start = Usage()
         let startedAt = DispatchTime.now().uptimeNanoseconds
-        func milliseconds(since stamp: UInt64) -> Double {
-            Double(DispatchTime.now().uptimeNanoseconds - stamp) / 1e6
-        }
 
         for index in chat.samples.indices {
             chat.index = index
@@ -415,14 +420,6 @@ private struct Usage {
         let usage = app.flatMap(WorkerUsage.memory)
         if local && usage?.ri_proc_start_abstime != workerID { exit(2) }
         let workerCPU = usage.map(WorkerUsage.cpuMS) ?? 0
-        func percentile(_ values: [Double], _ percent: Int) -> Double {
-            guard !values.isEmpty else { return 0 }
-            let sorted = values.sorted()
-            if percent == 50 {
-                return (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
-            }
-            return sorted[(sorted.count * percent - 1) / 100]
-        }
         let passed = initialPreviews == chat.samples.count && attempts == chat.samples.count * rounds &&
             restored == attempts && missing == 0 && lostWhileHeld == 0 && finals == chat.samples.count &&
             mainCalls == chat.samples.count && previewCalls == mainCalls &&
@@ -457,5 +454,173 @@ private struct Usage {
         ]
         print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
         if CommandLine.arguments.contains("--check") && !passed { exit(1) }
+    }
+
+    @MainActor private static func cliRefresh() async throws {
+        let chat = Chat()
+        let rounds = 2
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.usesLocalModel = true
+        config.refreshWithCodex = true
+        config.temporaryLocalReplies = true
+        config.conversation.automaticSuggestions = true
+        config.conversation.instantSuggestions = false
+        config.conversation.continueWhileTyping = true
+        config.conversation.prepareRecentReplies = false
+        let local = CommandLine.arguments.contains("--local")
+        let app = local ? Bundle(path: CommandLine.arguments[1]) : nil
+        if local && app == nil { exit(2) }
+        let worker = app.map { LocalSuggestionBackend(config: config, application: $0) }
+        defer { worker?.unload() }
+        let workerStart = app.flatMap(WorkerUsage.memory)
+        var workerID: UInt64?
+        var workerRefreshCPU = 0.0
+        var initialPreviews = 0, attempts = 0, previews = 0, alternatives = 0, finals = 0, startedApps = 0
+        var warmCalls = 0, newCalls = 0, newRequests = 0, mainCalls = 0, previewCalls = 0, mainRequests = 0, localRequests = 0
+        var freshReads = 0, freshReadChecks = 0, heldChecks = 0, lostWhileHeld = 0, earlyFinals = 0
+        var staleChecks = 0, staleAccepted = 0, observationTimeouts = 0, gateTimeouts = 0, finalErrors = 0, errors = 0
+        var times: [Double] = []
+        let start = Usage()
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+
+        for index in chat.samples.indices {
+            chat.index = index
+            let snapshot = chat.snapshot()
+            let gate = RejoinGate()
+            let primary = RejoinBackend(chat: chat, gate: gate)
+            let preview = RejoinBackend(chat: chat, worker: worker, choices: rounds + 1)
+            let c = AutospeakCoordinator(config: config, backend: primary, localBackend: preview,
+                                         capturer: chat, inserter: chat)
+            c.focusRevalidator = { snapshot }
+            var operations: [Task<Void, Never>] = []
+            var stale: [DisplayedSuggestionToken] = []
+            var displayed: Set<String> = []
+            func wait(_ ready: @escaping @MainActor () -> Bool) async -> Bool {
+                let result = await RejoinObservation(ready: ready).wait(on: c)
+                if !result { observationTimeouts += 1 }
+                return result
+            }
+            await c.handleFocusUpdate(snapshot)
+            let warm = Task { @MainActor in await c.pollCaptureIfNeeded() }
+            let warmed = await wait({ preview.calls > 0 && !c.isBusy })
+            if !warmed { c.clearMemory(); warm.cancel() }
+            await warm.value
+            let calls = preview.calls, requests = c.localModelRequestCount
+            warmCalls += calls
+            let repeatStart = app.flatMap(WorkerUsage.memory)
+            if local {
+                guard let usage = repeatStart, workerID == nil || workerID == usage.ri_proc_start_abstime else { exit(2) }
+                workerID = usage.ri_proc_start_abstime
+            }
+            if let token = c.activeDisplayedToken, c.activeGhostText == token.text, token.focusToken == snapshot.focusToken {
+                initialPreviews += 1
+                displayed.insert(token.text)
+                stale += c.currentDisplayedTokens
+                startedApps += 1
+                for _ in 0..<rounds {
+                    let previous = c.activeDisplayedToken
+                    let reads = chat.reads, mains = primary.calls
+                    let stamp = DispatchTime.now().uptimeNanoseconds
+                    operations.append(Task { @MainActor in
+                        _ = await c.handleKeyEvent(.keyR(modifiers: .option))
+                    })
+                    attempts += 1
+                    let ready = await wait({
+                        primary.calls > mains && chat.reads > reads && c.showingTemporaryReply && c.isGenerating &&
+                        c.activeGhostText != nil && c.activeDisplayedToken != nil && c.activeDisplayedToken != previous
+                    })
+                    freshReads += chat.reads - reads
+                    if chat.reads > reads { freshReadChecks += 1 }
+                    guard ready, let token = c.activeDisplayedToken else { break }
+                    previews += 1
+                    times.append(milliseconds(since: stamp))
+                    displayed.insert(token.text)
+                    stale += c.currentDisplayedTokens
+                    await c.checkIncomingWhileGenerating()
+                    heldChecks += 1
+                    if c.activeDisplayedToken != token || c.activeGhostText != token.text ||
+                        token.focusToken != snapshot.focusToken || !c.showingTemporaryReply || primary.completions != 0 {
+                        lostWhileHeld += 1
+                    }
+                }
+            }
+            newCalls += preview.calls - calls
+            newRequests += c.localModelRequestCount - requests
+            alternatives += max(0, displayed.count - 1)
+            if let repeatStart {
+                guard let end = app.flatMap(WorkerUsage.memory), end.ri_proc_start_abstime == workerID else { exit(2) }
+                workerRefreshCPU += WorkerUsage.cpuMS(end) - WorkerUsage.cpuMS(repeatStart)
+            }
+            earlyFinals += primary.completions
+            gate.release()
+            if !operations.isEmpty {
+                let expected = chat.expected
+                if await wait({ c.activeGhostText == expected && !c.showingTemporaryReply && !c.isGenerating &&
+                    c.activeDisplayedToken?.text == expected && c.activeDisplayedToken?.focusToken == snapshot.focusToken }) {
+                    finals += 1
+                }
+                for token in stale {
+                    staleChecks += 1
+                    let stillDisplayed = c.currentDisplayedTokens.contains(token)
+                    let accepted = await c.acceptDisplayedSuggestion(token)
+                    if stillDisplayed || accepted { staleAccepted += 1 }
+                }
+                if c.activeGhostText != expected || primary.completions != 1 { finalErrors += 1 }
+            }
+            if c.lastErrorMessage != nil { errors += 1 }
+            c.clearMemory()
+            for operation in operations { operation.cancel() }
+            for operation in operations { await operation.value }
+            mainCalls += primary.calls
+            previewCalls += preview.calls
+            mainRequests += c.requestCount
+            localRequests += c.localModelRequestCount
+            gateTimeouts += gate.timeouts
+        }
+        let end = Usage()
+        let usage = app.flatMap(WorkerUsage.memory)
+        if local && usage?.ri_proc_start_abstime != workerID { exit(2) }
+        let baselineCPU = workerStart?.ri_proc_start_abstime == usage?.ri_proc_start_abstime
+            ? workerStart.map(WorkerUsage.cpuMS) ?? 0 : 0
+        let workerCPU = (usage.map(WorkerUsage.cpuMS) ?? 0) - baselineCPU
+        let passed = freshReadChecks == attempts && heldChecks == previews && lostWhileHeld == 0 && earlyFinals == 0 &&
+            finals == startedApps && finalErrors == 0 && staleAccepted == 0 && chat.insertions == 0 && gateTimeouts == 0 &&
+            mainCalls == attempts && mainRequests == mainCalls && localRequests == previewCalls &&
+            (local || (initialPreviews == chat.samples.count && attempts == chat.samples.count * rounds &&
+                previews == attempts && alternatives == attempts && warmCalls == chat.samples.count &&
+                newCalls == 0 && newRequests == 0 && observationTimeouts == 0 && errors == 0))
+        let stats: [String: Any] = [
+            "scenario": local ? "cli-refresh/local" : "cli-refresh/replay", "apps": chat.samples.count, "roundsPerApp": rounds,
+            "initialPreviews": initialPreviews, "attempts": attempts, "tokenizedPreviews": previews,
+            "missingPreviews": attempts - previews, "displayedAlternatives": alternatives,
+            "warmLocalCalls": warmCalls, "newLocalCalls": newCalls, "newLocalModelRequests": newRequests,
+            "mainModelRequests": mainRequests, "localModelRequests": localRequests,
+            "simulatedMainCalls": mainCalls, "simulatedPreviewCalls": local ? 0 : previewCalls,
+            "helperCalls": local ? previewCalls : 0, "freshReads": freshReads, "freshReadChecks": freshReadChecks,
+            "heldChecks": heldChecks, "lostWhileHeld": lostWhileHeld, "earlyFinals": earlyFinals,
+            "finalCount": finals, "missingFinal": startedApps - finals,
+            "staleTokenChecks": staleChecks, "staleTokenAccepts": staleAccepted, "insertions": chat.insertions,
+            "ms50": percentile(times, 50), "ms95": percentile(times, 95),
+            "elapsedMS": milliseconds(since: startedAt), "cpuMS": end.cpu - start.cpu,
+            "workerCPUms": workerCPU, "workerRefreshCPUms": workerRefreshCPU, "totalCPUms": end.cpu - start.cpu + workerCPU,
+            "wakeups": end.wakeups - start.wakeups, "workerFootprintBytes": usage?.ri_phys_footprint ?? 0,
+            "footprintBytes": end.footprint, "logicalWrites": end.writes - start.writes,
+            "reads": chat.reads, "captures": chat.patches, "networkRequests": 0,
+            "gateTimeouts": gateTimeouts, "observationTimeouts": observationTimeouts,
+            "finalErrors": finalErrors, "errors": errors, "passed": passed
+        ]
+        print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+        if CommandLine.arguments.contains("--check") && !passed { exit(1) }
+    }
+
+    private static func milliseconds(since stamp: UInt64) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - stamp) / 1e6
+    }
+
+    private static func percentile(_ values: [Double], _ percent: Int) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        if percent == 50 { return (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2 }
+        return sorted[(sorted.count * percent - 1) / 100]
     }
 }

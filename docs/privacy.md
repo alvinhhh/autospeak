@@ -31,6 +31,8 @@ Autospeak excludes messages it identifies as yours from the reply transcript. **
 
 While you’re in an app, Autospeak can reuse up to eight replies for five minutes if the conversation still matches. Draft completions expire after 30 seconds and apply only to the same message field. Switching apps clears this cache, active history, draft text, style information, and screen captures.
 
+With **Temporary local replies** on, Autospeak can reuse an unseen local choice for up to 30 seconds when you press **Option–R** in the same field. It checks the messages and draft again. Editing the draft or dismissing the reply clears those choices.
+
 **Prepare replies in the background** is off by default. When enabled, a request can finish after you leave. The local model can also start a reply using messages already read. Autospeak doesn’t start a new command-line request or inspect an inactive chat in the background.
 
 Autospeak keeps prepared replies and message fingerprints for up to eight unanswered chats. They expire after five minutes or when the history window closes, whichever comes first. Autospeak checks the conversation again before showing a reply. A pending request may keep its input until it finishes or is cancelled.

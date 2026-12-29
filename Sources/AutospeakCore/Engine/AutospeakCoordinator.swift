@@ -21,7 +21,10 @@ import Foundation
     @Published public private(set) var selectedSuggestionIndex = 0
     @Published public private(set) var isGhostVisible = false
     @Published public private(set) var isDetailsOpen = false {
-        didSet { if oldValue != isDetailsOpen { detailsRevision &+= 1 } }
+        didSet {
+            if oldValue != isDetailsOpen { detailsRevision &+= 1 }
+            if isDetailsOpen { localAlternatives = nil }
+        }
     }
     @Published public private(set) var isCapturing = false
     @Published public private(set) var isGenerating = false
@@ -247,6 +250,54 @@ import Foundation
         let revision: String
         let input: String
     }
+
+    /// Unseen on-device endings for the visible field only. A manual CLI
+    /// refresh always reads the page again, even when it can skip inference.
+    private struct LocalAlternatives {
+        let key: CacheKey
+        let focus: UUID
+        let page: ConversationHistory.CheckedPage
+        let expires: Date
+        var choices: [ReplySuggestion] = []
+        var refresh: LocalReply.Refresh?
+        private(set) var seen = Set<Int>()
+
+        mutating func exclude(_ shown: ReplySuggestion) {
+            // Stop caching rather than recycling a choice on a long burst.
+            guard seen.count < 32 else { choices = []; return }
+            seen.insert(ReplyFilter.identity(shown.text).hashValue)
+            choices.removeAll { seen.contains(ReplyFilter.identity($0.text).hashValue) }
+        }
+
+        mutating func replace(with replies: [ReplySuggestion]) {
+            guard seen.count < 32 else { choices = []; return }
+            choices = replies.prefix(3).filter { !seen.contains(ReplyFilter.identity($0.text).hashValue) }
+        }
+    }
+    private var localAlternatives: LocalAlternatives?
+
+    private func rememberAlternatives(_ choices: [ReplySuggestion], for snapshot: FocusedComposerSnapshot,
+                                      fingerprint: String) {
+        guard !choices.isEmpty, config.temporaryLocalReplies, !config.refreshesOnDevice,
+              !isDetailsOpen, let page = history.checkedPage, let end = history.validThrough,
+              !waitingForIncoming(snapshot) else { localAlternatives = nil; return }
+        let remaining = end.timeIntervalSince(wallClock())
+        guard remaining > 0 else { localAlternatives = nil; return }
+        let key = bundleCacheKey(for: snapshot, transcriptFingerprint: fingerprint)
+        let now = clock()
+        if localAlternatives?.key != key || localAlternatives?.focus != snapshot.focusToken ||
+            localAlternatives?.page != page || (localAlternatives?.expires ?? .distantPast) <= now {
+            localAlternatives = .init(key: key, focus: snapshot.focusToken, page: page,
+                                      expires: now.addingTimeInterval(min(30, remaining)))
+        }
+        localAlternatives?.replace(with: choices)
+    }
+
+    private func markDisplayed(_ choice: ReplySuggestion?) {
+        guard let choice, localAlternatives != nil else { return }
+        localAlternatives?.exclude(choice)
+    }
+
     private struct Cached {
         let bundle: SuggestionBundle
         let expires: Date
@@ -285,7 +336,8 @@ import Foundation
 
     // A key event can dismiss the ghost before the editor reports its new
     // value. A second reset must not publish every already-cleared field again.
-    private func revokeCurrentBundle() {
+    private func revokeCurrentBundle(keepingRefresh: Bool = false) {
+        if !keepingRefresh { localAlternatives = nil }
         showingTemporaryReply = false
         if currentBundle != nil { currentBundle = nil }
         if bundleGenerationID != 0 { bundleGenerationID = 0 }
@@ -349,6 +401,7 @@ import Foundation
     /// A private or excluded window may appear between the old app's
     /// deactivation and the first focus notification from the next app.
     public func discardPreparedReplies() {
+        localAlternatives = nil
         interruptedReply = nil
         incomingTail = nil
         prepared.clear()
@@ -357,6 +410,7 @@ import Foundation
     /// Release optional caches under memory pressure. Do not invalidate a
     /// visible reply, an active draft, the current history or a foreground job.
     public func releaseUnusedMemory() {
+        localAlternatives = nil
         interruptedReply = nil
         prepared.trim()
         cachedBundles.removeAll()
@@ -843,6 +897,9 @@ import Foundation
         let now = clock()
         let result = history.read(capture, identity: chat, now: wallClock(), settings: config.conversation,
                                   previouslyChecked: checked)
+        if let localAlternatives, localAlternatives.page != history.checkedPage || localAlternatives.expires <= now {
+            self.localAlternatives = nil
+        }
         observeAnswer(on: capture.page, chat: chat, focus: snapshot.focusToken, now: now)
         if result.summary != contextSummary { contextSummary = result.summary }
         if personalMessageCount != history.voice.sampleCount { personalMessageCount = history.voice.sampleCount }
@@ -886,6 +943,7 @@ import Foundation
             localSuggestionCount += 1
         }
         if lastErrorMessage != nil { lastErrorMessage = nil }
+        markDisplayed(bundle.suggestions.first)
         currentBundle = bundle
         bundleGenerationID = currentGenerationID
         bundleTranscriptFingerprint = hash
@@ -902,13 +960,18 @@ import Foundation
             clearMemory()
             return
         }
-        let refresh = force && requireInlineTarget
-            ? LocalReply.Refresh(fingerprint: bundleTranscriptFingerprint, bundle: currentBundle,
-                                 index: selectedSuggestionIndex, draft: snapshot.draft) : nil
+        var refresh: LocalReply.Refresh?
         if force {
             interruptedReply = nil
             prepared.cancelPending()
             if requireInlineTarget {
+                // A second refresh can cancel the first before its page read
+                // returns. Keep the original selection and exclusions until
+                // a fresh read verifies them or the field is dismissed.
+                refresh = LocalReply.Refresh(fingerprint: bundleTranscriptFingerprint, bundle: currentBundle,
+                                             index: selectedSuggestionIndex, draft: snapshot.draft)
+                    ?? localAlternatives?.refresh
+                localAlternatives?.refresh = refresh
                 // Revoke before the read. Even a capture failure must not
                 // let a rejected reply reappear as a cached draft ending.
                 let chat = conversationID(for: snapshot)
@@ -918,7 +981,7 @@ import Foundation
             dismissedFingerprint = nil
             invalidate()
             if mode != .steerOrAsk {
-                revokeCurrentBundle()
+                revokeCurrentBundle(keepingRefresh: requireInlineTarget)
             } else {
                 isGhostVisible = false
             }
@@ -1166,6 +1229,14 @@ import Foundation
                 if resumed != nil, let ticket, !isDetailsOpen, !waitingForIncoming(snapshot),
                    let preview = prepared.takePreview(for: ticket) {
                     showTemporaryReply(preview, fingerprint: normalizedFingerprint, generation: generation)
+                } else if force, let alternatives = localAlternatives, !alternatives.choices.isEmpty,
+                          alternatives.focus == snapshot.focusToken,
+                          alternatives.key == cacheKey, alternatives.page == history.checkedPage,
+                          alternatives.expires > now, let end = history.validThrough, end > wallClock(),
+                          latestComposerPatch != nil, !isDetailsOpen, !waitingForIncoming(snapshot) {
+                    // Forced reads checked the exact editor and page above.
+                    // Keep the original expiry and issue fresh display tokens.
+                    showTemporaryReply(alternatives.choices, fingerprint: normalizedFingerprint, generation: generation)
                 } else {
                     startLocalPreview(request, snapshot: snapshot, fingerprint: normalizedFingerprint, refresh: refresh)
                 }
@@ -1304,6 +1375,9 @@ import Foundation
             showingTemporaryReply = false
             if mode == .ambientGhost {
                 failedRefresh = nil
+                if onDevice {
+                    rememberAlternatives(bundle.suggestions, for: snapshot, fingerprint: normalizedFingerprint)
+                }
                 // Keep one owner and one expiry, including when the original
                 // request finished without ever leaving the foreground.
                 if let ticket {
@@ -1510,11 +1584,13 @@ import Foundation
                 return
             }
             self.previewTask = nil
+            self.rememberAlternatives(bundle.suggestions, for: field, fingerprint: hash)
             self.showTemporaryReply(bundle.suggestions, fingerprint: hash, generation: generation)
         }
     }
 
     private func showTemporaryReply(_ choices: [ReplySuggestion], fingerprint: String, generation: UInt64) {
+        markDisplayed(choices.first)
         currentBundle = SuggestionBundle(suggestions: choices)
         bundleTranscriptFingerprint = fingerprint
         bundleGenerationID = generation
@@ -1819,6 +1895,9 @@ import Foundation
             if let expectedToken, displayedToken(forSuggestionAt: index) != expectedToken { return .passThrough }
             keepTemporaryReply()
             selectedSuggestionIndex = index
+            if let choices = currentBundle?.suggestions, choices.indices.contains(index) {
+                markDisplayed(choices[index])
+            }
             updateStatus()
         case .consumeAndToggleDetails:
             if isDetailsOpen {
