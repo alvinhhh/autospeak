@@ -84,7 +84,7 @@ import Carbon
       NSWorkspace.shared.notificationCenter.addObserver(
         self, selector: #selector(workspaceChanged(_:)), name: name, object: nil)
     }
-    refresh()
+    scheduleRefresh()
   }
 
   // A switch can report the incoming app first and the outgoing Electron app

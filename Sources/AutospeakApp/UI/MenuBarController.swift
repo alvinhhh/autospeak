@@ -44,6 +44,13 @@ struct MenuTickSchedule {
   private(set) var deadline: Date?
   private var heartbeat: Date?
 
+  static func needsPermissionPolling(
+    permissionsMissing: Bool, enabled: Bool,
+    windows: @autoclosure () -> [(isVisible: Bool, isMiniaturized: Bool)]
+  ) -> Bool {
+    permissionsMissing && (enabled || windows().contains { $0.isVisible && !$0.isMiniaturized })
+  }
+
   /// Retain the heartbeat until a tick consumes it. Poll deadlines can move in either direction.
   mutating func update(now: Date, heartbeatInterval: TimeInterval?, nextPoll: Date?) -> Bool {
     let previous = deadline
@@ -403,7 +410,12 @@ struct MenuTickSchedule {
 
   private func scheduleTick() {
     let now = Date()
-    let waitingOnPermission = permissionState.contains(false) && (guide != nil || settings != nil || c.config.isEnabled)
+    let waitingOnPermission = MenuTickSchedule.needsPermissionPolling(
+      permissionsMissing: permissionState.contains(false), enabled: c.config.isEnabled,
+      windows: [setupWindow, settings].compactMap { window in
+        guard let window else { return nil }
+        return (isVisible: window.isVisible, isMiniaturized: window.isMiniaturized)
+      })
     let active = suspendedUntil.isEmpty && (waitingOnPermission || (tracking && latest != nil))
     let canPoll = latest?.canSuggestInline == true && (!c.isBusy || c.showingTemporaryReply && !c.isCheckingPage) && !c.isDetailsOpen &&
       c.needsInlineCheck
@@ -781,10 +793,10 @@ struct MenuTickSchedule {
       let window = SetupWindow.make(guide)
       window.delegate = self
       setupWindow = window
-      tick()
     }
     NSApp.activate()
     setupWindow?.makeKeyAndOrderFront(nil)
+    tick()
   }
 
   private func relaunch(_ app: URL) async -> Bool {
@@ -821,9 +833,21 @@ struct MenuTickSchedule {
       settings = SettingsWindow.make(c, session: session)
       settings?.delegate = self
     }
-    tick()
     NSApp.activate()
     settings?.makeKeyAndOrderFront(nil)
+    tick()
+  }
+
+  func windowDidMiniaturize(_ notification: Notification) {
+    guard let window = notification.object as? NSWindow,
+          window === setupWindow || window === settings else { return }
+    scheduleTick()
+  }
+
+  func windowDidDeminiaturize(_ notification: Notification) {
+    guard let window = notification.object as? NSWindow,
+          window === setupWindow || window === settings else { return }
+    tick()
   }
 
   func windowShouldClose(_ sender: NSWindow) -> Bool {
