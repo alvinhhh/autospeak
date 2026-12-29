@@ -73,7 +73,9 @@ Turn on **Temporary local replies** for a local suggestion while the tool runs. 
 
 ### Setup still asks for permission
 
-Open Autospeak from **Applications**. Choose **Open System Settings** in setup and turn on **Autospeak**. For screen access, use the top list in **Screen & System Audio Recording**. For typing, open **Device Control and Data Access** (called **Accessibility** on older versions of macOS). If Autospeak is missing, drag it from Applications into the list or select it with **+**.
+Open Autospeak from **Applications**. Choose **Open System Settings** in setup and turn on **Autospeak**. For screen access, use the top list in **Screen & System Audio Recording**. For typing, open **Device Control and Data Access** (called **Accessibility** on older versions of macOS).
+
+If Autospeak is missing, drag the app icon along the arrow into the list. If the arrow disappears, choose **Open System Settings** again or use **+** to select Autospeak in Applications.
 
 If the switch is already on, click **Check Again**, then **Quit & Reopen**. If setup still stops at the same step, macOS may have an entry for an older build with a different signature.
 

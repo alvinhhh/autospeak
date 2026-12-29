@@ -413,6 +413,302 @@ import XCTest
     return CGRect(x: x, y: 0, width: 1512, height: 945)
   }
 
+  @MainActor private final class DragTarget {
+    var time = ContinuousClock.now
+    var target: PermissionDragGuide.Target?
+    var lookups = 0
+    var waiting = true
+    var windows: [NSDictionary] = []
+
+    func locate(_ permission: MacPermission) -> PermissionDragGuide.Target? {
+      lookups += 1
+      return target
+    }
+  }
+
+  func testIdentifiedPaneKeepsGuideOpenAndLossExpiresFromItsLastObservation() throws {
+    _ = NSApplication.shared
+    let display = offscreenDisplay()
+    let layout = try XCTUnwrap(PermissionPlacement(
+      settings: CGRect(x: display.minX + 320, y: 100, width: 740, height: 730), visible: display))
+    let state = DragTarget()
+    let start = state.time
+    state.target = .init(placement: layout, identified: true)
+    let guide = PermissionDragGuide(now: { state.time }, target: state.locate)
+    defer { guide.dismiss() }
+    var scheduled: Timer?
+    guide.show(.screen, app: url, schedule: { scheduled = $0 }) { true }
+    let timer = try XCTUnwrap(scheduled)
+    // Delayed callbacks while the pane is still present must not expire it.
+    for seconds in [0, 31, 60, 89, 118] {
+      state.time = start + .seconds(seconds)
+      timer.fire()
+      XCTAssertTrue(timer.isValid)
+      try assertNativePanels(guide, at: layout)
+    }
+    state.target = nil
+    state.time = start + .seconds(147)
+    timer.fire()
+    XCTAssertTrue(timer.isValid)
+    XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
+    state.target = .init(placement: layout, identified: true)
+    timer.fire()
+    try assertNativePanels(guide, at: layout)
+    state.target = nil
+    state.time = start + .seconds(176)
+    timer.fire()
+    XCTAssertTrue(timer.isValid)
+    XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
+    state.time = start + .seconds(177)
+    timer.fire()
+    XCTAssertFalse(timer.isValid)
+    XCTAssertNil(guide.tile.contentView)
+    XCTAssertNil(guide.arrow.contentView)
+    let lookups = state.lookups
+    state.target = .init(placement: layout, identified: true)
+    timer.fire()
+    XCTAssertEqual(state.lookups, lookups)
+    XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
+  }
+
+  func testAcquisitionStopsAfterThirtySecondsWithoutATarget() throws {
+    _ = NSApplication.shared
+    let state = DragTarget()
+    let start = state.time
+    let guide = PermissionDragGuide(now: { state.time }, target: state.locate)
+    defer { guide.dismiss() }
+    var scheduled: Timer?
+    guide.show(.screen, app: url, schedule: { scheduled = $0 }) { true }
+    let timer = try XCTUnwrap(scheduled)
+    state.time = start + .seconds(29)
+    timer.fire()
+    XCTAssertTrue(timer.isValid)
+    let lookups = state.lookups
+    state.time = start + .seconds(30)
+    timer.fire()
+    XCTAssertFalse(timer.isValid)
+    XCTAssertEqual(state.lookups, lookups)
+    XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
+    XCTAssertNil(guide.tile.contentView)
+    XCTAssertNil(guide.arrow.contentView)
+  }
+
+  func testPreGrantTitlelessWindowIsBoundedAndAnExplicitRequestCanRetry() throws {
+    _ = NSApplication.shared
+    let display = offscreenDisplay()
+    let bounds = CGRect(x: display.minX + 320, y: 85, width: 740, height: 730)
+    for title in [nil, "  \n "] as [String?] {
+      let state = DragTarget()
+      let start = state.time
+      let pane = try XCTUnwrap(PermissionPlacement.settingsWindow(in: [window(bounds, title: title)],
+        pid: 45, primaryTop: 900, permission: .screen))
+      XCTAssertFalse(pane.identified)
+      let layout = try XCTUnwrap(PermissionPlacement(settings: pane.frame, visible: display))
+      state.target = .init(placement: layout, identified: pane.identified)
+      let guide = PermissionDragGuide(now: { state.time }, target: state.locate)
+      defer { guide.dismiss() }
+      var scheduled: Timer?
+      guide.show(.screen, app: url, schedule: { scheduled = $0 }) { true }
+      let timer = try XCTUnwrap(scheduled)
+      for seconds in [0, 15, 29] {
+        state.time = start + .seconds(seconds)
+        timer.fire()
+        try assertNativePanels(guide, at: layout)
+      }
+      state.time = start + .seconds(30)
+      timer.fire()
+      XCTAssertFalse(timer.isValid)
+      XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
+      XCTAssertNil(guide.tile.contentView)
+      XCTAssertNil(guide.arrow.contentView)
+
+      guide.show(.screen, app: url, schedule: { scheduled = $0 }) { true }
+      let retry = try XCTUnwrap(scheduled)
+      retry.fire()
+      XCTAssertTrue(retry.isValid)
+      try assertNativePanels(guide, at: layout)
+    }
+  }
+
+  func testTitlelessWindowCannotRenewAnIdentifiedPaneOrOutliveTheRequestGrace() throws {
+    _ = NSApplication.shared
+    let display = offscreenDisplay()
+    let bounds = CGRect(x: display.minX + 320, y: 85, width: 740, height: 730)
+    let state = DragTarget()
+    let start = state.time
+    state.windows = [window(bounds)]
+    let guide = PermissionDragGuide(now: { state.time }, target: { permission in
+      PermissionPlacement.settingsWindow(in: state.windows, pid: 45, primaryTop: 900, permission: permission)
+        .flatMap { pane in
+          PermissionPlacement(settings: pane.frame, visible: display).map {
+            .init(placement: $0, identified: pane.identified)
+          }
+        }
+    })
+    defer { guide.dismiss() }
+    var scheduled: Timer?
+    guide.show(.screen, app: url, schedule: { scheduled = $0 }) { true }
+    let timer = try XCTUnwrap(scheduled)
+    timer.fire()
+    state.time = start + .seconds(20)
+    state.windows = [window(bounds, title: MacPermission.screen.name)]
+    timer.fire()
+    XCTAssertTrue(guide.tile.isVisible && guide.arrow.isVisible)
+    for seconds in [29, 30, 49, 50] {
+      state.time = start + .seconds(seconds)
+      state.windows = [window(bounds)]
+      timer.fire()
+      XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
+      XCTAssertEqual(timer.isValid, seconds < 50)
+    }
+  }
+
+  func testNativeDragHidesAChangedOrMissingTargetAndRestoresTheLatestLayoutOnEnd() throws {
+    _ = NSApplication.shared
+    let display = offscreenDisplay()
+    let settings = CGRect(x: display.minX + 320, y: 100, width: 740, height: 730)
+    let original = try XCTUnwrap(PermissionPlacement(settings: settings, visible: display))
+    let moved = try XCTUnwrap(PermissionPlacement(settings: settings.offsetBy(dx: 90, dy: 40), visible: display))
+    let state = DragTarget()
+    state.target = .init(placement: original, identified: true)
+    let guide = PermissionDragGuide(now: { state.time }, target: state.locate)
+    defer { guide.dismiss() }
+    var scheduled: Timer?
+    guide.show(.screen, app: url, schedule: { scheduled = $0 }) { true }
+    let timer = try XCTUnwrap(scheduled)
+    timer.fire()
+    let source = try XCTUnwrap(guide.tile.contentView)
+    let tile = try XCTUnwrap(source.subviews.first as? NSHostingView<DragTile>).rootView
+    tile.dragging(true)
+    let arrow = try XCTUnwrap(guide.arrow.contentView)
+    for target in [nil, moved, original, moved] as [PermissionPlacement?] {
+      state.target = target.map { .init(placement: $0, identified: true) }
+      timer.fire()
+      XCTAssertTrue(timer.isValid)
+      XCTAssertTrue(guide.tile.isVisible)
+      XCTAssertTrue(guide.tile.contentView === source)
+      XCTAssertEqual(guide.tile.frame, original.tile)
+      XCTAssertEqual(guide.arrow.isVisible, target == original)
+      XCTAssertTrue(guide.arrow.contentView === arrow)
+    }
+    tile.dragging(false)
+    try assertNativePanels(guide, at: moved)
+    XCTAssertTrue(guide.tile.contentView === source)
+    let idleArrow = try XCTUnwrap(guide.arrow.contentView?.subviews.first as? NSHostingView<DragArrow>)
+    XCTAssertFalse(idleArrow.rootView.dragging)
+
+    tile.dragging(true)
+    state.target = nil
+    timer.fire()
+    XCTAssertTrue(guide.tile.contentView === source)
+    XCTAssertFalse(guide.arrow.isVisible)
+    tile.dragging(false)
+    XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
+    XCTAssertNil(guide.tile.contentView)
+    XCTAssertNil(guide.arrow.contentView)
+    state.target = .init(placement: original, identified: true)
+    timer.fire()
+    try assertNativePanels(guide, at: original)
+    tile.dragging(true)
+    tile.close()
+    try assertNativePanels(guide, at: original)
+  }
+
+  func testLostTargetStopsPollingDuringNativeDragAndRetainsSourceUntilDragEnds() throws {
+    _ = NSApplication.shared
+    let display = offscreenDisplay()
+    let layout = try XCTUnwrap(PermissionPlacement(
+      settings: CGRect(x: display.minX + 320, y: 100, width: 740, height: 730), visible: display))
+    let state = DragTarget()
+    let start = state.time
+    state.target = .init(placement: layout, identified: true)
+    let guide = PermissionDragGuide(now: { state.time }, target: state.locate)
+    defer { guide.dismiss() }
+    var scheduled: Timer?
+    guide.show(.screen, app: url, schedule: { scheduled = $0 }) { true }
+    let timer = try XCTUnwrap(scheduled)
+    timer.fire()
+    let source = try XCTUnwrap(guide.tile.contentView)
+    let tile = try XCTUnwrap(source.subviews.first as? NSHostingView<DragTile>).rootView
+    tile.dragging(true)
+    state.target = nil
+    state.time = start + .seconds(30)
+    timer.fire()
+    XCTAssertFalse(timer.isValid)
+    XCTAssertFalse(guide.arrow.isVisible)
+    XCTAssertTrue(guide.tile.isVisible)
+    XCTAssertTrue(guide.tile.contentView === source)
+    XCTAssertEqual(guide.tile.frame, layout.tile)
+    let lookups = state.lookups
+    timer.fire()
+    XCTAssertEqual(state.lookups, lookups)
+    tile.dragging(false)
+    XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
+    XCTAssertNil(guide.tile.contentView)
+    XCTAssertNil(guide.arrow.contentView)
+  }
+
+  func testWhileWaitingCanCloseOrReplaceTheGuideDuringATimerCallback() throws {
+    _ = NSApplication.shared
+    let display = offscreenDisplay()
+    let layout = try XCTUnwrap(PermissionPlacement(
+      settings: CGRect(x: display.minX + 320, y: 100, width: 740, height: 730), visible: display))
+    for replace in [false, true] {
+      let guide = PermissionDragGuide { _ in layout }
+      defer { guide.dismiss() }
+      var scheduled: Timer?
+      guide.show(.screen, app: url, schedule: { scheduled = $0 }) { [weak guide] in
+        if replace {
+          guide?.show(.accessibility, app: self.url, schedule: { scheduled = $0 }) { true }
+        } else {
+          guide?.dismiss()
+        }
+        return false
+      }
+      let original = try XCTUnwrap(scheduled)
+      original.fire()
+      XCTAssertFalse(original.isValid)
+      if replace {
+        let replacement = try XCTUnwrap(scheduled)
+        XCTAssertTrue(replacement.isValid)
+        replacement.fire()
+        try assertNativePanels(guide, at: layout)
+      } else {
+        XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
+        XCTAssertNil(guide.tile.contentView)
+        XCTAssertNil(guide.arrow.contentView)
+      }
+    }
+  }
+
+  func testWaitingAndCloseCanDismissAnActiveDragWithoutStaleCallbacksReopeningIt() throws {
+    _ = NSApplication.shared
+    let display = offscreenDisplay()
+    let layout = try XCTUnwrap(PermissionPlacement(
+      settings: CGRect(x: display.minX + 320, y: 100, width: 740, height: 730), visible: display))
+    for close in [false, true] {
+      let state = DragTarget()
+      let guide = PermissionDragGuide { _ in layout }
+      defer { guide.dismiss() }
+      var scheduled: Timer?
+      guide.show(.screen, app: url, schedule: { scheduled = $0 }) { state.waiting }
+      let timer = try XCTUnwrap(scheduled)
+      timer.fire()
+      let tile = try XCTUnwrap(guide.tile.contentView?.subviews.first as? NSHostingView<DragTile>).rootView
+      tile.dragging(true)
+      if close { tile.close() } else { state.waiting = false; timer.fire() }
+      XCTAssertFalse(timer.isValid)
+      XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
+      XCTAssertNil(guide.tile.contentView)
+      XCTAssertNil(guide.arrow.contentView)
+      tile.dragging(false)
+      tile.dragging(true)
+      XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
+      XCTAssertNil(guide.tile.contentView)
+      XCTAssertNil(guide.arrow.contentView)
+    }
+  }
+
   private func assertNativePanels(_ guide: PermissionDragGuide, at layout: PermissionPlacement,
                                   file: StaticString = #filePath, line: UInt = #line) throws {
     XCTAssertTrue(guide.tile.isVisible && guide.arrow.isVisible, file: file, line: line)
@@ -567,7 +863,9 @@ import XCTest
     let nextLayout = try XCTUnwrap(PermissionPlacement(settings: settings, visible: display))
     timer.fire()
     XCTAssertTrue(timer.isValid)
-    try assertNativePanels(guide, at: currentLayout)
+    XCTAssertTrue(guide.tile.isVisible)
+    XCTAssertEqual(guide.tile.frame, currentLayout.tile)
+    XCTAssertFalse(guide.arrow.isVisible)
     XCTAssertTrue(guide.arrow.contentView?.subviews.first === draggingArrow)
     XCTAssertTrue(draggingArrow.rootView.dragging)
 

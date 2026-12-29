@@ -40,7 +40,18 @@ struct PermissionPlacement: Equatable {
   /// capture the screen or inspect the contents of the user's permissions list.
   static func settingsFrame(in windows: [NSDictionary], pid: pid_t, primaryTop: CGFloat,
                             permission: MacPermission, localizedTitles: [String] = []) -> CGRect? {
-    var pane: CGRect?
+    settingsWindow(in: windows, pid: pid, primaryTop: primaryTop, permission: permission,
+                   localizedTitles: localizedTitles)?.frame
+  }
+
+  struct SettingsWindow {
+    let frame: CGRect
+    let identified: Bool
+  }
+
+  static func settingsWindow(in windows: [NSDictionary], pid: pid_t, primaryTop: CGFloat,
+                             permission: MacPermission, localizedTitles: [String] = []) -> SettingsWindow? {
+    var pane: SettingsWindow?
     for row in windows {
       guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
             let layer = row[kCGWindowLayer as String] as? Int,
@@ -54,14 +65,13 @@ struct PermissionPlacement: Equatable {
       guard layer == 0, pane == nil, isPaneSize(frame) else { return nil }
       // Before Screen Recording is granted macOS can omit the window name.
       // When a title is available, check it even on a non-English Mac.
-      if let name = row[kCGWindowName as String] as? String {
-        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let titles = [permission.name] + localizedTitles
-        if !title.isEmpty && !titles.contains(where: { title.caseInsensitiveCompare($0) == .orderedSame }) {
-          return nil
-        }
+      let title = (row[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let titles = [permission.name] + localizedTitles
+      if !title.isEmpty && !titles.contains(where: { title.caseInsensitiveCompare($0) == .orderedSame }) {
+        return nil
       }
-      pane = CGRect(x: frame.minX, y: primaryTop - frame.maxY, width: frame.width, height: frame.height)
+      pane = SettingsWindow(frame: CGRect(x: frame.minX, y: primaryTop - frame.maxY,
+                                         width: frame.width, height: frame.height), identified: !title.isEmpty)
     }
     return pane
   }
@@ -116,16 +126,34 @@ struct DragTile: View {
 /// The source accepts a drag without taking focus. The entire arrow, including
 /// its animated icon, is a separate click-through window over System Settings.
 @MainActor final class PermissionDragGuide {
+  struct Target {
+    let placement: PermissionPlacement
+    let identified: Bool
+  }
+
   let tile = panel(interactive: true)
   let arrow = panel(interactive: false)
-  private let locate: @MainActor (MacPermission) -> PermissionPlacement?
+  private let locate: @MainActor (MacPermission) -> Target?
+  private let now: @MainActor () -> ContinuousClock.Instant
   private var timer: Timer?
   private var position: PermissionPlacement?
+  private var target: PermissionPlacement?
+  private var request: UUID?
+  private var expires: ContinuousClock.Instant?
+  private var identified = false
   private var presentation: UUID?
   private var tracking = false
 
-  init(locate: @escaping @MainActor (MacPermission) -> PermissionPlacement? = PermissionDragGuide.locateSettings) {
-    self.locate = locate
+  init(now: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now },
+       target: @escaping @MainActor (MacPermission) -> Target? = PermissionDragGuide.locateTarget) {
+    self.now = now
+    self.locate = target
+  }
+
+  convenience init(locate: @escaping @MainActor (MacPermission) -> PermissionPlacement?) {
+    self.init(target: { permission in
+      locate(permission).map { Target(placement: $0, identified: true) }
+    })
   }
 
   static func panel(interactive: Bool) -> NSPanel {
@@ -148,33 +176,66 @@ struct DragTile: View {
             schedule: (Timer) -> Void = { RunLoop.main.add($0, forMode: .common) },
             whileWaiting: @escaping @MainActor () -> Bool) {
     dismiss()
-    let limit = ContinuousClock.now + .seconds(30)
+    let request = UUID()
+    self.request = request
+    expires = now() + .seconds(30)
     let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] timer in
       guard let self else { timer.invalidate(); return }
       MainActor.assumeIsolated {
-        guard whileWaiting(), self.tracking || ContinuousClock.now < limit else { self.dismiss(); return }
-        self.refresh(permission, app: app)
+        guard self.request == request else { return }
+        let waiting = whileWaiting()
+        guard self.request == request else { return }
+        guard waiting else { self.dismiss(); return }
+        let time = self.now()
+        guard let expires = self.expires else { return }
+        // A delayed timer (for example, after sleep) isn't evidence that a
+        // visible, identified pane disappeared. Check it once before expiry.
+        let wasVisible = self.identified && self.target != nil
+        let found = time < expires || wasVisible ? self.locate(permission) : nil
+        guard self.request == request else { return }
+        guard time < expires || found?.identified == true else {
+          self.stopPolling()
+          self.target = nil
+          // Keep the native drag's source alive until AppKit ends its session.
+          if self.tracking { self.arrow.orderOut(nil) } else { self.hidePanels() }
+          return
+        }
+        // Once macOS has supplied a title, require the correct pane on
+        // every subsequent observation, even during the initial grace period.
+        if found?.identified == true {
+          self.identified = true
+          self.expires = time + .seconds(30)
+        }
+        self.target = found.flatMap { $0.identified || !self.identified ? $0.placement : nil }
+        self.refresh(self.target, app: app)
       }
     }
     self.timer = timer
     schedule(timer)
   }
 
-  static func locateSettings(_ permission: MacPermission) -> PermissionPlacement? {
+  static func locateTarget(_ permission: MacPermission) -> Target? {
     guard let active = NSWorkspace.shared.frontmostApplication,
           active.bundleIdentifier == "com.apple.systempreferences" else { return nil }
     let screens = NSScreen.screens
     guard let top = screens.first?.frame.maxY,
           let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0) as? [NSDictionary],
-          let frame = PermissionPlacement.settingsFrame(in: windows, pid: active.processIdentifier,
+          let window = PermissionPlacement.settingsWindow(in: windows, pid: active.processIdentifier,
             primaryTop: top, permission: permission, localizedTitles: PermissionPlacement.paneTitles[permission] ?? [])
     else { return nil }
-    return screens.lazy.compactMap { PermissionPlacement(settings: frame, visible: $0.visibleFrame) }.first
+    return screens.lazy.compactMap { PermissionPlacement(settings: window.frame, visible: $0.visibleFrame) }
+      .first.map { Target(placement: $0, identified: window.identified) }
   }
 
-  private func refresh(_ permission: MacPermission, app: URL) {
-    guard !tracking else { return }
-    guard let layout = locate(permission) else {
+  private func refresh(_ layout: PermissionPlacement?, app: URL, dragEnded: Bool = false) {
+    if tracking {
+      // Poll the destination without moving or replacing the native source.
+      guard let layout, layout == position else { arrow.orderOut(nil); return }
+      if arrow.frame != layout.arrow { arrow.setFrame(layout.arrow, display: false) }
+      if !arrow.isVisible { arrow.orderFrontRegardless() }
+      return
+    }
+    guard let layout else {
       // A sheet or a move between displays can temporarily obscure the target.
       if position != nil { hidePanels() }
       return
@@ -185,13 +246,13 @@ struct DragTile: View {
     if position == nil {
       let presentation = UUID()
       self.presentation = presentation
-      tile.host(DragTile(app: app, dragging: { [weak self] in self?.dragging($0, presentation: presentation) },
+      tile.host(DragTile(app: app, dragging: { [weak self] in self?.dragging($0, presentation: presentation, app: app) },
                          close: { [weak self] in
                            guard let self, self.presentation == presentation else { return }
                            self.dismiss()
                          }), minimum: .zero)
     }
-    if position?.curve != layout.curve {
+    if dragEnded || position?.curve != layout.curve {
       arrow.host(DragArrow(curve: layout.curve, large: true), minimum: .zero)
     }
     if !tile.isVisible { tile.orderFrontRegardless() }
@@ -199,18 +260,30 @@ struct DragTile: View {
     position = layout
   }
 
-  private func dragging(_ active: Bool, presentation: UUID) {
+  private func dragging(_ active: Bool, presentation: UUID, app: URL) {
     // A native drag can end after its source was dismissed and replaced.
     guard self.presentation == presentation, let position, tracking != active else { return }
     tracking = active
-    // The actual drag image replaces only the animated icon, not the route.
-    arrow.host(DragArrow(curve: position.curve, large: true, dragging: active), minimum: .zero)
+    if active {
+      // The actual drag image replaces only the animated icon, not the route.
+      arrow.host(DragArrow(curve: position.curve, large: true, dragging: true), minimum: .zero)
+    } else {
+      refresh(target, app: app, dragEnded: true)
+    }
   }
 
   func dismiss() {
+    stopPolling()
+    target = nil
+    hidePanels()
+  }
+
+  private func stopPolling() {
     timer?.invalidate()
     timer = nil
-    hidePanels()
+    request = nil
+    expires = nil
+    identified = false
   }
 
   private func hidePanels() {
