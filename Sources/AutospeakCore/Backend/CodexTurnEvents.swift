@@ -4,9 +4,19 @@ import Foundation
 /// Unexpected or oversized streams can't publish a result.
 struct CodexTurnEvents {
     private var line = Data()
-    private var budget = 1_048_576
+    private static let maxBytes = 1_048_576
+    private var budget = Self.maxBytes
     private var started = false
     private var response: String?
+    private let deadline: ContinuousClock.Instant?
+
+    init(deadline: ContinuousClock.Instant? = nil) {
+        self.deadline = deadline
+    }
+
+    /// A file-only CLI leaves stdout empty. Even a partial or rejected
+    /// event stream commits the request to the JSON Lines protocol.
+    var isEmpty: Bool { budget == Self.maxBytes }
 
     mutating func append(_ chunk: ArraySlice<UInt8>) -> Data? {
         guard budget > 0, chunk.count <= budget else { budget = 0; return nil }
@@ -36,6 +46,7 @@ struct CodexTurnEvents {
                 }
             case "turn.completed" where started:
                 budget = 0
+                if let deadline, .now >= deadline { return nil }
                 return response.map { Data($0.utf8) }
             default:
                 budget = 0

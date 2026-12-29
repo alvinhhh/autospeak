@@ -30,14 +30,16 @@ private func requestInput(_ data: Data, in directory: URL) throws -> FileHandle 
     return file
 }
 
-/// Shared deadline box so the stderr drain switches to a short 250ms post-exit budget immediately after the child exits.
+/// Pipe cleanup can outlive the request. Only the original deadline permits delivery.
 private final class DrainDeadlineBox: @unchecked Sendable {
     private let lock = NSLock()
     private var deadline: ContinuousClock.Instant
+    let requestDeadline: ContinuousClock.Instant
     let changed = PipeWakeup()
 
-    init(_ initial: ContinuousClock.Instant) {
-        self.deadline = initial
+    init(_ requestDeadline: ContinuousClock.Instant) {
+        self.requestDeadline = requestDeadline
+        deadline = requestDeadline.advanced(by: .milliseconds(250))
     }
 
     func tighten(to candidate: ContinuousClock.Instant) {
@@ -358,15 +360,16 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
     /// Bound both the inner read loop and the post-exit drain for each pipe.
     private static func drainPipeBounded(fd: Int32, deadlineBox: DrainDeadlineBox,
                                          turnCompleted: (@Sendable (Data) -> Void)? = nil,
-                                         textOutput: CLIOutput? = nil) -> String {
+                                         textOutput: CLIOutput? = nil) -> (stderr: String, emptyEventStream: Bool) {
         defer { close(fd) }
         let curFlags = fcntl(fd, F_GETFL, 0)
         guard curFlags >= 0, fcntl(fd, F_SETFL, curFlags | O_NONBLOCK) == 0 else {
-            return ""
+            return ("", false)
         }
         var collected = Data()
-        var events = CodexTurnEvents()
+        var events = CodexTurnEvents(deadline: deadlineBox.requestDeadline)
         var chunk = [UInt8](repeating: 0, count: 4096)
+        var cleanEOF = false
         while ContinuousClock.now < deadlineBox.current {
             var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
             let observing = !deadlineBox.changed.isSignalled
@@ -385,7 +388,9 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
                         continue
                     }
                     if let turnCompleted {
-                        if let response = events.append(chunk[..<n]) { turnCompleted(response) }
+                        if let response = events.append(chunk[..<n]) {
+                            turnCompleted(response)
+                        }
                         continue
                     }
                     let space = maxStderrBytes - collected.count
@@ -393,6 +398,7 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
                         collected.append(contentsOf: chunk[0..<min(n, space)])
                     }
                 } else if n == 0 {
+                    cleanEOF = true
                     hitEOF = true
                     break
                 } else if errno == EINTR {
@@ -408,14 +414,24 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
                 break
             }
         }
-        return String(decoding: collected, as: UTF8.self)
+        return (String(decoding: collected, as: UTF8.self), cleanEOF && events.isEmpty)
+    }
+
+    fileprivate static func deadline(after timeout: TimeInterval) throws -> ContinuousClock.Instant {
+        guard timeout.isFinite, timeout > 0 else { throw AutospeakError.codexTimedOut }
+        return ContinuousClock.now.advanced(by: .seconds(min(timeout, 86_400)))
     }
 
     public func run(executable: URL, arguments: [String], stdin: Data, directory: URL, timeout: TimeInterval) async throws -> (status: Int32, stderr: String) {
-        guard timeout.isFinite, timeout > 0 else { throw AutospeakError.codexTimedOut }
-        let clampedTimeout = min(timeout, 86400)
-        let overallDeadline = ContinuousClock.now.advanced(by: .seconds(clampedTimeout))
+        let result = try await run(executable: executable, arguments: arguments, stdin: stdin,
+                                   directory: directory, until: Self.deadline(after: timeout))
+        return (result.status, result.stderr)
+    }
+
+    func run(executable: URL, arguments: [String], stdin: Data, directory: URL,
+             until overallDeadline: ContinuousClock.Instant) async throws -> (status: Int32, stderr: String, emptyEventStream: Bool) {
         try Task.checkCancellation()
+        guard ContinuousClock.now < overallDeadline else { throw AutospeakError.codexTimedOut }
 
         let envStrings = try Self.buildSanitizedEnvironment(textCLI: textOutput == nil ? nil : executable)
 
@@ -451,8 +467,16 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
         var spawnAttr: posix_spawnattr_t?
         guard posix_spawnattr_init(&spawnAttr) == 0 else { throw CocoaError(.fileWriteUnknown) }
         defer { posix_spawnattr_destroy(&spawnAttr) }
-        let flags: Int16 = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        // Dispatch workers may block signals. The child must be able to
+        // receive TERM and run its cleanup before the kill deadline.
+        var mask = sigset_t(), defaults = sigset_t()
+        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT |
+                          POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)
         guard posix_spawnattr_setflags(&spawnAttr, flags) == 0,
+              sigemptyset(&mask) == 0, sigemptyset(&defaults) == 0,
+              sigaddset(&defaults, SIGTERM) == 0,
+              posix_spawnattr_setsigmask(&spawnAttr, &mask) == 0,
+              posix_spawnattr_setsigdefault(&spawnAttr, &defaults) == 0,
               posix_spawnattr_setpgroup(&spawnAttr, 0) == 0
         else { throw CocoaError(.fileWriteUnknown) }
 
@@ -475,6 +499,7 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
         cEnv.append(nil)
 
         try Task.checkCancellation()
+        guard ContinuousClock.now < overallDeadline else { throw AutospeakError.codexTimedOut }
         var pid: pid_t = 0
         let spawnErr = withExtendedLifetime(inputFile) {
             posix_spawn(&pid, executable.path, &fileActions, &spawnAttr, &cArgv, &cEnv)
@@ -489,16 +514,16 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
 
         let ownedReadFD = stderrPipe[0]
         stderrPipe[0] = -1
-        let drainDeadlineBox = DrainDeadlineBox(overallDeadline.advanced(by: .milliseconds(250)))
+        let drainDeadlineBox = DrainDeadlineBox(overallDeadline)
         let stderrTask = Task.detached(priority: .utility) { () -> String in
-            Self.drainPipeBounded(fd: ownedReadFD, deadlineBox: drainDeadlineBox)
+            Self.drainPipeBounded(fd: ownedReadFD, deadlineBox: drainDeadlineBox).stderr
         }
-        let stdoutTask: Task<Void, Never>?
+        let stdoutTask: Task<Bool, Never>?
         if captureOutput {
             let fd = stdoutPipe[0]
             stdoutPipe[0] = -1
             stdoutTask = Task.detached(priority: .userInitiated) {
-                _ = Self.drainPipeBounded(fd: fd, deadlineBox: drainDeadlineBox, turnCompleted: turnCompleted, textOutput: textOutput)
+                Self.drainPipeBounded(fd: fd, deadlineBox: drainDeadlineBox, turnCompleted: turnCompleted, textOutput: textOutput).emptyEventStream
             }
         } else { stdoutTask = nil }
 
@@ -515,7 +540,7 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
                         }
                     }
                     group.addTask {
-                        try await Task.sleep(for: .seconds(clampedTimeout))
+                        try await Task.sleep(until: overallDeadline, clock: .continuous)
                         managed.terminateAndReapGroup()
                         throw AutospeakError.codexTimedOut
                     }
@@ -532,14 +557,17 @@ public struct FoundationCodexProcessRunner: CodexProcessRunning {
             // The task group joins waitForExit even on timeout or cancellation.
             // Its continuation resumes only after reaping or a wait failure.
             _ = await stderrTask.value
-            await stdoutTask?.value
+            _ = await stdoutTask?.value
+            try Task.checkCancellation()
             throw error
         }
         let stderrText = await stderrTask.value
-        await stdoutTask?.value
+        let emptyEventStream = await stdoutTask?.value ?? true
+        try Task.checkCancellation()
+        guard ContinuousClock.now < overallDeadline else { throw AutospeakError.codexTimedOut }
         switch outcome {
         case .exited(let status):
-            return (status, stderrText)
+            return (status, stderrText, emptyEventStream)
         case .waitFailed(let err):
             throw AutospeakError.codexFailed(exitCode: err, stderr: "Failed to observe Codex process lifecycle.")
         }
@@ -743,31 +771,43 @@ public final class CodexBackend: SuggestionBackend, Sendable {
     public func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
         try Task.checkCancellation()
         let cfg = currentConfig()
+        let deadline = try FoundationCodexProcessRunner.deadline(after: cfg.codexTimeoutSeconds)
         guard request.mode == .ambientGhost, runner is FoundationCodexProcessRunner else {
-            return try await perform(request, config: cfg)
+            return try await perform(request, config: cfg, deadline: deadline)
         }
         // A successful turn can precede CLI shutdown by seconds. Let the job
         // continue owning its process group, deadline and request directory.
         let (results, continuation) = AsyncThrowingStream<SuggestionBundle, Error>.makeStream(bufferingPolicy: .bufferingOldest(1))
         let job = Task {
             do {
-                let fallback = try await perform(request, config: cfg, early: continuation)
+                let fallback = try await perform(request, config: cfg, deadline: deadline, early: continuation)
                 continuation.yield(fallback)
                 continuation.finish()
             } catch { continuation.finish(throwing: error) }
         }
-        return try await withTaskCancellationHandler {
-            var iterator = results.makeAsyncIterator()
-            let result = try await iterator.next()
+        do {
+            let result = try await withTaskCancellationHandler {
+                var iterator = results.makeAsyncIterator()
+                return try await iterator.next()
+            } onCancel: {
+                job.cancel()
+            }
             try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw AutospeakError.codexTimedOut }
             guard let result else { throw CancellationError() }
             return result
-        } onCancel: {
+        } catch {
+            // Cancelling an iterator can end the stream before the runner reaps
+            // the process. Only a successful reply may leave cleanup in flight.
             job.cancel()
+            await job.value
+            try Task.checkCancellation()
+            throw error
         }
     }
 
     private func perform(_ request: SuggestionRequest, config cfg: AutospeakConfig,
+                         deadline: ContinuousClock.Instant,
                          early: AsyncThrowingStream<SuggestionBundle, Error>.Continuation? = nil) async throws -> SuggestionBundle {
         try Task.checkCancellation()
         let executable = try resolveAndValidateExecutablePath(cfg)
@@ -841,7 +881,8 @@ public final class CodexBackend: SuggestionBackend, Sendable {
         if let early {
             args.append("--json")
             process = FoundationCodexProcessRunner { data in
-                guard let bundle = try? Self.validatedResponse(data, request: request, config: cfg) else { return }
+                guard let bundle = try? Self.validatedResponse(data, request: request, config: cfg),
+                      ContinuousClock.now < deadline else { return }
                 delivered.withLock { $0 = bundle }
                 early.yield(bundle)
                 early.finish()
@@ -856,10 +897,22 @@ public final class CodexBackend: SuggestionBackend, Sendable {
             }
             args += ["-i", try writePrivateFile("context.png", png).path]
         }
-        let prompt = PromptSanitizer.buildPrompt(for: request, customStylePrompt: cfg.customStylePrompt)
+        let input = Data(PromptSanitizer.buildPrompt(for: request, customStylePrompt: cfg.customStylePrompt).utf8)
         RuntimeDiagnostics.record("Codex", "Starting suggestion request")
-        let result = try await process.run(executable: executable, arguments: args + ["-"], stdin: Data(prompt.utf8), directory: dir, timeout: cfg.codexTimeoutSeconds)
         try Task.checkCancellation()
+        let remaining = ContinuousClock.now.duration(to: deadline)
+        guard remaining > .zero else { throw AutospeakError.codexTimedOut }
+        let result: (status: Int32, stderr: String, emptyEventStream: Bool)
+        if let foundation = process as? FoundationCodexProcessRunner {
+            result = try await foundation.run(executable: executable, arguments: args + ["-"], stdin: input,
+                                              directory: dir, until: deadline)
+        } else {
+            let exit = try await process.run(executable: executable, arguments: args + ["-"], stdin: input,
+                                             directory: dir, timeout: remaining / .seconds(1))
+            result = (exit.status, exit.stderr, true)
+        }
+        try Task.checkCancellation()
+        guard ContinuousClock.now < deadline else { throw AutospeakError.codexTimedOut }
         guard result.status == 0 else {
             let message = result.stderr.lowercased()
             if ["usage limit", "rate limit", "quota exceeded"].contains(where: message.contains) {
@@ -875,14 +928,17 @@ public final class CodexBackend: SuggestionBackend, Sendable {
         }
         let invalid = AutospeakError.invalidModelResponse("Expected a complete suggestion bundle.")
         if let bundle = delivered.withLock({ $0 }) { return bundle }
-        guard let output else { throw invalid }
+        guard result.emptyEventStream, let output else { throw invalid }
         let fd = open(output.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { throw invalid }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 1_048_576,
               let data = try handle.read(upToCount: 1_048_577), data.count <= 1_048_576 else { throw invalid }
-        return try Self.validatedResponse(data, request: request, config: cfg)
+        let bundle = try Self.validatedResponse(data, request: request, config: cfg)
+        try Task.checkCancellation()
+        guard ContinuousClock.now < deadline else { throw AutospeakError.codexTimedOut }
+        return bundle
     }
 
     static func validatedResponse(_ data: Data, request: SuggestionRequest, config cfg: AutospeakConfig) throws -> SuggestionBundle {

@@ -18,6 +18,119 @@ final class CodexBackendTests: XCTestCase {
         SuggestionRequest(generationID: 1, app: .discord, windowTitle: "", ocrTranscript: "nerfed secret", mode: mode, userSteeringPrompt: "what is nerfed?", screenshotPNGData: image)
     }
 
+    private func inlineTool(_ body: String, timeout: TimeInterval = 5) throws -> (CodexBackend, URL) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("codex-test-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let tool = root.appendingPathComponent("mock-codex")
+        let script = #"""
+        #!/bin/sh
+        set -eu
+        start() { printf '%s\n' '{"type":"turn.started"}'; }
+        item() { printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"suggestions\":[\"inline\"]}"}}'; }
+        done_event() { printf '%s\n' '{"type":"turn.completed"}'; }
+        reply() { start; item; done_event; }
+        \#(body)
+        """#
+        try Data((script + "\n").utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        var settings = config
+        settings.codexExecutablePath = tool.path
+        settings.codexTimeoutSeconds = timeout
+        return (CodexBackend(config: settings, tempRoot: root), root)
+    }
+
+    func testInlineOnlyFallsBackToFileWhenToolEmitsNoEvents() async throws {
+        let file = #"printf '%s\n' '{"suggestions":["file"]}' > out.json"# + "\n"
+        let (fileOnly, _) = try inlineTool(file + "echo diagnostic >&2")
+        let result = try await fileOnly.generateSuggestions(for: request(mode: .ambientGhost))
+        XCTAssertEqual(result.suggestions.map(\.text), ["file"])
+
+        for events in [
+            #"start; item; printf '%s\n' '{"type":"turn.failed"}'"#,
+            "start; item; item; done_event",
+            "start; printf '%262145s\\n' x; item; done_event",
+            "start; item",
+            #"start; printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"invalid"}}'; done_event"#
+        ] {
+            let (backend, _) = try inlineTool(file + events)
+            do {
+                _ = try await backend.generateSuggestions(for: request(mode: .ambientGhost))
+                XCTFail("File masked rejected events: \(events)")
+            } catch AutospeakError.invalidModelResponse {}
+        }
+    }
+
+    func testExpiredTurnCannotPublishDuringDrainOrFallBackToFile() {
+        let start = #"{"type":"turn.started"}"# + "\n"
+        let item = #"{"type":"item.completed","item":{"type":"agent_message","text":"{\"suggestions\":[\"inline\"]}"}}"# + "\n"
+        let done = #"{"type":"turn.completed"}"# + "\n"
+        var expired = CodexTurnEvents(deadline: .now - .seconds(1))
+        XCTAssertNil(expired.append(Array((start + item).utf8)[...]))
+        XCTAssertNil(expired.append(Array(done.utf8)[...]))
+        XCTAssertFalse(expired.isEmpty)
+        var live = CodexTurnEvents(deadline: .now + .seconds(60))
+        XCTAssertEqual(live.append(Array((start + item + done).utf8)[...]), Data(#"{"suggestions":["inline"]}"#.utf8))
+    }
+
+    func testInlineTimeoutCleansUpEvenIfTheToolRepliesOnTermination() async throws {
+        let (backend, root) = try inlineTool(#"""
+        trap 'reply; exit 0' TERM
+        while :; do /bin/sleep 5 || :; done
+        """#, timeout: 0.5)
+        do {
+            _ = try await backend.generateSuggestions(for: request(mode: .ambientGhost))
+            XCTFail("Published a response during timeout cleanup")
+        } catch AutospeakError.codexTimedOut {}
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["mock-codex"])
+    }
+
+    func testExpiredRequestDoesNotLaunchTool() async throws {
+        let (backend, root) = try inlineTool(": > ../launched; reply", timeout: .leastNonzeroMagnitude)
+        do {
+            _ = try await backend.generateSuggestions(for: request(mode: .ambientGhost))
+            XCTFail("Expired request succeeded")
+        } catch AutospeakError.codexTimedOut {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("launched").path))
+    }
+
+    func testInlineCancellationWaitsForReapingAndDirectoryCleanup() async throws {
+        let (backend, root) = try inlineTool("trap '' TERM; echo $$ > ../pid; exec /bin/sleep 10")
+        let pidFile = root.appendingPathComponent("pid")
+        let input = request(mode: .ambientGhost)
+        let task = Task { try await backend.generateSuggestions(for: input) }
+        defer { task.cancel() }
+        let deadline = ContinuousClock.now + .seconds(2)
+        var child: Int32?
+        while child == nil && .now < deadline {
+            if let text = try? String(contentsOf: pidFile, encoding: .utf8) {
+                child = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            if child == nil { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        let pid = try XCTUnwrap(child)
+        XCTAssertGreaterThan(pid, 0)
+        task.cancel()
+        do { _ = try await task.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+        XCTAssertNotEqual(kill(pid, 0), 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(), ["mock-codex", "pid"])
+    }
+
+    func testInlineSuccessReturnsBeforeToolExits() async throws {
+        let (backend, root) = try inlineTool(#"""
+        reply
+        while [ ! -e ../release ]; do /bin/sleep 0.02; done
+        """#)
+        let result = try await backend.generateSuggestions(for: request(mode: .ambientGhost))
+        XCTAssertEqual(result.suggestions.map(\.text), ["inline"])
+        try Data().write(to: root.appendingPathComponent("release"))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while try FileManager.default.contentsOfDirectory(atPath: root.path).count > 2 && .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(), ["mock-codex", "release"])
+    }
+
     func testSpeedIsOptInPerModelAndOnlyForInlineReplies() async throws {
         var preferences = config
         let saved = try JSONEncoder().encode(preferences)
