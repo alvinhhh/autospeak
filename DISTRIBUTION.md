@@ -36,7 +36,9 @@ for check in Tests/Packaging/*.sh; do /bin/bash "$check" || exit 1; done
 ./scripts/distribute.sh --test
 ~~~
 
-The last command builds a read-only, LZMA-compressed disk image, mounts it without opening Finder, copies the app to a temporary folder and ejects the image. It compares the copied files and symbolic links with the signed app and verifies the signatures, version, licenses and icon. For each CPU architecture, it checks the minimum macOS version, linked libraries and search paths. It rejects bundled model weights and development files.
+The last command builds a read-only, LZMA-compressed disk image, mounts it without opening Finder, copies the app to a temporary folder and ejects the image. It compares the copied files and symbolic links with the signed app and verifies the signatures, version, licenses and icon. It rejects bundled model weights and development files.
+
+Before running the app, the verifier checks its bundle identifier, application type and launch executable. For each CPU architecture, it checks linked libraries, search paths and the minimum macOS version in both the binaries and the app’s launch settings. Test on macOS 14 separately to confirm the app runs on the oldest supported system.
 
 The app must offer the installation guide on the mounted image and clear that step after copying. The copy must load its own inference framework, initialize a sampler and produce nine sample renders. The check runs on the build Mac’s processor without downloading weights, reading chats or contacting a provider. Test on both Apple silicon and Intel before advertising support for both. Use `--test --native` for a single-architecture build.
 

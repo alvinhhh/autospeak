@@ -1,25 +1,7 @@
 #!/bin/bash
-# Offline signing and execution-order checks. All Apple tools are test doubles.
+# Offline signing and execution-order checks. Use real plists and simulated signatures and mounts.
 set -euo pipefail
 
-plutil() {
-  local value
-  case "$2" in
-    CFBundleShortVersionString) value=1.2.3 ;;
-    CFBundleVersion) value=123 ;;
-    LSMinimumSystemVersion) value=14.0 ;;
-    *) exit 40 ;;
-  esac
-  case "$6" in
-    */Autospeak.app/Contents/Info.plist)
-      case "${fault:-none}:$2" in
-        app-version:CFBundleShortVersionString) value=9.9.9 ;;
-        app-build:CFBundleVersion) value=999 ;;
-      esac
-      ;;
-  esac
-  printf '%s\n' "$value"
-}
 source "$(dirname "$0")/../../scripts/packaging/common.sh"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
@@ -32,7 +14,22 @@ make_fixture() {
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks/llama.framework/Versions/A" \
     "$app/Contents/Resources/Licenses"
   touch "$app/Contents/MacOS/AutospeakApp" "$app/Contents/MacOS/AutospeakInference" \
-    "$app/Contents/Frameworks/llama.framework/Versions/A/llama" "$app/Contents/Info.plist"
+    "$app/Contents/Frameworks/llama.framework/Versions/A/llama"
+  local info="$app/Contents/Info.plist"
+  cp "$plist" "$info"
+  case "${fault:-none}" in
+    app-version) plutil -replace CFBundleShortVersionString -string 9.9.9 "$info" ;;
+    app-build) plutil -replace CFBundleVersion -string 999 "$info" ;;
+    app-id) plutil -replace CFBundleIdentifier -string com.example.other "$info" ;;
+    app-executable) plutil -replace CFBundleExecutable -string AutospeakInference "$info" ;;
+    app-type) plutil -replace CFBundlePackageType -string BNDL "$info" ;;
+    minimum-system) plutil -replace LSMinimumSystemVersion -string 14.1 "$info" ;;
+    minimum-arm) plutil -insert LSMinimumSystemVersionByArchitecture -json '{"arm64":"14.0.1"}' "$info" ;;
+    minimum-intel) plutil -insert LSMinimumSystemVersionByArchitecture -json '{"x86_64":"15.0"}' "$info" ;;
+    bad-minimum) plutil -insert LSMinimumSystemVersionByArchitecture -json '{"arm64":14}' "$info" ;;
+    bad-table) plutil -insert LSMinimumSystemVersionByArchitecture -string '14.0' "$info" ;;
+    compatible) plutil -insert LSMinimumSystemVersionByArchitecture -json '{"arm64":"14.0.0","x86_64":"13.5"}' "$info" ;;
+  esac
   printf 'icon\n' >"$app/Contents/Resources/AppIcon.icns"
   cp "$root/LocalModel/Licenses/llama.cpp.txt" "$root/LocalModel/Licenses/LiquidAI.txt" \
     "$app/Contents/Resources/Licenses/"
@@ -125,6 +122,11 @@ for arch in arm64 x86_64; do
   run_app none release "$arch" 0
   [[ "$(grep -c '^display:' "$calls")" == 3 ]] || fail "Unexpected single-architecture signature checks."
 done
+# Only the slices shipped in a native image affect its launch requirements.
+plutil -insert LSMinimumSystemVersionByArchitecture -json '{"x86_64":"15.0"}' "$fixture/Contents/Info.plist"
+run_app none release arm64 0
+run_app none release x86_64 1
+cp "$plist" "$fixture/Contents/Info.plist"
 for component in Autospeak.app AutospeakApp AutospeakInference llama; do
   run_app "requirement:$component" release universal 63
 done
@@ -199,16 +201,24 @@ for component in AutospeakApp AutospeakInference llama; do
     done
   done
 done
-for defect in app-version app-build; do
+for defect in app-version app-build app-id app-executable app-type minimum-system minimum-arm minimum-intel bad-minimum bad-table; do
   run_image "$defect" release 1 yes no
   case "$defect" in
     app-version) diagnostic='Unexpected app version' ;;
     app-build) diagnostic='Unexpected build number' ;;
+    app-id) diagnostic='Unexpected app identifier.' ;;
+    app-executable) diagnostic='Unexpected app executable.' ;;
+    app-type) diagnostic='Expected an application bundle.' ;;
+    minimum-system) diagnostic='Expected macOS 14.0 minimum.' ;;
+    minimum-arm|bad-minimum) diagnostic='Invalid macOS minimum for arm64.' ;;
+    minimum-intel) diagnostic='Invalid macOS minimum for x86_64.' ;;
+    bad-table) diagnostic='Expected a dictionary of macOS versions.' ;;
   esac
   grep -Fxq "$diagnostic" "$scratch/log" || fail "Missing $defect rejection."
   [[ "$(grep -c '^team:' "$calls")" == 5 && "$(grep -c '^display:' "$calls")" == 6 ]] \
     || fail "Rejected $defect before completing release signature checks."
 done
+run_image compatible release 1 yes yes
 run_image none release 1 yes yes
 awk '
   /^team:/ { teams++ }

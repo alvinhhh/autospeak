@@ -115,13 +115,32 @@ verify_release_team() {
     '-R=anchor apple generic and certificate leaf[subject.OU] = "4CQS5J4848" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$1"
 }
 
+verify_launch_metadata() {
+  local info="$1" overrides=LSMinimumSystemVersionByArchitecture kind arch minimum
+  shift
+  [[ "$(plutil -extract CFBundleIdentifier raw -expect string -o - "$info")" == com.alvin.autospeak ]] || fail "Unexpected app identifier."
+  [[ "$(plutil -extract CFBundleExecutable raw -expect string -o - "$info")" == AutospeakApp ]] || fail "Unexpected app executable."
+  [[ "$(plutil -extract CFBundlePackageType raw -expect string -o - "$info")" == APPL ]] || fail "Expected an application bundle."
+  [[ "$(plutil -extract LSMinimumSystemVersion raw -expect string -o - "$info")" == 14.0 ]] || fail "Expected macOS 14.0 minimum."
+
+  # Launch Services can exclude an architecture even if its binary supports macOS 14.
+  if kind="$(plutil -type "$overrides" "$info" 2>/dev/null)"; then
+    [[ "$kind" == dictionary ]] || fail "Expected a dictionary of macOS versions."
+    for arch in "$@"; do
+      plutil -type "$overrides.$arch" "$info" >/dev/null 2>&1 || continue
+      minimum="$(plutil -extract "$overrides.$arch" raw -expect string -o - "$info")" || fail "Invalid macOS minimum for $arch."
+      [[ "$minimum" =~ ^([1-9]|1[0-3])\.[0-9]+(\.[0-9]+)?$ || "$minimum" == 14.0 || "$minimum" == 14.0.0 ]] \
+        || fail "Invalid macOS minimum for $arch."
+    done
+  fi
+}
+
 verify_app() {
   local app="$1" mode="$2" architecture="$3" binary unwanted arch signature
   local -a slices=("$architecture")
   if [[ "$architecture" == universal ]]; then slices=(arm64 x86_64); fi
   codesign --verify --deep --strict --all-architectures '-R=identifier "com.alvin.autospeak"' "$app"
   if [[ "$mode" == release ]]; then verify_release_team "$app"; fi
-  [[ "$(plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist")" == 14.0 ]] || fail "Expected macOS 14.0 minimum."
   unwanted="$(find "$app" \( -name .build -o -name .swiftpm -o -name '*.dSYM' -o -name '*.swiftmodule' \
     -o -name .env -o -name 'com.alvin.autospeak.plist' -o -iname '*.gguf' \) -print)"
   [[ -z "$unwanted" ]] || fail "Unexpected development or user files in app: $unwanted"
@@ -148,6 +167,7 @@ verify_app() {
   done
   [[ "$(plutil -extract CFBundleVersion raw -o - "$app/Contents/Info.plist")" == "$build_number" ]] || fail "Unexpected build number"
   [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" == "$version" ]] || fail "Unexpected app version"
+  verify_launch_metadata "$app/Contents/Info.plist" "${slices[@]}"
   for license in llama.cpp LiquidAI; do
     cmp "LocalModel/Licenses/$license.txt" "$app/Contents/Resources/Licenses/$license.txt"
   done
