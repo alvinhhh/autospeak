@@ -31,10 +31,12 @@ import Carbon
   /// Some chat apps briefly move focus to a parent element during layout.
   /// The panel and keyboard are disarmed immediately. Only a new, complete
   /// read of the same element can reuse the earlier response.
-  private func retryInterruptedEditor(_ editor: EditorIdentity<AXUIElement>) {
+  private func retryInterruptedEditor(_ editor: EditorIdentity<AXUIElement>, readFailed: Bool = false) {
     interruptedEditor = editor
     interruption = Task { @MainActor [weak self] in
-      for delay in [45, 110, 210, 410] {
+      // A detached field often returns on the next layout. If the app
+      // stopped responding, make one delayed attempt before regular polling.
+      for delay in readFailed ? [300] : [45, 110, 210, 410] {
         do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
         guard !Task.isCancelled, self?.recoveringEditor == true else { return }
         self?.refresh()
@@ -252,7 +254,8 @@ import Carbon
   func resolveVerifiedElement(for snapshot: FocusedComposerSnapshot, requireInlineTarget: Bool = true) -> AXUIElement? {
     guard let active, active.snapshot.focusToken == snapshot.focusToken,
           snapshot.hasKeyboardFocus, active.snapshot.hasKeyboardFocus,
-          let live = read(verifying: snapshot), live.editor == active.editor,
+          let live = try? AccessibilityRead.complete({ read(verifying: snapshot, limitFocusWait: false) }),
+          live.editor == active.editor,
           live.snapshot.matchesFocusTarget(snapshot, allowInputReflow: !requireInlineTarget),
           !live.snapshot.isSecureField,
           !live.snapshot.isPrivateWindow,
@@ -264,20 +267,20 @@ import Carbon
 
   func readLiveSnapshot() -> FocusedComposerSnapshot? {
     denied = false
-    if let live = read(verifying: previous) { return live.snapshot }
-    // A transient AX read can also occur between tracker notifications.
-    // Retry once, synchronously, only within the same verified foreground
-    // process. Never substitute the last snapshot for a failed read.
-    guard !denied, let previous, previous.isEmpty, let active,
-          previous.processID > 0, previous.processID == NSWorkspace.shared.frontmostApplication?.processIdentifier,
-          let fresh = read(verifying: previous), fresh.editor == active.editor,
-          fresh.snapshot.matchesComposer(previous) else { return nil }
-    return fresh.snapshot
+    return try? AccessibilityRead.complete {
+      if let live = read(verifying: previous) { return live.snapshot }
+      // An empty editor can detach briefly. Only retry in a responding app.
+      guard !denied, !AccessibilityRead.interrupted, let previous, previous.isEmpty, let active,
+            previous.processID > 0, previous.processID == NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            let fresh = read(verifying: previous), fresh.editor == active.editor,
+            fresh.snapshot.matchesComposer(previous) else { return nil }
+      return fresh.snapshot
+    }
   }
 
   nonisolated static func attr(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
     var value: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else {
+    guard AccessibilityRead.request({ AXUIElementCopyAttributeValue(element, key as CFString, &value) }) else {
       return nil
     }
     return value
@@ -289,10 +292,7 @@ import Carbon
   }
 
   private static func attributes(_ node: AXUIElement, _ names: [String]) -> [Any]? {
-    var result: CFArray?
-    guard AXUIElementCopyMultipleAttributeValues(node, names as CFArray, [], &result) == .success,
-          let values = result as? [Any], values.count == names.count else { return nil }
-    return values
+    AccessibilityRead.attributes(node, names)
   }
 
   private static func rect(_ object: CFTypeRef) -> CGRect? {
@@ -720,8 +720,10 @@ import Carbon
     }
     for offset: CGFloat in [30, 37, 25] {
       var hit: AXUIElement?
-      guard AXUIElementCopyElementAtPosition(root, Float(bounds.minX + bounds.width * 0.61),
-                                             Float(bounds.maxY - offset), &hit) == .success else { continue }
+      guard AccessibilityRead.request({
+        AXUIElementCopyElementAtPosition(root, Float(bounds.minX + bounds.width * 0.61),
+                                         Float(bounds.maxY - offset), &hit)
+      }) else { continue }
       for _ in 0..<5 {
         guard let candidate = hit, let candidateRole = Self.attr(candidate, "AXRole") as? String else { break }
         if ["AXTextArea", "AXTextField"].contains(candidateRole) { return candidate }
@@ -748,7 +750,7 @@ import Carbon
       var range = CFRange(location: location, length: length)
       var result: CFTypeRef?
       var rect = CGRect.zero
-      guard let input = AXValueCreate(.cfRange, &range),
+      guard !AccessibilityRead.interrupted, let input = AXValueCreate(.cfRange, &range),
             AXUIElementCopyParameterizedAttributeValue(field, "AXBoundsForRange" as CFString, input, &result) == .success,
             let result, CFGetTypeID(result) == AXValueGetTypeID(), AXValueGetValue(result as! AXValue, .cgRect, &rect),
             rect.height >= 6, rect.width >= 0, rect.width < box.width / 2,
@@ -807,7 +809,7 @@ import Carbon
     return (text, CGRect(x: line.maxX, y: line.minY, width: 0, height: line.height))
   }
 
-  private func read(verifying expected: FocusedComposerSnapshot? = nil) -> Reading? {
+  private func read(verifying expected: FocusedComposerSnapshot? = nil, limitFocusWait: Bool = true) -> Reading? {
     let config = configProvider()
     guard AXIsProcessTrusted() else { privacyBoundary(); return nil }
     guard !IsSecureEventInputEnabled() else {
@@ -841,11 +843,18 @@ import Carbon
       return nil
     }
     // Do not change the editor's accessibility mode if it already exposes its focused element.
+    func probe<Value>(_ operation: () -> Value?) -> Value? {
+      AccessibilityRead.focusProbe(limited: limitFocusWait, setTimeout: {
+        AXUIElementSetMessagingTimeout(root, $0)
+      }, read: operation)
+    }
     let lowerID = id.lowercased()
     let isElectronApp = lowerID.contains("discord")
     let isChromiumBrowser = ["chrome", "brave", "edgemac", "thebrowser.browser", "chromium"].contains(where: lowerID.contains)
     if (isElectronApp || isChromiumBrowser), enhancedPID != pid, retryClock.now >= nextEnhanceRetryAt {
-      if Self.element(Self.attr(root, "AXFocusedUIElement")) != nil {
+      let focused = probe { Self.element(Self.attr(root, "AXFocusedUIElement")) }
+      guard !AccessibilityRead.interrupted else { return nil }
+      if focused != nil {
         enhancedPID = pid
       } else if isElectronApp {
         if AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success {
@@ -863,7 +872,7 @@ import Carbon
       }
     }
 
-    guard let (focused, window) = Self.focusedElements(in: root),
+    guard let (focused, window) = probe({ Self.focusedElements(in: root) }),
           let metadata = Self.attributes(window, Self.windowKeys + ["AXFrame"]),
           let bounds = Self.rect(metadata[6] as CFTypeRef) ?? frame(window)
     else {
@@ -1072,6 +1081,7 @@ import Carbon
     private let read: Action
     private var scheduledID: UUID?
     private var cancelScheduled: Action?
+    private var generation: UInt = 0
 
     init(enqueue: @escaping Enqueue = { delay, action in
       let task = Task { @MainActor in
@@ -1087,6 +1097,7 @@ import Carbon
     }
 
     func cancel() {
+      generation &+= 1
       let cancel = cancelScheduled
       scheduledID = nil
       cancelScheduled = nil
@@ -1100,6 +1111,20 @@ import Carbon
       read()
     }
 
+    // A synchronous AX call can process workspace notifications. If a switch
+    // or newer read intervened, leave its observer, timer and pending work alone.
+    func probe<Value>(_ operation: () throws -> Value?) -> (value: Value?, failed: Bool)? {
+      let started = generation
+      do {
+        let value = try operation()
+        return started == generation ? (value, false) : nil
+      } catch {
+        guard started == generation else { return nil }
+        cancel()
+        return (nil, true)
+      }
+    }
+
     func schedule(after delay: @autoclosure () -> Duration = .milliseconds(8)) {
       guard scheduledID == nil, shouldRefresh() else { return }
       let id = UUID()
@@ -1108,7 +1133,7 @@ import Carbon
         guard let self, self.scheduledID == id else { return }
         self.scheduledID = nil
         self.cancelScheduled = nil
-        if self.shouldRefresh() { self.read() }
+        if self.shouldRefresh() { self.refresh() }
       }
     }
   }
@@ -1210,7 +1235,9 @@ import Carbon
     let foreground = NSWorkspace.shared.frontmostApplication
     let supported = foreground?.bundleIdentifier.map { privacy.isSupportedBundle($0, config: configProvider()) } == true
     denied = false
-    let result = supported ? read() : nil
+    guard let (result, readFailed) = refreshSchedule.probe({
+      supported ? try AccessibilityRead.complete({ read() }) : nil
+    }) else { return }
     let old = previous
     if let result {
       endInterruption(returningTo: result.editor)
@@ -1222,11 +1249,15 @@ import Carbon
       } else if let previous, previous.isEmpty, previous.hasKeyboardFocus,
                 let active, let foreground, previous.bundleIdentifier == foreground.bundleIdentifier,
                 previous.processID == foreground.processIdentifier || foreground.processIdentifier == -1 {
-        retryInterruptedEditor(active.editor)
+        retryInterruptedEditor(active.editor, readFailed: readFailed)
+      } else if readFailed {
+        endInterruption()
       }
+      // Registering another observer also contacts the busy host. Wait
+      // for a successful read before subscribing again.
       // Stay subscribed to focus changes in an enabled app even on a non-chat tab.
       // No timers, AX reads or event taps are needed in other applications.
-      if supported, let pid = foreground?.processIdentifier, pid > 0 {
+      if supported, !readFailed, let pid = foreground?.processIdentifier, pid > 0 {
         observe(pid: pid, field: nil, window: nil)
       } else {
         detach()
@@ -1235,7 +1266,10 @@ import Carbon
     }
     if supported {
       // Some hosts omit AX notifications, especially during an Electron route transition.
-      let delay = observer == nil ? 0.25 : (result == nil ? 2.0 : 1.0)
+      let delay: TimeInterval
+      if readFailed { delay = 1 }
+      else if observer == nil { delay = 0.25 }
+      else { delay = result == nil ? 2 : 1 }
       timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
         MainActor.assumeIsolated { self?.refresh() }
       }

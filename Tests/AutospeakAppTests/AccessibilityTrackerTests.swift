@@ -430,6 +430,64 @@ final class AccessibilityTrackerTests: XCTestCase {
         XCTAssertEqual(reads, 2)
     }
 
+    @MainActor func testInterruptedProbeCannotReplaceOrCancelTheNewForegroundApp() {
+        for fails in [false, true] {
+            let queue = RefreshQueue()
+            var reads = 0
+            let schedule = AccessibilityTracker.RefreshSchedule(enqueue: queue.enqueue) { reads += 1 }
+            let result = schedule.probe { () throws -> Int? in
+                // Activation cancels the old window's work and queues the next read.
+                schedule.cancel()
+                schedule.schedule()
+                if fails { throw AutospeakError.captureUnavailable("Interrupted") }
+                return 1
+            }
+            XCTAssertNil(result)
+            queue.advance(by: .milliseconds(8))
+            XCTAssertEqual(reads, 1)
+        }
+    }
+
+    @MainActor func testReentrantRefreshSupersedesEvenASuccessfulOlderProbe() {
+        let queue = RefreshQueue()
+        var reads = 0
+        let schedule = AccessibilityTracker.RefreshSchedule(enqueue: queue.enqueue) { reads += 1 }
+        for immediate in [false, true] {
+            let stale = schedule.probe { () -> Int? in
+                if immediate { schedule.refresh() }
+                else {
+                    schedule.schedule()
+                    queue.advance(by: .milliseconds(8))
+                }
+                return 1
+            }
+            XCTAssertNil(stale)
+        }
+        XCTAssertEqual(reads, 2)
+    }
+
+    @MainActor func testFailedProbeDiscardsPendingHintsOnlyFromTheUnresponsiveApp() {
+        let queue = RefreshQueue()
+        var reads = 0
+        let schedule = AccessibilityTracker.RefreshSchedule(enqueue: queue.enqueue) { reads += 1 }
+        let failed = schedule.probe { () throws -> Int? in
+            schedule.schedule()
+            throw AutospeakError.captureUnavailable("Interrupted")
+        }
+        XCTAssertEqual(failed?.failed, true)
+        XCTAssertNil(failed?.value)
+        queue.advance(by: .milliseconds(8))
+        XCTAssertEqual(reads, 0)
+        let recovered = schedule.probe {
+            schedule.schedule()
+            return 2
+        }
+        XCTAssertEqual(recovered?.failed, false)
+        XCTAssertEqual(recovered?.value, 2)
+        queue.advance(by: .milliseconds(8))
+        XCTAssertEqual(reads, 1)
+    }
+
     @MainActor func testCancelledRefreshCannotClearNewWorkOrPreventImmediateRefresh() {
         let queue = RefreshQueue()
         var reads = 0

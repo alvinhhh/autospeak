@@ -83,9 +83,7 @@ private struct Node: ConversationElement {
     self.element = element
     // Only request an extra attribute inside an already identified container.
     let keys = attribute.map { Self.locationKeys + [$0] } ?? Self.locationKeys
-    var result: CFArray?
-    AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &result)
-    let attributes = result as? [Any] ?? []
+    let attributes = AccessibilityRead.attributes(element, keys) ?? []
     func at(_ index: Int) -> Any? { attributes.indices.contains(index) ? attributes[index] : nil }
     role = at(0) as? String ?? ""
     subrole = at(1) as? String ?? ""
@@ -278,7 +276,7 @@ private struct TranscriptRevision: @unchecked Sendable {
   private static func content(_ list: AXUIElement) -> String? {
     var range: CFTypeRef?
     var value: CFTypeRef?
-    guard !Task.isCancelled,
+    guard !Task.isCancelled, !AccessibilityRead.interrupted,
           AXUIElementCopyParameterizedAttributeValue(list, "AXTextMarkerRangeForUIElement" as CFString,
                                                       list, &range) == .success,
           let range, CFGetTypeID(range) == AXTextMarkerRangeGetTypeID(),
@@ -330,12 +328,13 @@ struct ConversationReader: Sendable {
   func read() throws -> ConversationRead {
     try Task.checkCancellation()
     guard anchor.path.count >= 3 else { return unavailable }
-    let result: ConversationRead
-    switch anchor.app {
-    case .messages: result = messages()
-    case .discord: result = discord()
-    case .instagram: result = instagram()
-    default: result = unavailable
+    let result = try AccessibilityRead.complete {
+      switch anchor.app {
+      case .messages: messages()
+      case .discord: discord()
+      case .instagram: instagram()
+      default: unavailable
+      }
     }
     try Task.checkCancellation()
     return result
@@ -783,9 +782,11 @@ struct ConversationReader: Sendable {
       return ConversationPage(messages: rows, reachedReadLimit: capped)
     }
     return ConversationPage(messages: rows) { [self, revision] in
-      guard !Task.isCancelled, CGPreflightScreenCaptureAccess(),
-            let current = transcriptPane(discord: true) else { return false }
-      return revision.matches(current, profile: discordProfile)
+      (try? AccessibilityRead.complete {
+        guard !Task.isCancelled, CGPreflightScreenCaptureAccess(),
+              let current = transcriptPane(discord: true) else { return false }
+        return revision.matches(current, profile: discordProfile)
+      }) ?? false
     }
   }
 
