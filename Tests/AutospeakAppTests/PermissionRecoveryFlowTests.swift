@@ -96,28 +96,43 @@ import XCTest
       isSecureField: false, isEmpty: true, placeholderValue: "iMessage", processID: 1234)
   }
 
-  func testSaved071ProfileKeepsRoutingAndShortcutsThroughPermissionRecovery() async throws {
+  private func load071Profile(automaticCLI: Bool = false) throws -> (AutospeakConfig, UserDefaults, Data) {
     let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
       .appendingPathComponent("Fixtures/Settings-0.7.1.json")
-    let bytes = try Data(contentsOf: file)
+    var bytes = try Data(contentsOf: file)
+    if automaticCLI {
+      // Change only keys present in the legacy format, without adding current defaults.
+      var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+      legacy["isEnabled"] = true
+      legacy["localInline"] = false
+      var conversation = try XCTUnwrap(legacy["conversationPreferences"] as? [String: Any])
+      conversation["automaticSuggestions"] = true
+      legacy["conversationPreferences"] = conversation
+      bytes = try JSONSerialization.data(withJSONObject: legacy)
+    }
     let name = "AutospeakUpgradeTests." + UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
-    defer { defaults.removePersistentDomain(forName: name) }
+    addTeardownBlock { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
     defaults.set(bytes, forKey: ConfigStore.key)
     let saved = ConfigStore.load(defaults)
+    XCTAssertFalse(saved.corruptedSavedData)
     let launch = SetupLaunch(saved: defaults.object(forKey: ConfigStore.key) != nil,
                              corrupted: saved.corruptedSavedData, started: false, simulated: false)
     XCTAssertFalse(launch.needsSetup)
-    let settings = saved.config
+    XCTAssertEqual(saved.config.provider, .claude)
+    XCTAssertEqual(saved.config.providerModel, "sonnet")
+    XCTAssertFalse(saved.config.conversation.prepareRecentReplies)
+    return (saved.config, defaults, bytes)
+  }
+
+  func testSaved071ProfileKeepsRoutingAndShortcutsThroughPermissionRecovery() async throws {
+    let (settings, defaults, bytes) = try load071Profile()
     XCTAssertFalse(settings.isEnabled)
     XCTAssertEqual(settings.enabledApps, [.messages])
     XCTAssertEqual(settings.debounceSeconds, 0.75)
-    XCTAssertEqual(settings.provider, .claude)
-    XCTAssertEqual(settings.providerModel, "sonnet")
     XCTAssertTrue(settings.usesLocalModel && settings.refreshesOnDevice && settings.temporaryLocalReplies)
     XCTAssertEqual(settings.conversation.historyMinutes, 37)
     XCTAssertFalse(settings.conversation.automaticSuggestions)
-    XCTAssertFalse(settings.conversation.prepareRecentReplies)
     XCTAssertTrue(settings.conversation.continueWhileTyping)
     XCTAssertFalse(settings.attachScreenshotForDetails)
 
@@ -158,6 +173,71 @@ import XCTest
     XCTAssertEqual(cli.requests, 1)
     XCTAssertEqual(coordinator.config, enabled)
     XCTAssertEqual(defaults.data(forKey: ConfigStore.key), bytes)
+  }
+
+  func testEnabled071CLIProfileKeepsAutomaticRepliesAndRefreshThroughPermissionRepair() async throws {
+    let (settings, defaults, bytes) = try load071Profile(automaticCLI: true)
+    XCTAssertTrue(settings.isEnabled)
+    XCTAssertTrue(settings.conversation.automaticSuggestions)
+    XCTAssertFalse(settings.usesLocalModel)
+    XCTAssertFalse(settings.refreshWithCodex)
+    XCTAssertFalse(settings.refreshesOnDevice)
+    XCTAssertTrue(settings.temporaryLocalReplies)
+
+    @MainActor final class Clock {
+      var now = Date(timeIntervalSinceReferenceDate: 1_000)
+    }
+    let clock = Clock()
+    let cli = RecoveryServices()
+    let coordinator = AutospeakCoordinator(config: settings, backend: cli, localBackend: nil,
+      capturer: cli, inserter: cli, clock: { MainActor.assumeIsolated { clock.now } })
+    let session = SettingsSession(config: settings, page: .setup, access: ready, local: .missing, models: [],
+      requestAccessibility: { XCTFail("Repair must not request new permission consent") },
+      requestRecording: { XCTFail("Repair must not request new permission consent") })
+    var finished: AutospeakConfig?
+    let guide = SetupGuide(config: settings, session: session, purpose: .repair, appURL: nil,
+      resolve: { _, _ in XCTFail("Repair must not choose another provider"); return nil },
+      openURL: { _ in XCTFail("Repair must not open settings automatically"); return false },
+      onRequest: { _ in XCTFail("Repair must not request new permission consent") },
+      onStart: { XCTFail("Returning users must bypass first-run consent") },
+      onFinish: { finished = $0; coordinator.config = $0 })
+    let recovery = MenuPermissionRecovery()
+    func check(_ access: SystemAccess) -> Bool {
+      recovery.apply(access, coordinator: coordinator, guide: guide, session: session,
+                     startTracking: {}, stopTracking: {}, record: { _, _ in })
+    }
+    func assertRouting(startingAt requests: Int) async {
+      await coordinator.handleFocusUpdate(snapshot())
+      await coordinator.pollCaptureIfNeeded()
+      clock.now = clock.now.addingTimeInterval(3)
+      await coordinator.pollCaptureIfNeeded()
+      XCTAssertEqual(cli.requests, requests + 1)
+      XCTAssertNotNil(coordinator.activeDisplayedToken)
+      await coordinator.handleKeyEvent(.keyR(modifiers: .option))
+      XCTAssertEqual(cli.requests, requests + 2)
+      XCTAssertNotNil(coordinator.activeDisplayedToken)
+      XCTAssertFalse(coordinator.showingTemporaryReply)
+      XCTAssertFalse(coordinator.showingLocalFallback)
+      XCTAssertNil(coordinator.lastErrorMessage)
+      XCTAssertEqual(coordinator.config, settings)
+      XCTAssertEqual(defaults.data(forKey: ConfigStore.key), bytes)
+    }
+
+    XCTAssertTrue(check(ready))
+    await assertRouting(startingAt: 0)
+    XCTAssertFalse(check(missing))
+    XCTAssertEqual(guide.stage, .screen)
+    XCTAssertNil(coordinator.activeDisplayedToken)
+    XCTAssertTrue(check(ready))
+    XCTAssertEqual(guide.stage, .apps)
+    XCTAssertTrue(guide.canContinue)
+    guide.advance()
+    XCTAssertEqual(finished, settings)
+    XCTAssertTrue(guide.requested.isEmpty)
+    XCTAssertEqual(session.local, .missing)
+    XCTAssertNil(session.downloadTask)
+    XCTAssertNil(session.loginTask)
+    await assertRouting(startingAt: 2)
   }
 
   func testRevocationCancelsPendingReplyAndRestorationRejectsItsLateCompletion() async throws {

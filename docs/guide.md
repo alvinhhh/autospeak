@@ -97,7 +97,7 @@ If Autospeak is missing, drag the app icon along the arrow into the list. If the
 
 If the switch is already on, click **Check Again**, then **Quit & Reopen**. If setup still stops at the same step, macOS may have an entry for an older build with a different signature.
 
-- **v0.7.1** — Choose **Check Again → Reset Access… → Reset & Reopen**. This clears only the current permission for Autospeak. Allow it again when setup reopens.
+- **v0.7.1 or later** — Choose **Check Again → Reset Access… → Reset & Reopen**. This clears only the current permission for Autospeak. Allow it again when setup reopens.
 - **v0.7.0** — Select Autospeak in the permission list, click **−**, then add the copy in Applications with **+**. If **−** is disabled, quit Autospeak. In Terminal, run only the [reset command](https://developer.apple.com/documentation/xcode/resetting-access-to-protected-resources-in-macos) for the blocked step, then reopen Autospeak.
 
 | Blocked step | Command |
@@ -110,6 +110,7 @@ If the switch is already on, click **Check Again**, then **Quit & Reopen**. If s
 Click the speech bubble in the menu bar and check the status.
 
 - **Waiting for a new message** or **Suggestion dismissed** — Press **Option–R** for another reply.
+- **Waiting for chat to load** — Leave the message field focused. Autospeak checks that the chat and draft still match before showing the reply.
 - **Waiting for an empty field** — To finish a single-line draft, turn on **Continue While Typing** and move the cursor to the end.
 - **Paused after screen lock** — If you’ve already unlocked your Mac, choose **Resume After Unlock**.
 

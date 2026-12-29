@@ -4,7 +4,7 @@ import AutospeakCore
 // Run on a fresh, disposable Mac. Inspect only the windows of the process we launch.
 @main struct FirstLaunch {
   static let bundleID = "com.alvin.autospeak"
-  enum Phase: String { case installer, installed, seed, replaced }
+  enum Phase: String { case installer, installed, seed, previous, update, replaced }
 
   // Use the bytes written by the previous release, even if the current
   // encoder or its defaults change. The workflow runs from the project root.
@@ -26,11 +26,11 @@ import AutospeakCore
     guard saved?["AutospeakSetupStarted"] == nil, saved?["AutospeakSetupRequested"] == nil else {
       throw Failure("Setup advanced without input")
     }
-    if phase == .replaced {
+    if phase == .previous || phase == .update || phase == .replaced {
       let original = try previousSettings().config
       guard let data = saved?["AutospeakConfig"] as? Data,
             try JSONDecoder().decode(AutospeakConfig.self, from: data) == original else {
-        throw Failure("The saved settings changed during reinstallation")
+        throw Failure("The saved settings changed during \(phase.rawValue)")
       }
     } else if saved?["AutospeakConfig"] != nil {
       throw Failure("Expected a fresh profile")
@@ -60,12 +60,12 @@ import AutospeakCore
       guard let defaults = UserDefaults(suiteName: bundleID) else { throw Failure("Cannot open test preferences") }
       defaults.set(try previousSettings().bytes, forKey: "AutospeakConfig")
       guard defaults.synchronize() else { throw Failure("Cannot save test preferences") }
-      try verifyProfile(.replaced)
+      try verifyProfile(.previous)
       print("Saved the paused 0.7.1 profile.")
       return
     }
 
-    let installer = phase == .installer
+    let installer = phase == .installer || phase == .update
     let title = installer ? "Install Autospeak" : "Set Up Autospeak"
     let folder = installer ? temporary + "/installer" : "/Applications"
     let url = URL(fileURLWithPath: folder, isDirectory: true).appendingPathComponent("Autospeak.app")

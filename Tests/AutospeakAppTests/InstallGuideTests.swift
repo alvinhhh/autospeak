@@ -15,6 +15,15 @@ import XCTest
   private let older = AppVersion(short: "0.6.0", build: "13")
   private let shipped = AppVersion(short: "0.7.1", build: "16")
 
+  private func packageVersion() throws -> AppVersion {
+    let root = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let data = try Data(contentsOf: root.appending(path: "scripts/packaging/Info.plist"))
+    let info = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+    return try AppVersion(short: XCTUnwrap(info["CFBundleShortVersionString"] as? String),
+                          build: XCTUnwrap(info["CFBundleVersion"] as? String))
+  }
+
   private final class Finder {
     var installed = [String: InstalledCopy]()
     var missing = Set<String>()
@@ -97,6 +106,27 @@ import XCTest
     setup.showInFinder()
     XCTAssertEqual(finder.quits, 1)
     XCTAssertEqual(finder.actions.count, 1)
+  }
+
+  func testPackagedUpdateFromPublishedRelease() throws {
+    let candidate = try packageVersion()
+    XCTAssertTrue(shipped.isOlder(than: candidate))
+    for source in [TemporaryCopy.diskImage(image), .translocated(original: download), .translocated(original: nil)] {
+      let finder = Finder()
+      let path = shared.appendingPathComponent("Autospeak.app").path
+      finder.installed[path] = .app(shipped)
+      let update = guide(source, finder, version: candidate)
+      XCTAssertEqual(update.status, .update(shipped))
+      finder.installed[path] = .incomplete(candidate)
+      update.refresh()
+      XCTAssertEqual(update.status, .incomplete)
+      XCTAssertEqual(guide(source, finder, version: shipped).status, .newerCopy)
+      finder.installed[path] = .app(candidate)
+      update.refresh()
+      XCTAssertEqual(update.status, .installed)
+      XCTAssertEqual(guide(source, finder, version: shipped).status, .installed)
+      XCTAssertTrue(finder.actions.isEmpty)
+    }
   }
 
   func testExistingInstallations() {
@@ -776,11 +806,11 @@ import XCTest
     let directory = URL(filePath: path, directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     _ = NSApplication.shared
-    func render(_ name: String, _ copy: TemporaryCopy, dark: Bool = false, compact: Bool = false,
+    func render(_ name: String, _ copy: TemporaryCopy, version: AppVersion? = nil, dark: Bool = false, compact: Bool = false,
                 _ prepare: (Finder) -> Void = { _ in }) async throws {
       let finder = Finder()
       prepare(finder)
-      let window = InstallView.window(guide(copy, finder))
+      let window = InstallView.window(guide(copy, finder, version: version))
       defer { window.close() }
       XCTAssertEqual(window.contentMinSize, SetupWindow.minimum)
       if compact { window.setContentSize(SetupWindow.minimum) }
@@ -803,9 +833,12 @@ import XCTest
     try await render("install-image", .diskImage(image))
     try await render("install-download", .translocated(original: download), dark: true)
     try await render("install-unknown", .translocated(original: nil))
-    try await render("install-update", .diskImage(image), dark: true) { $0.installed[app] = .app(self.older) }
-    try await render("install-update-open", .diskImage(image), dark: true, compact: true) {
-      $0.installed[app] = .app(self.older)
+    let candidate = try packageVersion()
+    try await render("install-update", .diskImage(image), version: candidate, dark: true) {
+      $0.installed[app] = .app(self.shipped)
+    }
+    try await render("install-update-open", .diskImage(image), version: candidate, dark: true, compact: true) {
+      $0.installed[app] = .app(self.shipped)
       $0.copies = [7]
     }
     try await render("install-name-taken", .diskImage(image)) { $0.installed[app] = .unrecognized }

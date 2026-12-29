@@ -135,24 +135,58 @@ jobs:
           "$RUNNER_TEMP/launch" installed
           exit "$guide"
 
-      - name: Replace the installed copy and verify 0.7.1 settings survive
+      - name: Upgrade the signed 0.7.1 app and verify saved settings
         shell: bash
         run: |
           set -euo pipefail
           [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]
           app=/Applications/Autospeak.app
           source scripts/packaging/common.sh
+          [[ "$build_number" =~ ^[0-9]+$ && "$build_number" -gt 16 ]]
+          # Verify the published image independently of the build under test.
+          previous="$RUNNER_TEMP/Autospeak-0.7.1-universal.dmg"
+          digest=539f59dd219c54de8e7146dec5e5eef229c059ab01f786440392db37a9d212bd
+          curl -q --fail --silent --show-error --location --proto '=https' --retry 3 \
+            "https://github.com/alvinhhh/autospeak/releases/download/v0.7.1/${previous##*/}" -o "$previous"
+          [[ "$(shasum -a 256 "$previous" | cut -d' ' -f1)" == "$digest" ]]
+          verify_release_team "$previous"
+          old="$RUNNER_TEMP/previous"
+          mkdir "$old"
+          hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$old" "$previous"
+          trap 'detach_test_image "$old"' EXIT
+          verify_image_layout "$old"
+          version=0.7.1 build_number=16 verify_app "$old/Autospeak.app" release universal
+
           mountpoint="$RUNNER_TEMP/installer"
-          "$RUNNER_TEMP/launch" seed
           hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$IMAGE"
-          trap 'detach_test_image "$mountpoint"' EXIT
+          cleanup_images() {
+            local status=$?
+            detach_test_image "$mountpoint" || status=1
+            detach_test_image "$old" || status=1
+            exit "$status"
+          }
+          trap cleanup_images EXIT
           [[ ! -L "$app" && "$(stat -f %u "$app")" == 0 ]]
           diff -qr --no-dereference "$mountpoint/Autospeak.app" "$app"
           sudo -n mv "$app" "$RUNNER_TEMP/original"
+          sudo -n ditto "$old/Autospeak.app" "$app"
+          sudo -n chown -Rh root:wheel "$app"
+          diff -qr --no-dereference "$old/Autospeak.app" "$app"
+          detach_test_image "$old"
+          trap 'detach_test_image "$mountpoint"' EXIT
+          "$RUNNER_TEMP/launch" seed
+          "$RUNNER_TEMP/launch" previous
+          "$RUNNER_TEMP/launch" update
+          [[ ! -L "$app" && "$(stat -f %u "$app")" == 0 ]]
+          codesign --verify --deep --strict --all-architectures "$app"
+          verify_release_team "$app"
+          sudo -n mv "$app" "$RUNNER_TEMP/replaced"
           sudo -n ditto "$mountpoint/Autospeak.app" "$app"
           sudo -n chown -Rh root:wheel "$app"
           detach_test_image "$mountpoint"
           trap - EXIT
+          diff -qr --no-dereference "$RUNNER_TEMP/original" "$app"
+          verify_bundle_permissions "$app"
           codesign --verify --deep --strict --all-architectures "$app"
           "$RUNNER_TEMP/launch" replaced
 
