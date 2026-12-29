@@ -32,7 +32,11 @@ import Foundation
     @Published public private(set) var localSuggestionCount = 0
     @Published public private(set) var preparedReplyCount = 0
     @Published public private(set) var personalMessageCount = 0
-    public var nextRequestDate: Date { max(detector.readyAt, automaticRetryDate, nextAllowedCaptureAt) }
+    private var nextDeadline: Date { max(detector.readyAt, automaticRetryDate, nextAllowedCaptureAt) }
+    public var nextRequestDelay: TimeInterval { max(0, nextDeadline.timeIntervalSince(clock())) }
+    public var nextRequestDate: Date {
+        nextDeadline == .distantFuture ? .distantFuture : wallClock().addingTimeInterval(nextRequestDelay)
+    }
     @Published public private(set) var lastErrorMessage: String?
     @Published public private(set) var latestComposerPatch: CGImage?
     @Published public private(set) var currentGenerationID: UInt64 = 0
@@ -159,6 +163,7 @@ import Foundation
     private let localBackend: (any SuggestionBackend)?
     private let capturer: any WindowContextCapturing
     private let inserter: any TextInserting
+    private let wallClock: @Sendable () -> Date
     private let clock: @Sendable () -> Date
     private let privacy = PrivacyGuard()
     private var detector = ChangeDetector()
@@ -252,15 +257,20 @@ import Foundation
         localBackend: (any SuggestionBackend)? = nil,
         capturer: any WindowContextCapturing,
         inserter: any TextInserting,
-        clock: @escaping @Sendable () -> Date = { Date() }
+        clock: (@Sendable () -> Date)? = nil,
+        schedulingClock: (@Sendable () -> Date)? = nil
     ) {
         self.config = config
         self.backend = backend
         self.localBackend = localBackend
         self.capturer = capturer
         self.inserter = inserter
-        self.clock = clock
-        self.prepared = PreparedReplies(clock: clock)
+        // A supplied test clock drives both timelines unless overridden.
+        // User changes to the system date affect only message selection.
+        let elapsed = ElapsedClock()
+        self.wallClock = clock ?? { Date() }
+        self.clock = schedulingClock ?? clock ?? { elapsed.now }
+        self.prepared = PreparedReplies(clock: self.clock)
         self.preparationEnabled = Self.canPrepare(config)
         status = config.isEnabled ? .idle : .paused
     }
@@ -364,8 +374,8 @@ import Foundation
         guard config.usesLocalModel, let localBackend, awaitingDebounce, !isBusy, !isDetailsOpen,
               let snapshot = activeSnapshot, let app = activeApp, let entry = ticket(for: snapshot),
               !prepared.mayRestore(chat: entry.chat), currentBundle == nil, dismissedFingerprint == nil,
-              nextRequestDate < entry.expires, allowsLocalPreparation() else { return }
-        let delay = max(0, nextRequestDate.timeIntervalSince(clock()))
+              nextDeadline < entry.expires, allowsLocalPreparation() else { return }
+        let delay = nextRequestDelay
         guard delay <= config.conversation.localEmptyDelay else { return }
         let request = SuggestionRequest(
             generationID: currentGenerationID, app: app, windowTitle: "", ocrTranscript: transcript,
@@ -561,8 +571,10 @@ import Foundation
         guard preparationEnabled || restoringEditor, snapshot.windowID != nil,
               snapshot.processID > 0, let app = activeApp, history.incomingID != nil,
               !history.latestIsOutgoing, history.turns.last?.author.isIncoming == true,
-              let checked = history.checkedPage, let end = history.validThrough, end > clock(), !transcript.isEmpty,
+              let checked = history.checkedPage, let end = history.validThrough, !transcript.isEmpty,
               !transcript.contains("[REDACTED]") else { return nil }
+        let remaining = end.timeIntervalSince(wallClock())
+        guard remaining > 0 else { return nil }
         if readingForDraft {
             guard config.conversation.continueWhileTyping, snapshot.draft != nil,
                   let incoming = history.incomingID, !answered(incoming, in: snapshot),
@@ -585,7 +597,7 @@ import Foundation
         default: return nil
         }
         return .init(chat: conversationID(for: snapshot), revision: history.textFingerprint,
-                     expires: min(end, clock().addingTimeInterval(restoringEditor ? 1 : PreparedReplies.lifetime)),
+                     expires: clock().addingTimeInterval(min(remaining, restoringEditor ? 1 : PreparedReplies.lifetime)),
                      checkedPage: checked)
     }
 
@@ -798,7 +810,7 @@ import Foundation
         let chat = conversationID(for: snapshot)
         let checked = preparationEnabled && contextSummary == nil ? prepared.checkedPage(for: chat) : nil
         let now = clock()
-        let result = history.read(capture, identity: chat, now: now, settings: config.conversation,
+        let result = history.read(capture, identity: chat, now: wallClock(), settings: config.conversation,
                                   previouslyChecked: checked)
         observeAnswer(on: capture.page, chat: chat, focus: snapshot.focusToken, now: now)
         if result.summary != contextSummary { contextSummary = result.summary }
@@ -829,9 +841,9 @@ import Foundation
     }
 
     private func samePage(as generation: UInt64) async -> Bool {
-        guard history.canReusePage(at: clock()),
+        guard history.canReusePage(at: wallClock()),
               let verifyCurrentPage, await verifyCurrentPage() else { return false }
-        return generation == detector.generationID && !Task.isCancelled && history.canReusePage(at: clock())
+        return generation == detector.generationID && !Task.isCancelled && history.canReusePage(at: wallClock())
     }
 
     private func display(_ bundle: SuggestionBundle, for snapshot: FocusedComposerSnapshot, hash: String, local: Bool) {

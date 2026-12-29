@@ -36,7 +36,7 @@ final class PermissionPollingTests: XCTestCase {
             let minimizedAt = start.addingTimeInterval(0.1)
             XCTAssertTrue(update([minimized, hidden], at: minimizedAt))
             XCTAssertNil(schedule.deadline)
-            XCTAssertNil(schedule.fireDate(now: minimizedAt))
+            XCTAssertNil(schedule.fireDelay(now: minimizedAt))
             XCTAssertFalse(update([minimized, hidden], at: minimizedAt))
 
             let restoredAt = start.addingTimeInterval(10)

@@ -344,7 +344,7 @@ import AutospeakCore
         let request = Task {
             await c.pollCaptureIfNeeded(incomingHint: true)
             if c.awaitingDebounce {
-                let delay = max(0, c.nextRequestDate.timeIntervalSinceNow)
+                let delay = c.nextRequestDelay
                 if delay <= 3 {
                     try? await Task.sleep(for: .seconds(delay))
                     if !Task.isCancelled { await c.pollCaptureIfNeeded() }

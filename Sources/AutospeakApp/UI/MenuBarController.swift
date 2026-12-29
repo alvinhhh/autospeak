@@ -65,8 +65,8 @@ struct MenuTickSchedule {
     return deadline != previous
   }
 
-  func fireDate(now: Date) -> Date? {
-    deadline.map { max($0, now.addingTimeInterval(0.01)) }
+  func fireDelay(now: Date) -> TimeInterval? {
+    deadline.map { max(0.01, $0.timeIntervalSince(now)) }
   }
 
   mutating func consume() {
@@ -141,6 +141,7 @@ struct MenuTickSchedule {
   private var settings: NSWindow?
   private var session: SettingsSession?
   private var timer: Timer?
+  private let pollClock = ElapsedClock()
   private var tickSchedule = MenuTickSchedule()
   private var draftTiming = DraftPresentationTiming()
   private var deferredRender: Task<Void, Never>?
@@ -267,7 +268,7 @@ struct MenuTickSchedule {
       self.quickPollTask = nil
       // Leave a recovery check even if a Tab insertion is still finishing.
       self.pollNumber &+= 1
-      self.nextPoll = Date().addingTimeInterval(self.c.config.conversation.checkInterval)
+      self.nextPoll = self.pollClock.now.addingTimeInterval(self.c.config.conversation.checkInterval)
       self.keyboard.update(self.c, enabled: false, ghostRendered: false, isGhostTruncated: false,
                            transitioningTo: snapshot)
       if !keepPreview {
@@ -401,15 +402,16 @@ struct MenuTickSchedule {
     // The window server can order a transient panel out without changing
     // the SwiftUI model. Re-present it only after a successful page check.
     if c.activeGhostText != nil, overlay?.isPresented == false { renderInline() }
-    nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
+    let now = pollClock.now
+    nextPoll = now.addingTimeInterval(c.config.conversation.checkInterval)
     if c.awaitingDebounce {
-      nextPoll = min(nextPoll, max(Date().addingTimeInterval(0.01), c.nextRequestDate))
+      nextPoll = min(nextPoll, now.addingTimeInterval(max(0.01, c.nextRequestDelay)))
     }
     scheduleTick()
   }
 
   private func scheduleTick() {
-    let now = Date()
+    let now = pollClock.now
     let waitingOnPermission = MenuTickSchedule.needsPermissionPolling(
       permissionsMissing: permissionState.contains(false), enabled: c.config.isEnabled,
       windows: [setupWindow, settings].compactMap { window in
@@ -424,8 +426,8 @@ struct MenuTickSchedule {
                               nextPoll: canPoll ? nextPoll : nil) else { return }
     timer?.invalidate()
     timer = nil
-    guard let fireDate = tickSchedule.fireDate(now: now) else { return }
-    let timer = Timer(fire: fireDate, interval: 0, repeats: false) { [weak self] fired in
+    guard let delay = tickSchedule.fireDelay(now: pollClock.now) else { return }
+    let timer = Timer(timeInterval: delay, repeats: false) { [weak self] fired in
       let firedID = ObjectIdentifier(fired)
       MainActor.assumeIsolated {
         guard let self, self.timer.map(ObjectIdentifier.init) == firedID else { return }
@@ -434,7 +436,7 @@ struct MenuTickSchedule {
         self.tick()
       }
     }
-    timer.tolerance = min(0.075, fireDate.timeIntervalSince(now) * 0.05)
+    timer.tolerance = min(0.075, delay * 0.05)
     self.timer = timer
     RunLoop.main.add(timer, forMode: .default)
   }
@@ -475,8 +477,9 @@ struct MenuTickSchedule {
       return
     }
     if snapshot.hasKeyboardFocus { keyboard.start() }
-    if c.showingTemporaryReply, !c.isCheckingPage, Date() >= nextPoll {
-      nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
+    let now = pollClock.now
+    if c.showingTemporaryReply, !c.isCheckingPage, now >= nextPoll {
+      nextPoll = now.addingTimeInterval(c.config.conversation.checkInterval)
       Task { [weak self] in
         guard let self, self.latest == snapshot else { return }
         await self.c.checkIncomingWhileGenerating()
@@ -484,16 +487,16 @@ struct MenuTickSchedule {
           await self.poll(incomingHint: true)
         }
       }
-    } else if Date() >= nextPoll && !c.isBusy && !c.isDetailsOpen {
+    } else if now >= nextPoll && !c.isBusy && !c.isDetailsOpen {
       // Reserve the retry before queuing work so this tick does not schedule another immediate poll.
-      nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
+      nextPoll = now.addingTimeInterval(c.config.conversation.checkInterval)
       Task { [weak self] in await self?.poll() }
     }
   }
 
   private func render() {
     if nextPoll == .distantFuture && (!c.isBusy || c.showingTemporaryReply) && c.isGhostVisible && !c.isDetailsOpen {
-      nextPoll = Date().addingTimeInterval(c.config.conversation.checkInterval)
+      nextPoll = pollClock.now.addingTimeInterval(c.config.conversation.checkInterval)
       scheduleTick()
     }
     renderInline()
