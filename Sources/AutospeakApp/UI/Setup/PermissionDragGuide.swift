@@ -36,21 +36,15 @@ struct PermissionPlacement: Equatable {
                       to: CGPoint(x: tip.x - area.minX, y: area.maxY - tip.y), lift: 62)
   }
 
-  /// Window bounds are available before either permission is granted. Never
-  /// capture the screen or inspect the contents of the user's permissions list.
-  static func settingsFrame(in windows: [NSDictionary], pid: pid_t, primaryTop: CGFloat,
-                            permission: MacPermission, localizedTitles: [String] = []) -> CGRect? {
-    settingsWindow(in: windows, pid: pid, primaryTop: primaryTop, permission: permission,
-                   localizedTitles: localizedTitles)?.frame
-  }
-
   struct SettingsWindow {
     let frame: CGRect
     let identified: Bool
   }
 
+  /// Window bounds are available before either permission is granted. Never
+  /// capture the screen or inspect the contents of the user's permissions list.
   static func settingsWindow(in windows: [NSDictionary], pid: pid_t, primaryTop: CGFloat,
-                             permission: MacPermission, localizedTitles: [String] = []) -> SettingsWindow? {
+                             titles: [String]) -> SettingsWindow? {
     var pane: SettingsWindow?
     for row in windows {
       guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
@@ -66,7 +60,6 @@ struct PermissionPlacement: Equatable {
       // Before Screen Recording is granted macOS can omit the window name.
       // When a title is available, check it even on a non-English Mac.
       let title = (row[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      let titles = [permission.name] + localizedTitles
       if !title.isEmpty && !titles.contains(where: { title.caseInsensitiveCompare($0) == .orderedSame }) {
         return nil
       }
@@ -75,24 +68,6 @@ struct PermissionPlacement: Equatable {
     }
     return pane
   }
-
-  // Use the system's translation when present. These optional resources vary
-  // by OS release, so always keep the built-in pane names as a fallback.
-  static let paneTitles: [MacPermission: [String]] = {
-    let settings = Bundle(path: "/System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex")
-    func labels(_ keys: [String]) -> [String] {
-      keys.compactMap { key in
-        guard let label = settings?.localizedString(forKey: key, value: nil, table: nil),
-              !label.isEmpty, label != key else { return nil }
-        return label
-      }
-    }
-    return [
-      .screen: ["Screen Recording", "Screen & System Audio Recording"] +
-        labels(["SCREEN_CAPTURE_HEADER", "SCREENANDAUDIOCAPTURE", "SCREEN_CAPTURE"]),
-      .accessibility: ["Accessibility", "Device Control and Data Access"] + labels(["ACCESSIBILITY"])
-    ]
-  }()
 }
 
 struct DragTile: View {
@@ -221,7 +196,7 @@ struct DragTile: View {
     guard let top = screens.first?.frame.maxY,
           let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0) as? [NSDictionary],
           let window = PermissionPlacement.settingsWindow(in: windows, pid: active.processIdentifier,
-            primaryTop: top, permission: permission, localizedTitles: PermissionPlacement.paneTitles[permission] ?? [])
+            primaryTop: top, titles: permission.pane.titles)
     else { return nil }
     return screens.lazy.compactMap { PermissionPlacement(settings: window.frame, visible: $0.visibleFrame) }
       .first.map { Target(placement: $0, identified: window.identified) }

@@ -311,8 +311,39 @@ import XCTest
   }
 
   private func locate(_ windows: [NSDictionary], permission: MacPermission = .screen, translated: [String] = []) -> CGRect? {
-    PermissionPlacement.settingsFrame(in: windows, pid: 45, primaryTop: 900, permission: permission,
-      localizedTitles: translated + (PermissionPlacement.paneTitles[permission] ?? []))
+    PermissionPlacement.settingsWindow(in: windows, pid: 45, primaryTop: 900,
+      titles: permission.pane.titles + translated)?.frame
+  }
+
+  func testDragGuideUsesTheSetupLabelAndOnlyAliasesForTheRequestedPane() throws {
+    let bounds = CGRect(x: 140, y: 100, width: 740, height: 640)
+    for permission in MacPermission.allCases {
+      let other: MacPermission = permission == .screen ? .accessibility : .screen
+      XCTAssertEqual(permission.name, permission.pane.name)
+      XCTAssertTrue(permission.pane.titles.contains(permission.name))
+      for title in permission.pane.titles {
+        let windows = [window(bounds, title: title)]
+        let pane = try XCTUnwrap(PermissionPlacement.settingsWindow(
+          in: windows, pid: 45, primaryTop: 900, titles: permission.pane.titles))
+        XCTAssertTrue(pane.identified)
+        XCTAssertNil(locate(windows, permission: other))
+        XCTAssertNil(locate([window(bounds, title: title + " Shortcuts")], permission: permission))
+      }
+    }
+  }
+
+  func testMissingSystemResourcesKeepEnglishPermissionNames() {
+    let screen = PermissionPane.screenRecording(in: nil)
+    let control = PermissionPane.deviceControl(in: nil)
+    XCTAssertEqual(screen.name, "Screen & System Audio Recording")
+    XCTAssertTrue(screen.titles.contains("Screen Recording"))
+    if #available(macOS 27, *) {
+      XCTAssertEqual(control.name, "Device Control and Data Access")
+    } else {
+      XCTAssertEqual(control.name, "Accessibility")
+    }
+    XCTAssertTrue(control.titles.contains("Accessibility"))
+    XCTAssertTrue(control.titles.contains("Device Control and Data Access"))
   }
 
   func testSettingsGeometryUsesTheUpperListOnEachDisplay() throws {
@@ -501,7 +532,7 @@ import XCTest
       let state = DragTarget()
       let start = state.time
       let pane = try XCTUnwrap(PermissionPlacement.settingsWindow(in: [window(bounds, title: title)],
-        pid: 45, primaryTop: 900, permission: .screen))
+        pid: 45, primaryTop: 900, titles: PermissionPane.screen.titles))
       XCTAssertFalse(pane.identified)
       let layout = try XCTUnwrap(PermissionPlacement(settings: pane.frame, visible: display))
       state.target = .init(placement: layout, identified: pane.identified)
@@ -538,7 +569,7 @@ import XCTest
     let start = state.time
     state.windows = [window(bounds)]
     let guide = PermissionDragGuide(now: { state.time }, target: { permission in
-      PermissionPlacement.settingsWindow(in: state.windows, pid: 45, primaryTop: 900, permission: permission)
+      PermissionPlacement.settingsWindow(in: state.windows, pid: 45, primaryTop: 900, titles: permission.pane.titles)
         .flatMap { pane in
           PermissionPlacement(settings: pane.frame, visible: display).map {
             .init(placement: $0, identified: pane.identified)

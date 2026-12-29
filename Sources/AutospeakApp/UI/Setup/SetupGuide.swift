@@ -6,14 +6,8 @@ enum MacPermission: String, CaseIterable, Sendable {
   case screen = "Privacy_ScreenCapture"
   case accessibility = "Privacy_Accessibility"
 
-  var name: String {
-    switch self {
-    case .screen: "Screen & System Audio Recording"
-    case .accessibility:
-      if #available(macOS 27, *) { "Device Control and Data Access" }
-      else { "Accessibility" }
-    }
-  }
+  var pane: PermissionPane { self == .screen ? .screen : .accessibility }
+  var name: String { pane.name }
 
   var settingsURL: URL {
     URL(string: "x-apple.systempreferences:com.apple.preference.security?" + rawValue)!
