@@ -101,6 +101,8 @@ If the switch is already on, click **Check Again**, then **Quit & Reopen**. If s
 
 Check the menu bar for **Paused** and the app list in **Apps & Privacy**. Click the message field and press **Option–R**. For older messages, check the [history window](privacy.md#message-history).
 
+If the menu still says **Paused after screen lock** after you unlock your Mac, choose **Resume After Unlock**.
+
 ### Autospeak replies to your own Discord messages
 
 Under **Apps & Privacy → Discord nicknames**, enter the name you use on each server. Autospeak treats exact matches as your messages. It can confuse people with the same name.

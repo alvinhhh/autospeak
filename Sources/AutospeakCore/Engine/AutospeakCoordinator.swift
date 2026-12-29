@@ -194,7 +194,10 @@ import Foundation
         }
     }
     private var incomingTail: IncomingTail?
-    private var isInserting = false
+    // Readback can finish after the user has left the editor. Only its own
+    // generation can finish the pending edit or offer a manual copy.
+    private var insertingGeneration: UInt64?
+    private var isInserting: Bool { insertingGeneration != nil }
     private var consecutiveFailures = 0
     private var inlineFailures = AutomaticReplyFailures()
     private var failedInput: AutomaticReplyFailures.Key?
@@ -370,7 +373,8 @@ import Foundation
         updateStatus()
     }
 
-    private func dismiss(conversationKey: String? = nil) {
+    private func dismiss(conversationKey: String? = nil, keepingReadback: Bool = false) {
+        if !keepingReadback { insertingGeneration = nil }
         failedInput = nil
         invalidate(conversationKey: conversationKey)
         transcript = ""
@@ -657,7 +661,11 @@ import Foundation
             // Edits invalidate the generation and debounce candidate, but the
             // window and chat identity still have the same opaque digest.
             if !newConversation { detector.restartDebounce() }
-            dismiss(conversationKey: newConversation ? key(snapshot) : nil)
+            // The accepted text can change the value and wrap the input before
+            // readback. A send, cleared field or explicit dismissal ends it.
+            let cleared = old?.isEmpty == false && snapshot.isEmpty
+            dismiss(conversationKey: newConversation ? key(snapshot) : nil,
+                    keepingReadback: !newConversation && snapshot.hasKeyboardFocus && !cleared)
             nextAllowedCaptureAt = .distantPast
             prepareDraftRead(snapshot)
             memoryClearEpoch &+= 1
@@ -1726,6 +1734,7 @@ import Foundation
 
     public func closeDetails(in session: DetailsSession) {
         guard isDetailsOpen, session == detailsSession else { return }
+        insertingGeneration = nil
         isDetailsOpen = false
         previewedTruncatedSuggestion = nil
         pendingManualCopyReply = nil
@@ -1772,8 +1781,10 @@ import Foundation
         let matchesPreview = previewedTruncatedSuggestion.map { $0.id == token.suggestionID && $0.text == token.text } == true
         guard matchesBundle || matchesPreview else { return false }
         keepTemporaryReply()
-        isInserting = true
-        defer { isInserting = false }
+        insertingGeneration = token.generationID
+        defer {
+            if insertingGeneration == token.generationID { insertingGeneration = nil }
+        }
         if pageVerified { return await insert(token.text, into: snapshot, via: edit ?? inserter) }
         if await samePage(as: token.generationID) {
             guard matchesLiveFocus(snapshot, requireInlineTarget: true) else { return false }
@@ -1829,6 +1840,7 @@ import Foundation
         isGhostVisible = false
         let generation = currentGenerationID
         let result = await edit.insertAndCheck(text, into: snapshot)
+        guard insertingGeneration == generation, !Task.isCancelled else { return result == .verified }
         if result == .editorChanged, let app = activeApp {
             guard let current = activeSnapshot, current.matchesFocusTarget(snapshot, allowInputReflow: true) else { return false }
             if let focusRevalidator {
@@ -1838,6 +1850,7 @@ import Foundation
                 // Readback can beat the editor's value-change notification.
                 // Bind recovery to the edited field so that notification doesn't clear it.
                 if !live.matchesComposer(current) { await handleFocusUpdate(live) }
+                guard insertingGeneration == generation, !Task.isCancelled else { return false }
             }
             // Do not cover a populated composer or encourage a duplicate paste.
             dismiss()

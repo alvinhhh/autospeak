@@ -168,12 +168,7 @@ struct MenuTickSchedule {
   private let setupRelaunch = SetupRelaunch()
   private var firstRunTip: NSPopover?
   private var memoryPressure: DispatchSourceMemoryPressure?
-  private var suspendedUntil: Set<Notification.Name> = []
-  private static let suspensionEvents: [Notification.Name: Notification.Name] = [
-    NSWorkspace.willSleepNotification: NSWorkspace.didWakeNotification,
-    NSWorkspace.screensDidSleepNotification: NSWorkspace.screensDidWakeNotification,
-    NSWorkspace.sessionDidResignActiveNotification: NSWorkspace.sessionDidBecomeActiveNotification
-  ]
+  private let chatSession = ChatSessionMonitor()
 
   private func details() -> DetailsPopoverPanel {
     if let detailPanel { return detailPanel }
@@ -187,7 +182,10 @@ struct MenuTickSchedule {
     return panel
   }
   lazy var keyboard = KeyboardInterceptor { [weak self] delivery in
-    guard let self else { return }
+    guard let self, !self.chatSession.isSuspended else {
+      delivery.acceptedKey?.cancel()
+      return
+    }
     switch delivery.event {
     case .mouseClick, .scrollOrWindowMoved:
       self.tracker.recheckAfterPointer()
@@ -275,9 +273,7 @@ struct MenuTickSchedule {
       inserter: inserter
     )
     super.init()
-    for event in Array(Self.suspensionEvents.keys) + Array(Self.suspensionEvents.values) {
-      NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sessionChanged(_:)), name: event, object: nil)
-    }
+    chatSession.onChange = { [weak self] suspended in self?.sessionChanged(suspended: suspended) }
     let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
     pressure.setEventHandler { [weak self] in
       MainActor.assumeIsolated {
@@ -348,7 +344,7 @@ struct MenuTickSchedule {
       if snapshot.hasKeyboardFocus { self.keyboard.start() }
     }
     tracker.onSnapshotChange = { [weak self] snapshot in
-      guard let self else { return }
+      guard let self, !self.chatSession.isSuspended else { return }
       guard let snapshot else {
         self.dropFocus(appSwitch: false)
         // Finish any synchronous focus reset before stopping the tracker.
@@ -439,21 +435,17 @@ struct MenuTickSchedule {
     scheduleTick()
   }
 
-  @objc private func sessionChanged(_ event: Notification) {
-    if let wake = Self.suspensionEvents[event.name] {
-      suspendedUntil.insert(wake)
-      guard suspendedUntil.count == 1 else { return }
-      permissionDrag?.dismiss()
-      timer?.invalidate()
-      timer = nil
-      tickSchedule.consume()
-      permissionRecovery.suspend()
-      tracker.stop()
-      dropFocus(appSwitch: false)
-      localBackend?.unload()
-    } else if suspendedUntil.remove(event.name) != nil, suspendedUntil.isEmpty {
-      tick()
-    }
+  private func sessionChanged(suspended: Bool) {
+    guard suspended else { tick(); return }
+    timer?.invalidate()
+    timer = nil
+    tickSchedule.consume()
+    permissionRecovery.suspend()
+    tracker.stop()
+    dropFocus(appSwitch: false)
+    detailPanel?.panel.orderOut(nil)
+    permissionDrag?.dismiss()
+    localBackend?.unload()
   }
 
   // Keep the exact pixels and tap tokens paired while OCR rechecks the visible reply.
@@ -509,13 +501,14 @@ struct MenuTickSchedule {
   }
 
   private var chatDemand: MenuTickSchedule.ChatDemand? {
-    guard permissionRecovery.tracking, let latest, suspendedUntil.isEmpty, c.config.isEnabled else { return nil }
+    guard permissionRecovery.tracking, let latest, !chatSession.isSuspended, c.config.isEnabled else { return nil }
     return .init(hasActiveSnapshot: c.activeSnapshot != nil, canSuggestInline: latest.canSuggestInline,
                  needsInlineCheck: c.needsInlineCheck, busy: c.isBusy, detailsOpen: c.isDetailsOpen,
                  temporaryReply: c.showingTemporaryReply, checkingPage: c.isCheckingPage)
   }
 
   private func scheduleTick() {
+    guard !chatSession.isSuspended else { return }
     let now = pollClock.now
     let waitingOnPermission = permissionRecovery.needsPolling(
       enabled: c.config.isEnabled,
@@ -525,7 +518,7 @@ struct MenuTickSchedule {
       })
     let demand = chatDemand
     if demand?.wantsTranscript != true { tracker.cancelTranscriptCheck() }
-    guard tickSchedule.update(now: now, chat: demand, waitingOnPermission: suspendedUntil.isEmpty && waitingOnPermission,
+    guard tickSchedule.update(now: now, chat: demand, waitingOnPermission: waitingOnPermission,
                               guidingPermission: guide?.stage.permission != nil, nextPoll: nextPoll) else { return }
     timer?.invalidate()
     timer = nil
@@ -545,7 +538,7 @@ struct MenuTickSchedule {
   }
 
   private func tick() {
-    guard suspendedUntil.isEmpty else { return }
+    guard !chatSession.isSuspended else { return }
     defer { scheduleTick() }
     let ax = AXIsProcessTrusted()
     let sc = capture.hasScreenRecordingPermission()
@@ -589,6 +582,7 @@ struct MenuTickSchedule {
   }
 
   private func render() {
+    guard !chatSession.isSuspended else { return }
     if nextPoll == .distantFuture && (!c.isBusy || c.showingTemporaryReply) && c.isGhostVisible && !c.isDetailsOpen {
       nextPoll = pollClock.now.addingTimeInterval(c.config.conversation.checkInterval)
     }
@@ -660,7 +654,9 @@ struct MenuTickSchedule {
     }
 
     let status: String
-    if corruptedConfigOnLaunch && !c.config.isEnabled {
+    if chatSession.waitingForUnlockOnly {
+      status = "Paused after screen lock"
+    } else if corruptedConfigOnLaunch && !c.config.isEnabled {
       status = "Settings reset · Run Setup"
     } else if needsSetup || permissionState?.ready == false {
       status = "Setup needed"
@@ -681,6 +677,9 @@ struct MenuTickSchedule {
       }
     }
     label(cliBackend == nil ? "Simulation · " + status : status)
+    if chatSession.waitingForUnlockOnly {
+      action("Resume After Unlock", #selector(resumeAfterUnlock), "lock.open")
+    }
     if c.showingLocalFallback, let message = c.lastErrorMessage { label(message) }
     if needsSetup {
       action("Set Up Autospeak…", #selector(openSetup), "slider.horizontal.3", key: ",")
@@ -728,6 +727,10 @@ struct MenuTickSchedule {
     action("Settings…", #selector(openSettings), "gearshape", key: ",")
     menu.addItem(.separator())
     action("Quit Autospeak", #selector(quit), key: "q")
+  }
+
+  @objc private func resumeAfterUnlock() {
+    chatSession.resumeAfterLock()
   }
 
   @objc func toggleTemporary() {

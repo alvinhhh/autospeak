@@ -8,7 +8,8 @@ import Carbon
 final class TextInsertionService: TextInserting {
   private weak var tracker: AccessibilityTracker?
   private let acceptedKey: AcceptedKeyText?
-  private var isInserting = false
+  private var writing = false
+  private var readbackID: UInt64 = 0
 
   init(tracker: AccessibilityTracker, acceptedKey: AcceptedKeyText? = nil) {
     self.acceptedKey = acceptedKey
@@ -20,10 +21,41 @@ final class TextInsertionService: TextInserting {
   }
 
   func insertAndCheck(_ text: String, into snapshot: FocusedComposerSnapshot) async -> InsertionResult {
-    guard !Task.isCancelled, !isInserting else { return .failed }
-    isInserting = true
-    defer { isInserting = false }
+    await performEdit { write(text, into: snapshot) }
+  }
 
+  struct Readback {
+    let check: @MainActor (_ current: () -> Bool) async -> InsertionResult
+    let verified: @MainActor () -> Void
+  }
+
+  // Only the write is exclusive. A newly authorized edit can start while
+  // Messages is still reporting the previous value. The old check must
+  // neither read the new field nor move its caret.
+  func performEdit(_ write: () -> Readback?) async -> InsertionResult {
+    guard !Task.isCancelled, !writing else { return .failed }
+    writing = true
+    let readback = write()
+    writing = false
+    guard let readback else { return .failed }
+    readbackID &+= 1
+    let id = readbackID
+    func current() -> Bool { readbackID == id && !Task.isCancelled }
+    let result = await readback.check(current)
+    guard current() else { return .failed }
+    switch result {
+    case .verified:
+      readback.verified()
+      RuntimeDiagnostics.record("Insertion", "Draft insertion verified")
+    case .editorChanged:
+      RuntimeDiagnostics.record("Insertion", "The editor changed after the approved edit")
+    case .failed:
+      RuntimeDiagnostics.record("Insertion", "The composer did not confirm insertion. Use Copy in Details.", issue: true)
+    }
+    return result
+  }
+
+  private func write(_ text: String, into snapshot: FocusedComposerSnapshot) -> Readback? {
     let clean = DraftCompletion.cleanInsertion(text, continuing: snapshot.draft != nil)
     guard !clean.isEmpty,
           snapshot.canSuggestInline, snapshot.hasKeyboardFocus,
@@ -32,7 +64,7 @@ final class TextInsertionService: TextInserting {
           !IsSecureEventInputEnabled(),
           let tracker,
           let field = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: true)
-    else { return .failed }
+    else { return nil }
 
     // Direct AXValue changes can leave a web editor's document out of sync with
     // its internal model. Prefer the accepting key's original input path.
@@ -53,7 +85,7 @@ final class TextInsertionService: TextInserting {
         // after the query, before reading its contents and writing.
         guard !Task.isCancelled, !IsSecureEventInputEnabled(),
               let verified = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: true),
-              CFEqual(verified, field) else { return .failed }
+              CFEqual(verified, field) else { return nil }
       }
       let selection = nativeAXEdit ? nil : AccessibilityTracker.selection(field)
       if !nativeAXEdit {
@@ -61,24 +93,24 @@ final class TextInsertionService: TextInserting {
           guard let selection, let live = AccessibilityTracker.attr(field, "AXValue") as? String,
                 let current = AccessibilityTracker.draftText(live, selection: selection, web: snapshot.axRole == "AXTextArea"),
                 current.utf16.elementsEqual(draft.utf16)
-          else { return .failed }
+          else { return nil }
         } else if let selection, selection.length != 0 {
-          return .failed
+          return nil
         }
         // Selection and value reads can block while focus moves within the
         // same process. A PID check on the keyboard thread can't catch that.
-        guard Self.stillFocused(field) else { return .failed }
+        guard Self.stillFocused(field) else { return nil }
       }
       if let acceptedKey {
         guard snapshot.axRole == "AXTextArea", key == kAXSelectedTextAttribute,
               let selection, selection.length == 0,
-              acceptedKey.authorize(clean, processID: snapshot.processID) else { return .failed }
+              acceptedKey.authorize(clean, processID: snapshot.processID) else { return nil }
       } else {
         let insertion = key == kAXSelectedTextAttribute ? clean : expected
         if nativeAXEdit {
           guard Self.canInsertNative(draft: snapshot.draft, stillFocused: { Self.stillFocused(field) }, read: {
             Self.readNativeInsertionState(field, role: snapshot.axRole)
-          }, canEdit: { !Task.isCancelled && !IsSecureEventInputEnabled() }) else { return .failed }
+          }, canEdit: { !Task.isCancelled && !IsSecureEventInputEnabled() }) else { return nil }
         }
         let status = AXUIElementSetAttributeValue(field, key as CFString, insertion as CFString)
         // A timed-out write can still reach the editor. Only an explicit
@@ -92,10 +124,11 @@ final class TextInsertionService: TextInserting {
         let value = AccessibilityTracker.attr(live, "AXValue") as? String ?? ""
         return Self.stillFocused(field) ? value : nil
       }
-      let result = await Self.checkEdit(expected: expected, draft: snapshot.draft, key: acceptedKey,
-                                        allowNewline: snapshot.axRole == "AXTextArea", read: readFocusedValue)
-      switch result {
-      case .verified:
+      return Readback(check: { [acceptedKey] current in
+        await Self.checkEdit(expected: expected, draft: snapshot.draft, key: acceptedKey,
+                             allowNewline: snapshot.axRole == "AXTextArea",
+                             read: { current() ? readFocusedValue() : nil })
+      }, verified: {
         if key == kAXValueAttribute, let draft = snapshot.draft,
            let live = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: false),
            CFEqual(live, field),
@@ -108,19 +141,12 @@ final class TextInsertionService: TextInserting {
             AXUIElementSetAttributeValue(field, "AXSelectedTextRange" as CFString, range)
           }
         }
-        RuntimeDiagnostics.record("Insertion", "Draft insertion verified")
-      case .editorChanged:
-        RuntimeDiagnostics.record("Insertion", "The editor changed after the approved edit")
-      case .failed:
-        RuntimeDiagnostics.record("Insertion", "The composer did not confirm insertion. Use Copy in Details.", issue: true)
-      }
-      return result
+      })
     }
 
     RuntimeDiagnostics.record("Insertion", "The composer did not confirm insertion. Use Copy in Details.", issue: true)
-    // Fail closed: do not post process-wide keyboard events or touch the user's clipboard.
-    // Coordinator preserves the exact reply in Details for explicit one-click Copy.
-    return .failed
+    // Do not retry with process-wide keys or touch the clipboard.
+    return nil
   }
 
   static func allowsFallback(after status: AXError) -> Bool {

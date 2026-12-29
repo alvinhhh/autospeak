@@ -5,6 +5,49 @@ import XCTest
 @testable import AutospeakApp
 
 final class InsertionSafetyTests: XCTestCase {
+  @MainActor func testSharedInserterAcceptsAnotherEditBeforeOldReadbackFinishes() async throws {
+    let tracker = AccessibilityTracker()
+    let service = TextInsertionService(tracker: tracker)
+    for finishOldFirst in [true, false] {
+      var writes: [Int] = [], reads: [Int] = [], caretRepairs: [Int] = []
+      let started = [XCTestExpectation(description: "First write"), XCTestExpectation(description: "Next write")]
+      var pending: [Int: CheckedContinuation<Void, Never>] = [:]
+      func edit(_ number: Int) -> Task<InsertionResult, Never> {
+        Task {
+          await service.performEdit {
+            writes.append(number)
+            // Both fields would verify with the same value and caret.
+            return .init(check: { current in
+              await withCheckedContinuation {
+                pending[number] = $0
+                started[number].fulfill()
+              }
+              if current() { reads.append(number) }
+              return .verified
+            }, verified: { caretRepairs.append(number) })
+          }
+        }
+      }
+      defer { for continuation in pending.values { continuation.resume() } }
+      let old = edit(0)
+      guard await XCTWaiter.fulfillment(of: [started[0]], timeout: 2) == .completed else {
+        return XCTFail("The first edit did not reach readback")
+      }
+      let fresh = edit(1)
+      guard await XCTWaiter.fulfillment(of: [started[1]], timeout: 2) == .completed else {
+        return XCTFail("An old readback blocked the new edit")
+      }
+      for number in (finishOldFirst ? [0, 1] : [1, 0]) {
+        try XCTUnwrap(pending.removeValue(forKey: number)).resume()
+        let result = await (number == 0 ? old : fresh).value
+        XCTAssertEqual(result, number == 0 ? .failed : .verified)
+      }
+      XCTAssertEqual(writes, [0, 1])
+      XCTAssertEqual(reads, [1])
+      XCTAssertEqual(caretRepairs, [1])
+    }
+  }
+
   @MainActor func testNativeBatchRejectsCompositionOrLostFocusBeforeEdit() throws {
     var range = CFRange(location: 4, length: 0)
     let caret = try XCTUnwrap(AXValueCreate(.cfRange, &range))
