@@ -85,47 +85,117 @@ enum InstantSuggestions {
         return line
     }
 
-    private static let cues: Set<String> = ["the", "you", "that", "have", "this", "with", "they", "what", "where", "how",
+    private static let cues: Set<String> = ["i", "the", "you", "that", "have", "this", "with", "they", "what", "where", "how",
                                  "when", "your", "would", "could", "should", "lets", "together", "about", "going"]
-    private static let invitation = ["want to ", "wanna ", "do you want to ", "do u wanna ", "you wanna ",
+    private static let invitation = ["want to ", "wanna ", "do you want to ", "do u want to ", "do u wanna ", "you wanna ",
                           "are you up for ", "still up for ", "down for ", "are you down for ",
-                          "how about ", "let s ", "should we ", "are you free for ", "free for "]
+                          "how about ", "let s ", "should we ", "can we ", "could we ",
+                          "are you free for ", "free for "]
     private static let activities: Set<String> = ["lunch", "breakfast", "brunch", "dinner", "coffee", "tea", "movie", "movies",
                                        "walk", "hike", "hang", "game", "play", "meet", "drinks", "food", "pizza"]
     private static let time: Set<String> = ["today", "tomorrow", "tonight", "later", "weekend", "morning", "evening",
                                  "this", "afternoon", "friday", "saturday", "sunday", "monday", "tuesday", "wednesday",
-                                 "thursday", "next", "week", "at", "around", "on", "am", "pm", "noon", "after", "work", "school"]
+                                 "thursday", "next", "week", "at", "around", "on", "am", "pm", "noon", "midnight",
+                                 "after", "before", "by", "work", "school", "now", "rn"]
     private static let modifiers: Set<String> = ["a", "some", "the", "go", "to", "for", "out", "up", "see", "get", "grab", "have",
                                       "and", "catch", "with", "me", "us", "quick", "together", "an"]
 
     private static func hasEnglishCue(_ text: String) -> Bool {
+        guard text.allSatisfy({ !$0.isLetter || $0.isASCII }) else { return false }
         let words = PersonalVoice.tokens(String(text.prefix(200)))
-        return words.count >= 2 && !cues.isDisjoint(with: words)
+        return Set(words).intersection(cues).count >= 2
+    }
+
+    // Tokenization must not turn a quotation, separate sentences or a negating
+    // symbol into a direct request. Keep apostrophes only inside words.
+    private static let decorations: Set<Character> = ["👋", "😊", "🙂", "👍", "🙏", "🎉", "🌙", "☀️", "❤️", "🙌", "🫶", "✨"]
+
+    private static func plainWords(in message: String) -> [String]? {
+        var line = message.trimmingCharacters(in: .whitespaces)
+        if let smile = [":)", ":-)"].first(where: line.hasSuffix) {
+            line.removeLast(smile.count)
+        }
+        let characters = Array(line)
+        for index in characters.indices {
+            let character = characters[index]
+            if character.isLetter || character.isNumber || character.isWhitespace || decorations.contains(character) {
+                continue
+            }
+            if character == "'" || character == "’" {
+                guard index > 0, index + 1 < characters.count,
+                      characters[index - 1].isLetter, characters[index + 1].isLetter else { return nil }
+            } else if !".,!?:".contains(character) {
+                return nil
+            }
+        }
+        guard let lastWord = characters.lastIndex(where: { $0.isLetter || $0.isNumber }),
+              !characters[...lastWord].contains(where: { ".,!?".contains($0) }) else { return nil }
+        // Preserve clocks such as 4:30 and 5pm as one token for validation.
+        return line.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != ":" }.map(String.init)
+    }
+
+    /// Nil means the numeric syntax needs interpretation. A lower or upper
+    /// bound still leaves the meeting time open; a headcount is not a clock.
+    private static func fixedTime(in words: [String]) -> Bool? {
+        let positions = words.indices.filter {
+            words[$0].contains(where: \.isNumber) || ["noon", "midnight", "now", "rn"].contains(words[$0])
+        }
+        let meridiems = words.indices.filter { ["am", "pm"].contains(words[$0]) }
+        guard positions.count <= 1 else { return nil }
+        guard let index = positions.first else { return meridiems.isEmpty ? false : nil }
+        var clock = words[index]
+        let marker = index > 0 ? words[index - 1] : ""
+        let bounded = ["after", "before", "by"].contains(marker)
+        if ["noon", "midnight"].contains(clock) {
+            return meridiems.isEmpty ? !bounded : nil
+        }
+        if ["now", "rn"].contains(clock) {
+            return meridiems.isEmpty && !bounded ? true : nil
+        }
+        var period: String?
+        if clock.hasSuffix("am") || clock.hasSuffix("pm") {
+            period = String(clock.suffix(2))
+            clock.removeLast(2)
+        }
+        if let suffix = meridiems.first {
+            guard meridiems.count == 1, suffix == index + 1, period == nil else { return nil }
+            period = words[suffix]
+        }
+        let parts = clock.split(separator: ":", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count), (1...2).contains(parts[0].count),
+              parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }),
+              let hour = Int(parts[0]), (period == nil ? (0...23) : (1...12)).contains(hour) else { return nil }
+        if parts.count == 2 {
+            guard parts[1].count == 2, let minute = Int(parts[1]), (0...59).contains(minute) else { return nil }
+        }
+        guard bounded || ["at", "around"].contains(marker) || period != nil || parts.count == 2 else { return nil }
+        return !bounded
     }
 
     private static func classify(_ message: String) -> Intent? {
         guard message.utf8.count <= 150, !message.contains("://"), !message.contains("@"),
-              !message.contains("["), !message.contains("\n") else { return nil }
-        let words = PersonalVoice.tokens(message)
+              !message.contains("["), !message.contains(where: \.isNewline),
+              let words = plainWords(in: message) else { return nil }
         let phrase = words.joined(separator: " ")
         switch phrase {
-        case "hey", "hello", "heyy", "hi", "hii", "yo", "hey there", "heyyy", "hiya", "sup": return .greeting
-        case "good night", "night", "gn", "goodnight", "sleep well", "gnight": return .night
-        case "good morning", "morning", "gm": return .morning
+        case "hey", "hello", "heyy", "hi", "hii", "yo", "hey there", "heyyy", "hiya", "heya", "hello there", "hey hey", "sup": return .greeting
+        case "good night", "night", "gn", "goodnight", "sleep well", "gnight": return message.contains("?") ? nil : .night
+        case "good morning", "morning", "gm": return message.contains("?") ? nil : .morning
         case "thanks", "thank you", "ty", "thx", "thanks so much", "thank you so much", "tysm",
-             "thanks a lot", "appreciate it", "i appreciate it", "thank u", "thanks for the help": return .thanks
+             "thanks a lot", "appreciate it", "i appreciate it", "thank u", "thanks for the help": return message.contains("?") ? nil : .thanks
         case "got a sec", "you around", "u around", "are you around", "you there", "u there", "got a minute",
              "got a second", "got a second to talk", "are you busy", "are you there", "can i ask you something",
-             "you free", "are you free", "u free", "free rn", "are you free rn", "you busy": return .available
+             "you free", "are you free", "are u free", "u free", "free rn", "are you free rn",
+             "you busy", "u busy", "are u busy": return .available
         case "guess what", "guess what happened", "i have news", "i ve got news": return .news
-        case "i got the job", "i passed", "i got in", "we won", "i got the promotion": return .goodNews
+        case "i got the job", "we won", "i got the promotion": return message.contains("?") ? nil : .goodNews
         case "can i call you", "wanna call", "want to call", "can we call", "can i call u", "can we talk": return .call
         default: break
         }
         guard words.count <= 14, !words.isEmpty else { return nil }
         let tokens = Set(words)
-        let numbers = words.filter { word in word.count <= 2 && word.allSatisfy(\.isNumber) }
-        let hasTime = !numbers.isEmpty || tokens.contains("noon")
+        guard let hasTime = fixedTime(in: words) else { return nil }
+        let numbers = words.filter { $0.contains(where: \.isNumber) }
         if ["are you free ", "you free ", "u free ", "are u free "].contains(where: phrase.hasPrefix),
            tokens.subtracting(["you", "u", "free", "are"]).subtracting(time).subtracting(numbers).isEmpty {
             return .available
@@ -134,7 +204,7 @@ enum InstantSuggestions {
         var rest = words[...]
         if let start = invitation.first(where: phrase.hasPrefix) {
             rest = rest.dropFirst(start.split(separator: " ").count)
-        } else if !message.hasSuffix("?") || !activities.contains(words[0]) {
+        } else if !message.contains("?") || !activities.contains(words[0]) {
             return nil
         }
         guard rest.allSatisfy({ activities.contains($0) || time.contains($0) || modifiers.contains($0) || numbers.contains($0) }) else {

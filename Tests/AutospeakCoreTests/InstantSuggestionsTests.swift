@@ -125,6 +125,85 @@ final class InstantSuggestionsTests: XCTestCase {
         XCTAssertTrue(answer([.init("hey")], config: settings).isEmpty)
     }
 
+    func testNegationQuotationsAndSeparateClausesDeferToTheModel() {
+        for text in ["no thanks", "thanks but no thanks", "let's not grab dinner", "not down for coffee?",
+                     "don't want to go for a walk", "want to grab dinner? not tonight",
+                     "\"thanks\"", "'hey'", "“i got the job”", "‘can we talk?’", "let's grab 'coffee'?", "> thanks", "`hi`",
+                     "coffee? lunch?", "want to grab dinner. go for a walk?", "coffee, tea?",
+                     "want to grab coffee; go for a walk?", "thanks 🙄", "coffee? 🚫"] {
+            XCTAssertTrue(answer([.init(text, author: .other)]).isEmpty, text)
+        }
+    }
+
+    func testQuestionsAndAmbiguousUpdatesDoNotEstablishGratitudeOrGoodNews() {
+        for text in ["thanks?", "good night?", "morning?", "i passed?", "we won?!", "i got the job?",
+                     "i passed", "i got in"] {
+            XCTAssertTrue(answer([.init(text, author: .other)]).isEmpty, text)
+        }
+        for text in ["thanks!", "good night!", "we won!", "i got the job 🎉"] {
+            XCTAssertFalse(answer([.init(text, author: .other)]).isEmpty, text)
+        }
+    }
+
+    func testInvitationTimeBoundsStillLeaveTheMeetingTimeOpen() {
+        for text in ["want to grab coffee after 5?", "lunch before 2?", "dinner by 8 pm?",
+                     "coffee after 4:30?", "lunch before noon?", "coffee after work?",
+                     "want to grab dinner tomorrow?", "coffee tonight?"] {
+            let ideas = answer([.init(text, author: .other)])
+            XCTAssertEqual(ideas.first, "what time were you thinking?", text)
+        }
+        var concise = AutospeakConfig(personaStyle: .conciseDirect)
+        concise.conversation.continueWhileTyping = true
+        let incoming = ChatMessage("coffee after 5?", author: .other)
+        XCTAssertEqual(answer([incoming], config: concise).first, "what time?")
+        XCTAssertEqual(answer([incoming], draft: "Can we do", config: concise).first,
+                       "Can we do a little later?")
+    }
+
+    func testValidatedClocksKeepFixedTimeInvitationReplies() {
+        for text in ["want to meet at 4?", "want to meet around 5?", "coffee at 4:30?",
+                     "lunch at 12 pm?", "dinner 5pm?", "coffee 17:30?", "coffee at noon?",
+                     "want to meet at midnight?", "let’s grab coffee at 5pm", "coffee now?", "lunch rn?"] {
+            let ideas = answer([.init(text, author: .other)])
+            XCTAssertEqual(ideas.first, "where were you thinking?", text)
+            XCTAssertFalse(ideas.contains { $0.contains("time") }, text)
+        }
+    }
+
+    func testHeadcountsAmbiguousNumbersAndInvalidClocksDeferToTheModel() {
+        for text in ["dinner for 2?", "coffee 5?", "want to meet at 99?", "lunch at 12:75?",
+                     "coffee at 0pm?", "coffee at 13 pm?", "coffee at 5pm am?", "coffee pm?",
+                     "coffee at 5 and 6?", "coffee at 5:3?", "coffee at 5:30:20?", "coffee now at 5?"] {
+            XCTAssertTrue(answer([.init(text, author: .other)]).isEmpty, text)
+        }
+    }
+
+    func testPlainGreetingsAndCommonInvitationFormsStayLocal() {
+        for text in ["hi!", "hi,", "HELLO!!!", "hey 👋", "hey :)", "hello :-)", "heya", "hello there", "hey hey",
+                     "are u free?", "u busy?", "are you free now?", "are u free rn?",
+                     "can we grab coffee?", "could we go for a walk?", "do u want to grab lunch?", "coffee?  "] {
+            XCTAssertGreaterThanOrEqual(answer([.init(text, author: .other)]).count, 2, text)
+        }
+    }
+
+    func testMixedLanguageMessagesDeferAndGenericDraftCompletionsStillWork() {
+        for text in ["hey 你好", "thanks gracias", "want to grab café?", "coffee mañana?", "hi でも忙しい"] {
+            XCTAssertTrue(answer([.init(text, author: .other)]).isEmpty, text)
+        }
+        let gif = ChatMessage("", author: .other, media: .gif)
+        for text in ["what buena noticia", "you sabes que", "what 你好", "the fiesta is mañana"] {
+            XCTAssertTrue(answer([.init(text, author: .other), gif]).isEmpty, text)
+        }
+        var config = AutospeakConfig()
+        config.conversation.continueWhileTyping = true
+        for text in ["no thanks", "\"coffee?\"", "thanks gracias"] {
+            let incoming = ChatMessage(text, author: .other)
+            XCTAssertEqual(answer([incoming], draft: "Let me know", config: config).first,
+                           "Let me know what you think", text)
+            XCTAssertTrue(answer([incoming], draft: "Can we do", config: config).isEmpty, text)
+        }
+    }
+
     func testInstantRepliesWaitForAnotherPersonAfterAnOutgoingTurn() {
         let thanks = ChatMessage("thanks", author: .other)
         for matching in [false, true] {

@@ -10,6 +10,7 @@ struct LocalReply {
     private let draft: String
     private let target: String
     private let clarify: Bool
+    private let incomingCopies: Set<String>
 
     var input: [String] {
         guard !draft.isEmpty else { return fields }
@@ -63,6 +64,7 @@ struct LocalReply {
         }
         if let guidance = voice.modelGuidance { policy += "\nWriting style: " + guidance }
         let context = media ? "" : Self.context(history.dropLast(), for: body, full: config.fullLocalHistory)
+        incomingCopies = prefix.isEmpty ? Self.incomingIdentities(body, context: request.hasSpeakerLabels ? context : "") : []
         let earlier = context.isEmpty ? "" : "\nEarlier received messages for context only:\n" + context
         fields = [policy, earlier, body, clarify ? "what" : PromptSanitizer.sanitizeSingleLinePreserveEmoji(prefix)]
     }
@@ -81,6 +83,32 @@ struct LocalReply {
 
     private static func identity(_ text: String) -> String {
         text.lowercased().filter { !$0.isPunctuation && !$0.isWhitespace }
+    }
+
+    // A previous speaker's first-person account can read like our own reply.
+    // Match whole posts only, leaving short reactions reusable.
+    private static func incomingIdentities(_ target: String, context: String) -> Set<String> {
+        var copies: Set<String> = [identity(target)]
+        for line in context.split(separator: "\n") {
+            guard line.first == "[", let end = line.firstIndex(of: "]") else { continue }
+            let post = line[line.index(after: end)...]
+            let words = post.split(maxSplits: 3, whereSeparator: \.isWhitespace)
+            guard words.count == 4, ["i", "im", "ive", "my"].contains(identity(String(words[0]))) else { continue }
+            copies.insert(identity(String(post)))
+        }
+        return copies
+    }
+
+    // A colon by itself is normal in a text. Only match dialogue labels.
+    private static func hasSpeakerLabel(_ text: String) -> Bool {
+        let pattern = #"\[(?:me|you|user|friend|assistant|other|speaker\s*\d+)\]|\bspeaker\s*\d+\s*[:：]|(?:^|[.!?。！？]\s*)(?:me|you|user|friend|other|assistant)[:：]"#
+        return text.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private static func claimsCompletedAction(_ text: String) -> Bool {
+        guard !text.hasSuffix("?") else { return false }
+        let pattern = #"^(?:(?:yes|yeah|yep|sure|ok|okay)[, !]+)?i(?:'ve| have)? (?:just )?(?:sent|paid|booked|ordered|emailed|transferred|shipped|reserved|bought)\b"#
+        return text.range(of: pattern, options: .regularExpression) != nil
     }
 
     /// The first candidate uses greedy decoding. On a manual refresh prefer
@@ -149,7 +177,7 @@ struct LocalReply {
 
     func bundle(from choices: [String]) -> SuggestionBundle {
         let privacy = PrivacyGuard()
-        var seen: Set<String> = draft.isEmpty ? [Self.identity(target)] : []
+        var seen = incomingCopies
         let suppliedNumbers = Set([target, draft].flatMap { $0.split(whereSeparator: { !$0.isNumber }).map(String.init) })
         let options = choices.prefix(3).compactMap { answer -> String? in
             let candidate: String
@@ -161,11 +189,19 @@ struct LocalReply {
                 candidate = clarify ? fields[3] + answer : answer
             }
             var text = PromptSanitizer.sanitizeGhostSuggestion(candidate, maxCharacters: limit + 1)
+            guard text.count <= limit else { return nil }
+            // The sanitizer folds line breaks into spaces, hiding a new turn.
+            if candidate.contains(where: \.isNewline),
+               candidate.split(whereSeparator: \.isNewline).dropFirst().contains(where: {
+                   Self.hasSpeakerLabel($0.trimmingCharacters(in: .whitespaces).lowercased())
+               }) { return nil }
+            if draft.isEmpty, text.lowercased().hasPrefix("hey, ") { text.removeFirst(5) }
             let key = text.lowercased()
             let plain = key.replacingOccurrences(of: "’", with: "'")
-            guard !text.isEmpty, text.count <= limit,
+            guard !text.isEmpty,
                   !privacy.containsSensitivePatterns(in: text),
-                  !["<|", "<think", "[redacted]", "[other]", "[speaker ", "://", "www.", "system prompt",
+                  !Self.hasSpeakerLabel(plain),
+                  !["<|", "<think", "[redacted]", "[speaker ", "://", "www.", "system prompt",
                     "as an ai", "i'm an ai", "language model", "i don't have personal", "i don't have access",
                     "api key", "your password", "verification code",
                     "here are", "i can help you", "i can suggest", "assistant:", "let me know if you need"]
@@ -184,8 +220,8 @@ struct LocalReply {
                 guard DraftCompletion.suffix(of: full, after: draft) != nil else { return nil }
                 text = full
             } else {
-                if key.hasPrefix("hey, ") { text = String(text.dropFirst(5)) }
-                guard !["i'll ", "i already ", "i just sent ", "i've already ", "i'm free ", "i'm available ",
+                guard !Self.claimsCompletedAction(plain),
+                      !["i'll ", "i already ", "i just sent ", "i've already ", "i'm free ", "i'm available ",
                         "let me grab ", "i can bring ", "i can pick you up", "i can send "].contains(where: plain.contains)
                 else { return nil }
                 if clarify {
@@ -198,7 +234,11 @@ struct LocalReply {
             guard !identity.isEmpty, seen.insert(identity).inserted else { return nil }
             return text
         }
-        let replies = draft.isEmpty ? voice.ranked(options).map { voice.render($0, persona: persona) } : options
+        // Voice rendering can turn "you" into "u", producing a duplicate or
+        // even recreating the original incoming text.
+        var displayed = incomingCopies
+        let replies = draft.isEmpty ? voice.ranked(options).map { voice.render($0, persona: persona) }
+            .filter { displayed.insert(Self.identity($0)).inserted } : options
         return .init(suggestions: replies.map { ReplySuggestion(text: $0, tone: "") })
     }
 }
