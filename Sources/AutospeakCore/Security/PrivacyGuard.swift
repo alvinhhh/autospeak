@@ -21,12 +21,14 @@ public struct PrivacyGuard: Sendable {
         var hasAssignment = false
         var hasSecretSeparator = false
         var hasBearerPrefix = false
-        var hasInvisible = false
+        var cleaned: String?
+
+        private static func visibleASCII(_ byte: UInt8) -> Bool {
+            (32...126).contains(byte) || (9...13).contains(byte)
+        }
 
         static func invisible(_ scalar: Unicode.Scalar) -> Bool {
-            if scalar.isASCII {
-                return scalar.value == 127 || (scalar.value < 32 && !(9...13).contains(scalar.value))
-            }
+            if scalar.isASCII { return !visibleASCII(UInt8(scalar.value)) }
             let properties = scalar.properties
             return properties.isDefaultIgnorableCodePoint || properties.generalCategory == .format
                 || (properties.generalCategory == .control && !properties.isWhitespace)
@@ -41,8 +43,9 @@ public struct PrivacyGuard: Sendable {
         }
 
         // Unicode property lookups dominate long, mixed-script messages.
-        // Share them across the original and cleaned text for this scan only.
-        // Collisions replace a single entry and never share its properties.
+        // Reuse them when mapping cleaned matches to the original text.
+        // Try one neighboring slot for scripts that share low bytes. Both
+        // probes check the whole scalar before reusing its properties.
         struct Lookup {
             private var slots: [ScalarFacts?] = []
             private let reuse: Bool
@@ -50,8 +53,12 @@ public struct PrivacyGuard: Sendable {
             init(_ text: String) { reuse = text.utf8.count >= 256 }
 
             mutating func facts(_ scalar: Unicode.Scalar) -> ScalarFacts {
-                let index = Int(scalar.value & 255)
-                if !slots.isEmpty, let entry = slots[index], entry.scalar == scalar { return entry }
+                var index = Int(scalar.value & 255)
+                if !slots.isEmpty, let entry = slots[index] {
+                    if entry.scalar == scalar { return entry }
+                    index = (index + 1) & 255
+                    if let other = slots[index], other.scalar == scalar { return other }
+                }
                 let entry = ScalarFacts(
                     scalar: scalar,
                     invisible: Features.invisible(scalar),
@@ -71,45 +78,85 @@ public struct PrivacyGuard: Sendable {
             }
         }
 
-        init(_ text: String, lookup: inout Lookup) {
-            var previous: Unicode.Scalar = " "
-            var digits = 0
-            for scalar in text.unicodeScalars {
-                // No numeric rule allows ASCII letters between its digits.
-                if digits > 0, ("A"..."Z").contains(scalar) || ("a"..."z").contains(scalar) {
-                    maxDigitsBetweenLetters = max(maxDigitsBetweenLetters, digits)
-                    digits = 0
-                }
-                switch scalar {
-                case "0"..."9": digits += 1
-                case "-": dashes += 1
-                case ".": periods += 1
-                case "@": hasAtSign = true
-                case "A", "_": hasKeyMarker = true // AKIA, AIza, or underscore
-                case ":", "=": hasAssignment = true
-                case "#", "：", "→": hasSecretSeparator = true
-                case "E", "e":
-                    if previous == "B" || previous == "b" { hasBearerPrefix = true }
-                case "S", "s":
-                    if previous == "I" || previous == "i" { hasSecretSeparator = true }
-                case " "..."~", "\t"..."\r": break
-                case "\0"..."\u{8}", "\u{E}"..."\u{1F}", "\u{7F}": hasInvisible = true
-                default:
-                    let facts = lookup.facts(scalar)
-                    // A pictograph can also be a separator. Scan through
-                    // joiners and selectors, but redact the original text.
-                    if facts.invisible { hasInvisible = true }
-                    if facts.decimal { digits += 1 }
-                    // ICU supports Unicode case folding and non-ASCII dashes.
-                    if facts.alphabetic {
-                        hasBearerPrefix = true
-                        hasSecretSeparator = true
-                    }
-                    if facts.dash { hasSecretSeparator = true }
-                }
-                previous = scalar
+        private enum Visibility { case visible, hidden }
+
+        // Removing hidden scalars can join the letters of "be" or "is".
+        // All other markers survive removal, and only ASCII letters reset
+        // a digit run. One set of flags therefore covers both searches.
+        @inline(__always)
+        private mutating func record(_ scalar: Unicode.Scalar, after previous: Unicode.Scalar,
+                                     digits: inout Int, lookup: inout Lookup) -> Visibility {
+            // No numeric rule allows ASCII letters between its digits.
+            if digits > 0, ("A"..."Z").contains(scalar) || ("a"..."z").contains(scalar) {
+                maxDigitsBetweenLetters = max(maxDigitsBetweenLetters, digits)
+                digits = 0
             }
-            maxDigitsBetweenLetters = max(maxDigitsBetweenLetters, digits)
+            switch scalar {
+            case "0"..."9": digits += 1
+            case "-": dashes += 1
+            case ".": periods += 1
+            case "@": hasAtSign = true
+            case "A", "_": hasKeyMarker = true // AKIA, AIza, or underscore
+            case ":", "=": hasAssignment = true
+            case "#", "：", "→": hasSecretSeparator = true
+            case "E", "e":
+                if previous == "B" || previous == "b" { hasBearerPrefix = true }
+            case "S", "s":
+                if previous == "I" || previous == "i" { hasSecretSeparator = true }
+            case " "..."~", "\t"..."\r": break
+            case "\0"..."\u{8}", "\u{E}"..."\u{1F}", "\u{7F}": return .hidden
+            default:
+                let facts = lookup.facts(scalar)
+                if facts.decimal { digits += 1 }
+                // ICU supports Unicode case folding and non-ASCII dashes.
+                if facts.alphabetic {
+                    hasBearerPrefix = true
+                    hasSecretSeparator = true
+                }
+                if facts.dash { hasSecretSeparator = true }
+                return facts.invisible ? .hidden : .visible
+            }
+            return .visible
+        }
+
+        init(_ text: String, lookup: inout Lookup) {
+            var value = text
+            value.withUTF8 { bytes in
+                var previous: Unicode.Scalar = " "
+                var digits = 0
+                // Ordinary ASCII needs no scalar decoding or offset tracking.
+                if bytes.allSatisfy(Self.visibleASCII) {
+                    for byte in bytes {
+                        let scalar = Unicode.Scalar(byte)
+                        _ = record(scalar, after: previous, digits: &digits, lookup: &lookup)
+                        previous = scalar
+                    }
+                    maxDigitsBetweenLetters = max(maxDigitsBetweenLetters, digits)
+                    return
+                }
+
+                // Copy whole runs at scalar boundaries. Allocate only when
+                // a hidden scalar makes a second search necessary.
+                var kept: [UInt8] = []
+                var start = 0
+                var offset = 0
+                for scalar in text.unicodeScalars {
+                    let next = offset + scalar.utf8.count
+                    if record(scalar, after: previous, digits: &digits, lookup: &lookup) == .hidden {
+                        if start == 0 { kept.reserveCapacity(bytes.count) }
+                        kept.append(contentsOf: bytes[start..<offset])
+                        start = next
+                    } else {
+                        previous = scalar
+                    }
+                    offset = next
+                }
+                maxDigitsBetweenLetters = max(maxDigitsBetweenLetters, digits)
+                if start > 0 {
+                    kept.append(contentsOf: bytes[start...])
+                    cleaned = String(decoding: kept, as: UTF8.self)
+                }
+            }
         }
     }
 
@@ -555,7 +602,9 @@ public struct PrivacyGuard: Sendable {
             original = source
             collect?(source.rangeOfComposedCharacterSequences(for: range))
         }
-        func search(_ value: String, features: Features, onMatch: @escaping (NSRange) -> Void) -> Bool {
+        var lookup = Features.Lookup(text)
+        let features = Features(text, lookup: &lookup)
+        func search(_ value: String, onMatch: @escaping (NSRange) -> Void) -> Bool {
             let full = NSRange(location: 0, length: value.utf16.count)
             lazy var regions = ASCIIRegions.find(in: value)
             for rule in Self.rules where rule.applies(to: features) {
@@ -612,18 +661,10 @@ public struct PrivacyGuard: Sendable {
             }
             return false
         }
-        var lookup = Features.Lookup(text)
-        let features = Features(text, lookup: &lookup)
-        if search(text, features: features, onMatch: emit) { return true }
-        guard features.hasInvisible else { return false }
-
-        var cleaned = ""
-        cleaned.reserveCapacity(text.utf8.count)
-        for scalar in text.unicodeScalars where !lookup.hidden(scalar) {
-            cleaned.unicodeScalars.append(scalar)
-        }
+        if search(text, onMatch: emit) { return true }
+        guard let cleaned = features.cleaned else { return false }
         var matches: [NSRange] = []
-        if search(cleaned, features: Features(cleaned, lookup: &lookup), onMatch: { matches.append($0) }) { return true }
+        if search(cleaned, onMatch: { matches.append($0) }) { return true }
         Self.mapMatches(Self.merged(&matches), in: text, lookup: &lookup, emit: emit)
         return false
     }
