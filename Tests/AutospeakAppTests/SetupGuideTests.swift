@@ -261,10 +261,37 @@ import XCTest
       guide.recheck()
       XCTAssertTrue(guide.canReset)
       granted = true
-      if reset { guide.resetAndRestart(.screen) } else { guide.restart() }
+      XCTAssertEqual(guide.permissionAction, .restart)
+      if reset { guide.resetAndRestart(.screen) } else { guide.advance() }
       XCTAssertEqual(guide.stage, .accessibility)
+      XCTAssertEqual(guide.permissionAction, .request(.accessibility))
       XCTAssertFalse(guide.recovering || guide.needsRestart || guide.canReset)
       XCTAssertTrue(guide.canContinue)
+      XCTAssertTrue(guide.requested.isEmpty)
+    }
+  }
+
+  func testRecoveryPrimaryRechecksAccessAndRestoresTheCorrectStepForEachPurpose() {
+    for purpose in [SetupGuide.Purpose.firstRun, .edit, .repair] {
+      let session = makeSession(.init(accessibility: true, recording: false))
+      var grant = false
+      var starts = 0
+      let guide = SetupGuide(config: .init(isEnabled: false), session: session, purpose: purpose,
+        asked: [.screen], appURL: URL(filePath: "/test/Autospeak.app"),
+        openURL: { _ in XCTFail("Already granted"); return false },
+        relaunch: { _ in XCTFail("Already granted"); return false },
+        onStart: { starts += 1 }, onRecheck: { session.access.recording = grant },
+        onFinish: { _ in XCTFail("Unexpected save") })
+      if purpose != .repair { guide.advance() }
+      XCTAssertEqual(starts, purpose == .firstRun ? 1 : 0)
+      XCTAssertEqual(guide.permissionAction, .settings)
+      guide.recheck()
+      XCTAssertEqual(guide.permissionAction, .restart)
+      grant = true
+      guide.advance()
+      XCTAssertEqual(guide.stage, purpose == .repair ? .apps : .model)
+      XCTAssertNil(guide.permissionAction)
+      XCTAssertFalse(guide.recovering || guide.needsRestart)
       XCTAssertTrue(guide.requested.isEmpty)
     }
   }
@@ -284,8 +311,9 @@ import XCTest
     XCTAssertFalse(setup.restarting)
     setup.advance()
     setup.recheck()
-    setup.restart()
-    setup.restart()
+    XCTAssertEqual(setup.permissionAction, .restart)
+    setup.advance()
+    setup.advance()
     for _ in 0..<100 where pending == nil { await Task.yield() }
     XCTAssertEqual(opened, [app])
     XCTAssertTrue(setup.restarting)
@@ -293,8 +321,10 @@ import XCTest
     for _ in 0..<100 where setup.restarting { await Task.yield() }
     XCTAssertTrue(setup.restartFailed)
     XCTAssertFalse(setup.restarting)
+    XCTAssertEqual(setup.permissionAction, .settings)
     setup.advance()
     XCTAssertTrue(setup.openFailed)
+    XCTAssertEqual(setup.permissionAction, .settings)
     XCTAssertFalse(setup.restartFailed)
     XCTAssertTrue(setup.canContinue)
     setup.updateAccess(ready)
@@ -436,6 +466,32 @@ import XCTest
     XCTAssertEqual(setup.proposal.provider, .codex)
     XCTAssertNil(setup.proposal.providerExecutable)
     XCTAssertNil(session.loginTask)
+  }
+
+  func testLocalChoiceUsesSavedProviderPathAndRefreshRoute() async {
+    var config = AutospeakConfig(isEnabled: false)
+    config.provider = .claude
+    config.providerExecutable = "/test/saved"
+    config.usesLocalModel = true
+    config.refreshWithCodex = true
+    let guide = SetupGuide(config: config, session: makeSession(ready), purpose: .edit,
+                           resolve: { provider, path in
+      provider == .claude && path == "/test/edited" ? URL(filePath: "/test/edited") : nil
+    })
+    guide.chooseLocal(false)
+    guide.setExecutable("/test/edited")
+    await guide.detectProviders()
+    XCTAssertNotNil(guide.found?[.claude])
+    guide.chooseLocal(true)
+    XCTAssertNil(guide.found)
+    await guide.detectProviders()
+    XCTAssertNil(guide.found?[.claude])
+    XCTAssertEqual(guide.proposal.providerExecutable, "/test/saved")
+    XCTAssertEqual(guide.localRoutingNote, "Refresh and More Details require a command-line tool.")
+    guide.chooseLocal(false)
+    await guide.detectProviders()
+    XCTAssertNotNil(guide.found?[.claude])
+    XCTAssertEqual(guide.proposal.providerExecutable, "/test/edited")
   }
 
   func testPracticeKeysOnlyChangeTheLocalExample() throws {

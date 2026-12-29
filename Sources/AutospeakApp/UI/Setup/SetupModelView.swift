@@ -89,7 +89,7 @@ struct SetupModelView: View {
         if provider.requiresModel || !guide.cli.model.isEmpty {
           LabeledContent("Model") {
             TextField("Model ID", text: Binding(get: { guide.cli.model }, set: { value in
-              guide.cli.changeModel(value.trimmingCharacters(in: .whitespacesAndNewlines), config: guide.original)
+              guide.cli.changeModel(value, config: guide.original)
             }), prompt: Text(provider.modelHint))
             .textFieldStyle(.roundedBorder).labelsHidden()
           }
@@ -110,13 +110,14 @@ struct SetupModelView: View {
       } else if guide.local && session.local == .missing, let issue = session.downloadIssue {
         SettingsHint(issue)
       }
-      choice("Command-line tool", guide.local ? providerDescription : nil, local: false)
+      choice("Command-line tool", guide.local ? providerDescription :
+        "\(provider.title) receives chat text. Requests may count toward your plan.", local: false)
       if !guide.local {
         cliFields
-      } else if let tools = guide.found, tools[guide.original.provider] == nil {
-        SettingsHint("More Details requires a command-line tool.")
+      } else {
+        SettingsHint(guide.localRoutingNote)
       }
     }
-    .task(id: [provider.rawValue, guide.cli.path]) { await guide.detectProviders() }
+    .task(id: [provider.rawValue, guide.cli.path, String(guide.local)]) { await guide.detectProviders() }
   }
 }

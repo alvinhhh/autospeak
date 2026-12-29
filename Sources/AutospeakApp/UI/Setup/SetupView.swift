@@ -111,9 +111,7 @@ struct SetupView: View {
     let config = guide.proposal
     if guide.apps.isEmpty { return "Choose at least one app." }
     if config.usesLocalModel {
-      if let tools = guide.found, tools[config.provider] == nil { return nil }
-      let features = config.refreshesOnDevice ? "More Details sends" : "⌥R and More Details send"
-      return "\(features) chat text to \(config.provider.title)."
+      return "Inline replies run on this Mac. \(guide.localRoutingNote)"
     }
     let when = guide.automatic ? "automatically" : "on request"
     return "Autospeak sends chat text to \(config.provider.title) \(when). Requests may count toward your plan."
@@ -165,8 +163,7 @@ struct SetupView: View {
       case .repair: return "Done"
       }
     case .screen, .accessibility:
-      if let permission = guide.stage.permission, guide.opensSettings(for: permission) { return "Open System Settings" }
-      return guide.stage.permission?.actionName ?? "Continue"
+      return guide.permissionAction?.title ?? "Continue"
     }
   }
 

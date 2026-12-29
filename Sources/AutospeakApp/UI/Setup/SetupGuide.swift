@@ -21,10 +21,10 @@ enum MacPermission: String, CaseIterable, Sendable {
 
   var actionName: String {
     switch self {
-    case .screen: "Allow Screen Access"
+    case .screen: "Request Screen Access"
     case .accessibility:
-      if #available(macOS 27, *) { "Allow Device Control" }
-      else { "Allow Accessibility" }
+      if #available(macOS 27, *) { "Request Device Control" }
+      else { "Request Accessibility" }
     }
   }
 
@@ -103,6 +103,18 @@ struct SetupLaunch {
   }
 
   enum Purpose { case firstRun, edit, repair }
+  enum PermissionAction: Equatable {
+    case request(MacPermission), settings, restart
+
+    var title: String {
+      switch self {
+      case .request(let permission): permission.actionName
+      case .settings: "Open System Settings"
+      case .restart: "Quit & Reopen"
+      }
+    }
+  }
+
   let purpose: Purpose
   let original: AutospeakConfig
   let session: SettingsSession
@@ -140,6 +152,7 @@ struct SetupLaunch {
   private let resolve: @Sendable (ReplyProvider, String?) -> URL?
   private let openURL: (URL) -> Bool
   private var restore: Stage = .model
+  private var permissionVisit = 0
 
   init(config: AutospeakConfig, session: SettingsSession, purpose: Purpose,
        skipWelcome: Bool = false, asked: Set<MacPermission> = [], appURL: URL? = Bundle.main.bundleURL,
@@ -221,8 +234,22 @@ struct SetupLaunch {
   }
 
   func chooseLocal(_ value: Bool) {
+    if value != local, cli.provider == original.provider, cli.customPath != original.providerExecutable {
+      // A path edited on the tool card is not applied when choosing local replies.
+      found = nil
+    }
     local = value
     suggestInstalledProvider()
+  }
+
+  var localRoutingNote: String {
+    let config = proposal
+    if let found, found[config.provider] == nil || !config.provider.acceptsModel(config.providerModel) {
+      return config.refreshesOnDevice ? "More Details requires a command-line tool."
+        : "Refresh and More Details require a command-line tool."
+    }
+    let actions = config.refreshesOnDevice ? "More Details sends" : "Refresh and More Details send"
+    return "\(actions) chat text to \(config.provider.title)."
   }
 
   private func suggestInstalledProvider() {
@@ -237,7 +264,9 @@ struct SetupLaunch {
   func detectProviders() async {
     lookupVersion &+= 1
     let version = lookupVersion
-    let config = cli.applying(to: original)
+    let selection = cli
+    let onDevice = local
+    let config = onDevice ? original : cli.applying(to: original)
     let resolve = self.resolve
     let result = await Task.detached(priority: .userInitiated) {
       var result = [ReplyProvider: URL]()
@@ -248,8 +277,8 @@ struct SetupLaunch {
       }
       return result
     }.value
-    guard version == lookupVersion, !Task.isCancelled, cli.provider == config.provider,
-          cli.customPath == config.providerExecutable else { return }
+    guard version == lookupVersion, !Task.isCancelled, local == onDevice,
+          cli.provider == selection.provider, cli.customPath == selection.customPath else { return }
     found = result
     suggestInstalledProvider()
   }
@@ -272,6 +301,7 @@ struct SetupLaunch {
     } else if stage.permission != nil {
       stage = restore
     } else { return }
+    permissionVisit &+= 1
     needsRestart = false
     clearFailures()
     if granted { onGranted() }
@@ -303,6 +333,13 @@ struct SetupLaunch {
   var canRestart: Bool { relaunch != nil && appURL != nil }
   var canReset: Bool { canRestart && resetPermission != nil && needsRestart && stage.permission != nil }
   var recovering: Bool { restarting || resetting }
+
+  var permissionAction: PermissionAction? {
+    guard let permission = stage.permission else { return nil }
+    guard opensSettings(for: permission) else { return .request(permission) }
+    if needsRestart && canRestart && !openFailed && !restartFailed && !resetFailed { return .restart }
+    return .settings
+  }
 
   /// The confirmation belongs to one step. A grant can arrive while the alert is up.
   func resetAndRestart(_ permission: MacPermission) {
@@ -341,9 +378,43 @@ struct SetupLaunch {
 
   func recheck() {
     guard !completed, !recovering else { return }
-    let last = stage
+    let visit = permissionVisit
     refreshAccess()
-    if last == stage, stage.permission != nil { needsRestart = true }
+    // A grant and a quick revocation can land back on the same step.
+    if visit == permissionVisit, stage.permission != nil { needsRestart = true }
+  }
+
+  /// A cancelled native prompt can leave the user here without opening Settings.
+  /// Keep a direct route to the pane even when Return now means Quit & Reopen.
+  func openSettings(for permission: MacPermission) {
+    guard stage.permission == permission, opensSettings(for: permission) else { return }
+    requestOrOpenSettings(permission)
+  }
+
+  private func requestOrOpenSettings(_ permission: MacPermission) {
+    guard !completed, !recovering else { return }
+    let visit = permissionVisit
+    refreshAccess()
+    guard visit == permissionVisit, stage.permission == permission else { return }
+    clearFailures()
+    let first = requested.insert(permission).inserted
+    if first {
+      // Also puts Autospeak back in the list if it was removed.
+      onRequest(permission)
+      if permission == .screen { session.requestRecording() } else { session.requestAccessibility() }
+      updateAccess(session.access)
+    }
+    guard visit == permissionVisit, stage.permission == permission else { return }
+    if !first || asked.contains(permission) {
+      let opened = openURL(permission.settingsURL)
+      updateAccess(session.access)
+      guard visit == permissionVisit, stage.permission == permission else { return }
+      if !opened { openFailed = true; return }
+    } else {
+      // A first request still needs an explicit check before suggesting a restart.
+      needsRestart = false
+    }
+    if let appURL { onShowDragGuide(permission, appURL) }
   }
 
   func back() {
@@ -362,6 +433,11 @@ struct SetupLaunch {
       stage = session.access.missing.map(Stage.init) ?? .model
       return
     }
+    if let permission = stage.permission {
+      if permissionAction == .restart { restart() }
+      else { requestOrOpenSettings(permission) }
+      return
+    }
     let last = stage
     refreshAccess()
     guard last == stage else { return }
@@ -377,25 +453,6 @@ struct SetupLaunch {
       }
     }
     guard canContinue else { return }
-    if let permission = stage.permission {
-      clearFailures()
-      let first = requested.insert(permission).inserted
-      if first {
-        // Also puts Autospeak back in the list if it was removed.
-        onRequest(permission)
-        if permission == .screen { session.requestRecording() } else { session.requestAccessibility() }
-        updateAccess(session.access)
-      }
-      guard stage.permission == permission else { return }
-      if !first || asked.contains(permission) {
-        let opened = openURL(permission.settingsURL)
-        updateAccess(session.access)
-        guard stage.permission == permission else { return }
-        if !opened { openFailed = true; return }
-      }
-      if let appURL { onShowDragGuide(permission, appURL) }
-      return
-    }
     if stage == .model {
       if !local { choseProvider = true }
       stage = .apps

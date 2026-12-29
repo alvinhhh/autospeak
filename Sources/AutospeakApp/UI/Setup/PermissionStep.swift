@@ -42,9 +42,14 @@ struct PermissionStep: View {
         .accessibilityHidden(true)
         .allowsHitTesting(false)
       }
-      Text("If Autospeak isn’t listed, drag the icon into System Settings.")
-        .font(.callout).foregroundStyle(Color.autospeakSecondary)
-        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+      VStack(spacing: 4) {
+        Text("If Autospeak isn’t listed, drag the icon into System Settings.")
+          .foregroundStyle(Color.autospeakSecondary)
+          .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+          .buttonStyle(.link).disabled(guide.recovering)
+      }
+      .font(.callout)
     }
     .frame(maxWidth: .infinity)
   }
@@ -57,14 +62,35 @@ struct PermissionStep: View {
     } else if guide.resetFailed {
       Text("Couldn’t reset access. Select Autospeak in System Settings, click −, then add it again with +.")
     } else if guide.restartFailed {
-      Text("Quit Autospeak from the menu bar and reopen it from Applications.")
+      Text("Quit Autospeak from the menu bar and reopen it from Finder.")
     } else if guide.openFailed {
       Text("Open System Settings → Privacy & Security → \(permission.name).")
-    } else if guide.needsRestart && guide.canRestart {
+    } else if guide.permissionAction == .restart {
       Text(guide.canReset
-           ? "If the switch is on, quit and reopen Autospeak. If setup still stops here, reset access."
+           ? "If the switch is on, quit and reopen Autospeak. If that doesn’t help, reset access."
            : "If access is already on, quit and reopen Autospeak.")
     }
+  }
+
+  private var actions: some View {
+    HStack(spacing: 12) {
+      if guide.permissionAction == .restart {
+        Button(SetupGuide.PermissionAction.settings.title) { guide.openSettings(for: permission) }
+          .accessibilityIdentifier("setup.openSettings")
+      } else if guide.permissionAction == .settings, guide.needsRestart, guide.canRestart {
+        Button(SetupGuide.PermissionAction.restart.title) { guide.restart() }
+      }
+      if guide.opensSettings(for: permission) {
+        Button("Check Again") { guide.recheck() }
+          .accessibilityIdentifier("setup.recheck")
+      }
+      if guide.canReset {
+        Button("Reset Access…") { confirmReset = true }
+          .buttonStyle(.link)
+          .accessibilityIdentifier("setup.reset")
+      }
+    }
+    .buttonStyle(.bordered).disabled(guide.recovering)
   }
 
   var body: some View {
@@ -94,23 +120,7 @@ struct PermissionStep: View {
       VStack(spacing: 8) {
         help.font(.callout).foregroundStyle(Color.autospeakSecondary)
           .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-        HStack(spacing: 12) {
-          if let url = guide.appURL {
-            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-          }
-          if guide.opensSettings(for: permission) {
-            Button("Check Again") { guide.recheck() }
-              .accessibilityIdentifier("setup.recheck")
-          }
-          if guide.needsRestart, guide.canRestart {
-            Button("Quit & Reopen") { guide.restart() }
-          }
-          if guide.canReset {
-            Button("Reset Access…") { confirmReset = true }
-              .accessibilityIdentifier("setup.reset")
-          }
-        }
-        .buttonStyle(.link).disabled(guide.recovering)
+        actions
       }
     }
     .alert("Reset \(permission.title.lowercased()) for Autospeak?", isPresented: $confirmReset) {

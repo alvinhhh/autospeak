@@ -1,5 +1,5 @@
 import AppKit
-import AutospeakCore
+@testable import AutospeakCore
 import SwiftUI
 import XCTest
 @testable import AutospeakApp
@@ -70,6 +70,28 @@ final class InterfaceTests: XCTestCase {
         XCTAssertFalse(result.conversation.prepareRecentReplies)
         XCTAssertEqual(result.codexModel, "one")
         XCTAssertEqual(result.inlineSpeed, .fast)
+    }
+
+    func testNormalizedModelEditsKeepTheStagedSpeedAndRejectUnsupportedTiers() {
+        var cfg = AutospeakConfig()
+        cfg.codexModel = "one"
+        cfg.inlineSpeed = .fast
+        let catalog = [CodexModel(id: "one", name: "One", speeds: [.standard]),
+                       CodexModel(id: "two", name: "Two", speeds: [.standard, .fast, .ultrafast])]
+        var selection = CLISelection(cfg, models: catalog)
+        selection.path = "/test/tool"
+        XCTAssertFalse(selection.canApply(in: catalog))
+        selection.speed = .standard
+        selection.changeModel("  one \n", config: cfg)
+        XCTAssertTrue(selection.canApply(in: catalog))
+        XCTAssertEqual(selection.applying(to: cfg).inlineSpeed, .standard)
+        XCTAssertEqual(cfg.inlineSpeed, .fast)
+        selection.changeModel("two", config: cfg)
+        selection.speed = .ultrafast
+        XCTAssertTrue(selection.canApply(in: catalog))
+        XCTAssertFalse(selection.canApply(in: []))
+        selection.provider = .claude
+        XCTAssertTrue(selection.canApply(in: []))
     }
 
     @MainActor func testSetupAndPrivacyValues() {

@@ -47,7 +47,7 @@ Choose **Settings → Models → Inline replies** to switch between the local mo
 
 Under **Local context**, **Recent messages** includes up to six earlier messages alongside the latest incoming one. **Selected history** uses more of the [history window](privacy.md#message-history) and can take over a minute for long chats.
 
-To keep **Option–R** local, turn off the provider’s refresh switch (such as **Use Codex for ⌥R**). The menu bar will show **Refresh Locally**.
+To keep **Option–R** local, choose **On this Mac** for both **Inline replies** and **Refresh (⌥R)**. In v0.7.1, turn off **Use Codex for ⌥R** or the equivalent switch for your tool. The menu bar will show **Refresh Locally**. **More Details (⌥D)** uses the command-line tool.
 
 ### Command-line tools
 
@@ -65,7 +65,7 @@ Install the tool and sign in if required. In **Settings → Models**, select **C
 
 If a tool is missing, expand **Executable** and choose the program itself. Autospeak checks ownership and permissions and skips shell aliases and startup scripts. Use the tool’s own sign-in or key store for credentials. **Check Sign-In** is available for Codex and Claude Code.
 
-Codex saves **Inline speed** per model. Fast and Ultrafast, where available, can use more of your plan allowance. More Details uses Standard.
+Autospeak saves the Codex inline speed for each model. Fast and Ultrafast can use more of your plan allowance. If a saved speed is unavailable, choose a supported speed before clicking **Apply**. More Details uses Standard.
 
 Turn on **Temporary local replies** for a local suggestion while the tool runs. The tool’s reply replaces it only if the chat and draft still match. Accepting the suggestion cancels a queued request. Requests already sent can still count toward your plan. Low Power Mode or high system temperature can disable previews.
 

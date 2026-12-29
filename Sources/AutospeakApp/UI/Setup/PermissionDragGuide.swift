@@ -121,6 +121,7 @@ struct DragTile: View {
   private let locate: @MainActor (MacPermission) -> PermissionPlacement?
   private var timer: Timer?
   private var position: PermissionPlacement?
+  private var presentation: UUID?
   private var tracking = false
 
   init(locate: @escaping @MainActor (MacPermission) -> PermissionPlacement? = PermissionDragGuide.locateSettings) {
@@ -178,25 +179,29 @@ struct DragTile: View {
       if position != nil { hidePanels() }
       return
     }
-    guard position != layout else { return }
-    tile.setFrame(layout.tile, display: false)
-    arrow.setFrame(layout.arrow, display: false)
+    // AppKit can hide or move either panel without changing the target layout.
+    if tile.frame != layout.tile { tile.setFrame(layout.tile, display: false) }
+    if arrow.frame != layout.arrow { arrow.setFrame(layout.arrow, display: false) }
     if position == nil {
-      tile.host(DragTile(app: app, dragging: { [weak self] in self?.dragging($0) },
-                         close: { [weak self] in self?.dismiss() }), minimum: .zero)
+      let presentation = UUID()
+      self.presentation = presentation
+      tile.host(DragTile(app: app, dragging: { [weak self] in self?.dragging($0, presentation: presentation) },
+                         close: { [weak self] in
+                           guard let self, self.presentation == presentation else { return }
+                           self.dismiss()
+                         }), minimum: .zero)
     }
     if position?.curve != layout.curve {
       arrow.host(DragArrow(curve: layout.curve, large: true), minimum: .zero)
     }
-    if position == nil {
-      tile.orderFrontRegardless()
-      arrow.orderFrontRegardless()
-    }
+    if !tile.isVisible { tile.orderFrontRegardless() }
+    if !arrow.isVisible { arrow.orderFrontRegardless() }
     position = layout
   }
 
-  private func dragging(_ active: Bool) {
-    guard let position, tracking != active else { return }
+  private func dragging(_ active: Bool, presentation: UUID) {
+    // A native drag can end after its source was dismissed and replaced.
+    guard self.presentation == presentation, let position, tracking != active else { return }
     tracking = active
     // The actual drag image replaces only the animated icon, not the route.
     arrow.host(DragArrow(curve: position.curve, large: true, dragging: active), minimum: .zero)
@@ -209,6 +214,7 @@ struct DragTile: View {
   }
 
   private func hidePanels() {
+    presentation = nil
     position = nil
     tracking = false
     for p in [tile, arrow] {

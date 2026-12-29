@@ -21,6 +21,15 @@ struct CLISelection: Equatable {
 
   var valid: Bool { (!custom || !model.isEmpty) && provider.acceptsModel(model) }
   var customPath: String? { path.isEmpty ? nil : path }
+
+  func speeds(in models: [CodexModel]) -> [CodexSpeed] {
+    models.first { $0.id == model }?.speeds ?? [.standard, .fast]
+  }
+
+  func canApply(in models: [CodexModel]) -> Bool {
+    valid && (provider != .codex || speeds(in: models).contains(speed))
+  }
+
   func applying(to current: AutospeakConfig) -> AutospeakConfig {
     var result = current
     result.provider = provider
@@ -30,7 +39,9 @@ struct CLISelection: Equatable {
     return result
   }
 
-  mutating func changeModel(_ id: String, config: AutospeakConfig) {
+  mutating func changeModel(_ value: String, config: AutospeakConfig) {
+    let id = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard model != id else { return }
     model = id
     var target = config
     target.codexModel = id.isEmpty ? nil : id
@@ -73,7 +84,7 @@ struct ModelSettings: View {
   private var lookup: Lookup { Lookup(provider: selection.provider, path: selection.customPath) }
   private var proposed: AutospeakConfig { selection.applying(to: c.config) }
   private var changed: Bool { proposed != c.config }
-  private var ready: Bool { resolved == lookup && found != nil && selection.valid }
+  private var ready: Bool { resolved == lookup && found != nil && selection.canApply(in: session.models) }
   private var canUseLocal: Bool { session.local == .ready }
   private var providerName: String { c.config.provider.title }
 
@@ -96,12 +107,19 @@ struct ModelSettings: View {
 
   private var model: Binding<String> {
     Binding(get: { selection.model }, set: { id in
-      session.selection.changeModel(id.trimmingCharacters(in: .whitespacesAndNewlines), config: c.config)
+      session.selection.changeModel(id, config: c.config)
     })
   }
 
-  private var speeds: [CodexSpeed] {
-    session.models.first { $0.id == selection.model }?.speeds ?? [.standard, .fast]
+  private var speeds: [CodexSpeed] { selection.speeds(in: session.models) }
+
+  private var speedNote: String {
+    if !speeds.contains(selection.speed) { return "Choose an available speed before applying changes." }
+    if speeds.count == 1 { return "This model supports Standard only." }
+    if !session.models.contains(where: { $0.id == selection.model }) {
+      return "Fast may be unavailable or use more of your plan. More Details uses Standard."
+    }
+    return "Faster replies can use more of your plan. More Details uses Standard."
   }
 
   private var signIn: some View {
@@ -145,17 +163,16 @@ struct ModelSettings: View {
       }
       if selection.provider == .codex {
         Divider()
-        SettingRow("Inline speed") {
-          Picker("Inline speed", selection: $session.selection.speed) {
+        SettingRow("Codex inline speed") {
+          Picker("Codex inline speed", selection: $session.selection.speed) {
             ForEach(speeds, id: \.self) { speed in Text(speed.title).tag(speed) }
             if !speeds.contains(selection.speed) {
-              Text("\(selection.speed.title) unavailable").tag(selection.speed)
+              Text("\(selection.speed.title) unavailable").tag(selection.speed).disabled(true)
             }
           }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 257, alignment: .trailing)
             .disabled(speeds.count == 1 && selection.speed == .standard)
         }
-        SettingsHint(speeds.count == 1 ? "This model supports Standard only."
-                     : "Faster replies can use more of your plan. More Details uses Standard.")
+        SettingsHint(speedNote)
           .padding(.bottom, 12)
       }
       Divider()
@@ -237,27 +254,40 @@ struct ModelSettings: View {
     session.resetCheck()
   }
 
+  private func destination(_ name: String, onDevice: Binding<Bool>) -> some View {
+    Picker(name, selection: onDevice) {
+      Text(providerName).tag(false)
+      Text("On this Mac").tag(true).disabled(!canUseLocal)
+    }.labelsHidden().pickerStyle(.segmented).frame(width: 232, alignment: .trailing)
+      .disabled(!canUseLocal && !onDevice.wrappedValue)
+  }
+
   @ViewBuilder private var routing: some View {
     SettingsCard("Replies") {
-      SettingRow("Inline replies", "More Details uses \(providerName).") {
-        Picker("Inline replies", selection: $c.config.usesLocalModel) {
-          Text(providerName).tag(false)
-          Text("On this Mac").tag(true).disabled(!canUseLocal)
-        }.labelsHidden().pickerStyle(.segmented).frame(width: 216, alignment: .trailing)
-          .disabled(!canUseLocal && !c.config.usesLocalModel)
+      SettingRow("Inline replies") {
+        destination("Inline replies", onDevice: $c.config.usesLocalModel)
       }
-      if c.config.usesLocalModel {
-        Divider()
-        SettingSwitch("Use \(providerName) for ⌥R", value: $c.config.refreshWithCodex)
+      Divider()
+      SettingRow("Refresh (⌥R)") {
+        if c.config.usesLocalModel {
+          destination("Refresh with Option R", onDevice: Binding(
+            get: { !c.config.refreshWithCodex }, set: { c.config.refreshWithCodex = !$0 }))
+        } else {
+          Text(providerName)
+        }
       }
+      Divider()
+      SettingRow("More Details (⌥D)") { Text(providerName) }
       if !c.config.refreshesOnDevice {
         Divider()
         SettingSwitch("Temporary local replies",
                       !canUseLocal ? "Requires the on-device model." :
-                        "Suggest a reply while \(providerName) responds. Tab cancels requests that haven’t started.",
+                        "Show a local reply while \(providerName) responds. Tab cancels queued requests. Requests already sent may count toward your plan.",
                       value: $c.config.temporaryLocalReplies)
           .disabled(!canUseLocal && !c.config.temporaryLocalReplies)
       }
+      SettingsHint("Command-line tools can send chat text to cloud providers or run plugins.")
+        .padding(.bottom, 12)
     }
   }
 
@@ -301,6 +331,5 @@ struct ModelSettings: View {
     routing
     providerSettings.task { await session.loadCatalog(ifUnchangedFrom: c.config) }
     device
-    SettingsHint("Command-line tools can send chat text to cloud providers or run plugins.")
   }
 }

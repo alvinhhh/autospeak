@@ -210,6 +210,14 @@ struct PrivacySettings: View {
         SettingsHint("Enter exact host names, separated by commas.").padding(.vertical, 10)
       }
     }
+    SettingsCard("Excluded titles and URLs") {
+      SettingsHint("Separate keywords with commas. Some browsers don’t identify private windows.")
+        .padding(.top, 12)
+      TextField("Excluded titles and URLs", text: list($exclusions, current: c.config.excludedTitleKeywords) {
+        c.config.excludedTitleKeywords = $0
+      }, axis: .vertical)
+      .lineLimit(2...6).textFieldStyle(.roundedBorder).accessibilityLabel("Excluded titles and URLs").padding(.vertical, 12)
+    }
     if c.config.enabledApps.contains(.discord) {
       SettingsCard("Discord nicknames") {
         TextField("Other display names", text: list($discordNames, current: c.config.conversation.discordDisplayNames) {
@@ -219,14 +227,6 @@ struct PrivacySettings: View {
         SettingsHint("Enter up to 20 names, separated by commas. Autospeak treats matches as your messages.")
           .padding(.bottom, 12)
       }
-    }
-    SettingsCard("Excluded titles and URLs") {
-      TextField("Excluded titles and URLs", text: list($exclusions, current: c.config.excludedTitleKeywords) {
-        c.config.excludedTitleKeywords = $0
-      }, axis: .vertical)
-      .lineLimit(2...6).textFieldStyle(.roundedBorder).accessibilityLabel("Excluded titles and URLs").padding(.vertical, 12)
-      SettingsHint("Separate keywords with commas. Some browsers don’t identify private windows.")
-        .padding(.bottom, 12)
     }
   }
 }

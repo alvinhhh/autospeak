@@ -1,5 +1,6 @@
 import AppKit
 import AutospeakCore
+import SwiftUI
 import XCTest
 @testable import AutospeakApp
 
@@ -10,6 +11,102 @@ import XCTest
 
   private func session(_ access: SystemAccess) -> SettingsSession {
     SettingsSession(config: .init(isEnabled: false), page: .setup, access: access, local: .ready, models: [])
+  }
+
+  func testCancelledPromptRetriesInSettingsAndKeepsSettingsAvailableDuringRecovery() {
+    for permission in MacPermission.allCases {
+      let access = SystemAccess(accessibility: permission == .screen, recording: permission != .screen)
+      var prompts = [MacPermission]()
+      var links = [URL]()
+      var guides = [MacPermission]()
+      let state = SettingsSession(config: .init(), page: .setup, access: access, local: .ready, models: [],
+        requestAccessibility: { prompts.append(.accessibility) }, requestRecording: { prompts.append(.screen) })
+      let guide = SetupGuide(config: .init(), session: state, purpose: .firstRun, skipWelcome: true,
+        appURL: url, openURL: { links.append($0); return true },
+        relaunch: { _ in XCTFail("Settings must not restart Autospeak"); return false },
+        resetPermission: { _ in XCTFail("No confirmation"); return false },
+        onShowDragGuide: { guides.append($0); XCTAssertEqual($1, self.url) })
+      XCTAssertEqual(guide.permissionAction, .request(permission))
+      XCTAssertTrue(guide.permissionAction?.title.hasPrefix("Request ") == true)
+      guide.advance()
+      XCTAssertEqual(prompts, [permission])
+      XCTAssertTrue(links.isEmpty)
+      XCTAssertEqual(guide.permissionAction, .settings)
+      XCTAssertFalse(guide.canReset)
+      guide.advance()
+      XCTAssertEqual(links, [permission.settingsURL])
+      XCTAssertEqual(guide.permissionAction, .settings)
+      guide.recheck()
+      XCTAssertEqual(guide.permissionAction?.title, "Quit & Reopen")
+      XCTAssertTrue(guide.canReset)
+      guide.openSettings(for: permission == .screen ? .accessibility : .screen)
+      guide.openSettings(for: permission)
+      XCTAssertEqual(links, [permission.settingsURL, permission.settingsURL])
+      XCTAssertEqual(prompts, [permission])
+      XCTAssertEqual(guides, [permission, permission, permission])
+      XCTAssertFalse(guide.recovering)
+      guide.updateAccess(both)
+      guide.openSettings(for: permission)
+      XCTAssertEqual(links.count, 2)
+      XCTAssertNil(guide.permissionAction)
+    }
+  }
+
+  func testRecoveryWithoutRelaunchKeepsSettingsPrimary() {
+    let launch: (URL) async -> Bool = { _ in XCTFail("Missing app URL"); return false }
+    for bundled in [false, true] {
+      var links = [URL]()
+      let guide = SetupGuide(config: .init(), session: session(neither), purpose: .repair, asked: [.screen],
+        appURL: bundled ? url : nil, openURL: { links.append($0); return true },
+        relaunch: bundled ? nil : launch)
+      guide.recheck()
+      XCTAssertFalse(guide.canRestart || guide.canReset)
+      XCTAssertEqual(guide.permissionAction?.title, "Open System Settings")
+      guide.advance()
+      XCTAssertEqual(links, [MacPermission.screen.settingsURL])
+    }
+  }
+
+  func testCheckBeforeFirstRequestCannotSkipPromptOrPromoteRestartAfterCancellation() {
+    var prompts = 0
+    let state = SettingsSession(config: .init(), page: .setup, access: neither, local: .ready, models: [],
+      requestRecording: { prompts += 1 })
+    let guide = SetupGuide(config: .init(), session: state, purpose: .repair, appURL: url,
+      openURL: { _ in XCTFail("First request must use the native prompt"); return false },
+      relaunch: { _ in XCTFail("No check after requesting access"); return false })
+    guide.recheck()
+    XCTAssertEqual(guide.permissionAction, .request(.screen))
+    guide.advance()
+    XCTAssertEqual(prompts, 1)
+    XCTAssertEqual(guide.permissionAction, .settings)
+    XCTAssertFalse(guide.needsRestart)
+  }
+
+  func testFastRevocationDuringCheckOrRestartDoesNotCarryRecoveryToNextVisit() {
+    for duringRestart in [false, true] {
+      var revoke = false
+      weak var current: SetupGuide?
+      let guide = SetupGuide(config: .init(), session: session(neither), purpose: .repair,
+        asked: [.screen], appURL: url, openURL: { _ in XCTFail("Stale action"); return false },
+        relaunch: { _ in XCTFail("Stale relaunch"); return false },
+        onRecheck: {
+          if revoke {
+            current?.updateAccess(self.both)
+            current?.updateAccess(self.neither)
+          }
+        })
+      current = guide
+      if duringRestart {
+        guide.recheck()
+        XCTAssertEqual(guide.permissionAction, .restart)
+      }
+      revoke = true
+      if duringRestart { guide.advance() } else { guide.recheck() }
+      XCTAssertEqual(guide.stage, .screen)
+      XCTAssertEqual(guide.permissionAction, .settings)
+      XCTAssertFalse(guide.needsRestart || guide.recovering)
+      XCTAssertTrue(guide.requested.isEmpty)
+    }
   }
 
   func testDragGivesTheDestinationTheOriginalApplicationURL() throws {
@@ -309,6 +406,179 @@ import XCTest
     XCTAssertFalse(tile.ignoresMouseEvents)
     XCTAssertTrue(arrow.styleMask.contains(.nonactivatingPanel))
     XCTAssertTrue(tile.styleMask.contains(.nonactivatingPanel))
+  }
+
+  private func offscreenDisplay() -> CGRect {
+    let x = (NSScreen.screens.map(\.frame.maxX).max() ?? 0) + 3000
+    return CGRect(x: x, y: 0, width: 1512, height: 945)
+  }
+
+  private func assertNativePanels(_ guide: PermissionDragGuide, at layout: PermissionPlacement,
+                                  file: StaticString = #filePath, line: UInt = #line) throws {
+    XCTAssertTrue(guide.tile.isVisible && guide.arrow.isVisible, file: file, line: line)
+    XCTAssertEqual(guide.tile.frame, layout.tile, file: file, line: line)
+    XCTAssertEqual(guide.arrow.frame, layout.arrow, file: file, line: line)
+    for panel in [guide.tile, guide.arrow] {
+      XCTAssertFalse(panel.isKeyWindow || panel.isMainWindow, file: file, line: line)
+      XCTAssertFalse(NSScreen.screens.contains { panel.frame.intersects($0.frame) }, file: file, line: line)
+      let content = try XCTUnwrap(panel.contentView?.subviews.first, file: file, line: line)
+      XCTAssertEqual(content.frame.size, panel.frame.size, file: file, line: line)
+    }
+    let arrow = try XCTUnwrap(guide.arrow.contentView?.subviews.first as? NSHostingView<DragArrow>,
+                             file: file, line: line)
+    XCTAssertEqual(arrow.rootView.curve, layout.curve, file: file, line: line)
+  }
+
+  func testNativePanelsFollowSettingsResizingAndUseTheSidebarWhenSettingsFillsTheDisplay() throws {
+    _ = NSApplication.shared
+    let display = offscreenDisplay()
+    var settings = CGRect(x: display.minX + 320, y: 100, width: 740, height: 730)
+    let guide = PermissionDragGuide { _ in PermissionPlacement(settings: settings, visible: display) }
+    defer { guide.dismiss() }
+    var scheduled: Timer?
+    guide.show(.screen, app: url, schedule: { scheduled = $0 }) { true }
+    let timer = try XCTUnwrap(scheduled)
+    timer.fire()
+    let tileContent = try XCTUnwrap(guide.tile.contentView?.subviews.first as? NSHostingView<DragTile>)
+    var previousArrow = try XCTUnwrap(guide.arrow.contentView?.subviews.first)
+
+    for next in [settings,
+                 CGRect(x: display.minX + 320, y: 100, width: 1000, height: 600),
+                 display.insetBy(dx: 10, dy: 10)] {
+      let resized = settings != next
+      settings = next
+      let layout = try XCTUnwrap(PermissionPlacement(settings: settings, visible: display))
+      timer.fire()
+      try assertNativePanels(guide, at: layout)
+      XCTAssertTrue(guide.tile.contentView?.subviews.first === tileContent)
+      let arrow = try XCTUnwrap(guide.arrow.contentView?.subviews.first)
+      XCTAssertEqual(arrow === previousArrow, !resized)
+      timer.fire()
+      XCTAssertTrue(guide.arrow.contentView?.subviews.first === arrow)
+      previousArrow = arrow
+    }
+    XCTAssertTrue(settings.contains(guide.tile.frame))
+    XCTAssertLessThan(guide.tile.frame.maxX, settings.minX + 205)
+  }
+
+  func testNativePanelsDisappearAndRecoverWhenSettingsIsHiddenOrTooSmall() throws {
+    _ = NSApplication.shared
+    let display = offscreenDisplay()
+    let settings = CGRect(x: display.minX + 320, y: 100, width: 740, height: 730)
+    let layout = try XCTUnwrap(PermissionPlacement(settings: settings, visible: display))
+    @MainActor final class Pane {
+      var target: CGRect?
+    }
+    let pane = Pane()
+    pane.target = settings
+    let guide = PermissionDragGuide { _ in
+      pane.target.flatMap { PermissionPlacement(settings: $0, visible: display) }
+    }
+    defer { guide.dismiss() }
+    var scheduled: Timer?
+    guide.show(.screen, app: url, schedule: { scheduled = $0 }) { true }
+    let timer = try XCTUnwrap(scheduled)
+    timer.fire()
+    try assertNativePanels(guide, at: layout)
+
+    for unavailable in [nil, CGRect(x: settings.minX, y: 100, width: 400, height: 250)] as [CGRect?] {
+      let previousTile = try XCTUnwrap(guide.tile.contentView)
+      pane.target = unavailable
+      timer.fire()
+      XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
+      XCTAssertNil(guide.tile.contentView)
+      XCTAssertNil(guide.arrow.contentView)
+      XCTAssertTrue(timer.isValid)
+      pane.target = settings
+      timer.fire()
+      try assertNativePanels(guide, at: layout)
+      XCTAssertFalse(guide.tile.contentView === previousTile)
+    }
+  }
+
+  func testNativePanelsRecoverFromExternalHidingAndDisplacementWithoutRehosting() throws {
+    _ = NSApplication.shared
+    let display = offscreenDisplay()
+    let layout = try XCTUnwrap(PermissionPlacement(
+      settings: CGRect(x: display.minX + 320, y: 100, width: 740, height: 730), visible: display))
+    let guide = PermissionDragGuide { _ in layout }
+    defer { guide.dismiss() }
+    var scheduled: Timer?
+    guide.show(.screen, app: url, schedule: { scheduled = $0 }) { true }
+    let timer = try XCTUnwrap(scheduled)
+    timer.fire()
+    try assertNativePanels(guide, at: layout)
+    let tileContent = try XCTUnwrap(guide.tile.contentView)
+    let arrowContent = try XCTUnwrap(guide.arrow.contentView)
+
+    for panels in [[guide.tile], [guide.arrow], [guide.tile, guide.arrow]] {
+      for panel in panels { panel.orderOut(nil) }
+      timer.fire()
+      try assertNativePanels(guide, at: layout)
+      for panel in panels {
+        panel.setFrame(panel.frame.insetBy(dx: 12, dy: 14).offsetBy(dx: 35, dy: 28), display: false)
+      }
+      timer.fire()
+      try assertNativePanels(guide, at: layout)
+      for panel in panels {
+        panel.orderOut(nil)
+        panel.setFrame(panel.frame.offsetBy(dx: 45, dy: 30), display: false)
+      }
+      timer.fire()
+      try assertNativePanels(guide, at: layout)
+      XCTAssertTrue(guide.tile.contentView === tileContent)
+      XCTAssertTrue(guide.arrow.contentView === arrowContent)
+    }
+  }
+
+  func testObsoleteDragCallbacksCannotChangeAReopenedGuide() throws {
+    _ = NSApplication.shared
+    let display = offscreenDisplay()
+    var settings = CGRect(x: display.minX + 320, y: 100, width: 740, height: 730)
+    let guide = PermissionDragGuide { _ in PermissionPlacement(settings: settings, visible: display) }
+    defer { guide.dismiss() }
+    var scheduled: Timer?
+    guide.show(.screen, app: url, schedule: { scheduled = $0 }) { true }
+    let firstTimer = try XCTUnwrap(scheduled)
+    firstTimer.fire()
+    let oldTile = try XCTUnwrap(guide.tile.contentView?.subviews.first as? NSHostingView<DragTile>).rootView
+    oldTile.dragging(true)
+    guide.dismiss()
+    XCTAssertFalse(firstTimer.isValid)
+    XCTAssertNil(guide.tile.contentView)
+    XCTAssertNil(guide.arrow.contentView)
+
+    guide.show(.screen, app: url, schedule: { scheduled = $0 }) { true }
+    let timer = try XCTUnwrap(scheduled)
+    timer.fire()
+    let currentTile = try XCTUnwrap(guide.tile.contentView?.subviews.first as? NSHostingView<DragTile>).rootView
+    oldTile.dragging(true)
+    settings = settings.offsetBy(dx: 20, dy: 15)
+    let currentLayout = try XCTUnwrap(PermissionPlacement(settings: settings, visible: display))
+    timer.fire()
+    try assertNativePanels(guide, at: currentLayout)
+
+    currentTile.dragging(true)
+    let draggingArrow = try XCTUnwrap(guide.arrow.contentView?.subviews.first as? NSHostingView<DragArrow>)
+    XCTAssertTrue(draggingArrow.rootView.dragging)
+    oldTile.dragging(false)
+    oldTile.close()
+    settings = settings.offsetBy(dx: 25, dy: 20)
+    let nextLayout = try XCTUnwrap(PermissionPlacement(settings: settings, visible: display))
+    timer.fire()
+    XCTAssertTrue(timer.isValid)
+    try assertNativePanels(guide, at: currentLayout)
+    XCTAssertTrue(guide.arrow.contentView?.subviews.first === draggingArrow)
+    XCTAssertTrue(draggingArrow.rootView.dragging)
+
+    currentTile.dragging(false)
+    let idleArrow = try XCTUnwrap(guide.arrow.contentView?.subviews.first as? NSHostingView<DragArrow>)
+    XCTAssertFalse(idleArrow.rootView.dragging)
+    timer.fire()
+    try assertNativePanels(guide, at: nextLayout)
+    currentTile.close()
+    XCTAssertFalse(timer.isValid)
+    XCTAssertFalse(guide.tile.isVisible || guide.arrow.isVisible)
   }
 
   func testNativePanelsFollowSettingsAndDisappearOnExitOrGrant() throws {

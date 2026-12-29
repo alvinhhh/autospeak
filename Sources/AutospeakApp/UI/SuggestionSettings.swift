@@ -11,10 +11,6 @@ struct ReplyExample: View {
           .padding(.horizontal, 14).padding(.vertical, 8)
           .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
         Spacer()
-        if sample.accepted {
-          Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.autospeak)
-            .accessibilityLabel("Reply inserted")
-        }
       }
       HStack(spacing: 8) {
         Image(systemName: "plus.circle").foregroundStyle(Color.autospeakSecondary).font(.system(size: 16))
@@ -24,7 +20,10 @@ struct ReplyExample: View {
           Text(sample.text).foregroundStyle(sample.accepted ? Color.primary : .autospeakSecondary)
           if sample.accepted { Rectangle().fill(Color.autospeak).frame(width: 2, height: 17) }
         }
-        if !sample.accepted {
+        if sample.accepted {
+          Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.autospeak)
+            .accessibilityLabel("Reply inserted")
+        } else {
           Button { sample.accept() } label: {
             KeyLabel(key: "⇥ Tab")
           }
@@ -92,6 +91,11 @@ struct SuggestionSettings: View {
                     value: $c.config.conversation.continueWhileTyping)
       if automatic {
         Divider()
+        SettingSwitch("Prepare recent replies", c.config.usesLocalModel
+                      ? "Use messages already read to prepare up to eight replies on this Mac. Replies expire after five minutes."
+                      : "Let \(c.config.provider.title) finish pending replies when you switch apps. Keep up to eight for five minutes.",
+                      value: $c.config.conversation.prepareRecentReplies)
+        Divider()
         SettingSwitch("Instant suggestions",
                       custom ? "Custom styles require a model." : "Suggest common replies and endings without running a model.",
                       value: $c.config.conversation.instantSuggestions).disabled(custom)
@@ -116,11 +120,6 @@ struct SuggestionSettings: View {
     }
     if automatic {
       SettingsCard {
-        SettingSwitch("Prepare recent replies", c.config.usesLocalModel
-                      ? "Prepare replies on this Mac after you leave a chat. Keep up to eight for five minutes."
-                      : "Let \(c.config.provider.title) finish pending replies when you switch apps. Keep up to eight for five minutes.",
-                      value: $c.config.conversation.prepareRecentReplies)
-        Divider()
         DisclosureGroup("Timing", isExpanded: $timing) {
           VStack(alignment: .leading, spacing: 0) {
             if c.config.usesLocalModel {
@@ -167,8 +166,8 @@ struct HistorySettings: View {
   }
 
   var body: some View {
-    SettingsCard {
-      SettingRow("Message history") {
+    SettingsCard("Message context") {
+      SettingRow("Message history", "Time range to include in each request.") {
         Picker("Message history", selection: windowChoice) {
           ForEach(windows.indices, id: \.self) { i in Text(names[i]).tag(windows[i]) }
           Divider()
@@ -181,8 +180,8 @@ struct HistorySettings: View {
             TextField("Minutes", value: Binding(
               get: { c.config.conversation.historyMinutes },
               set: { c.config.conversation.historyMinutes = max(1, min(10_080, $0)) }
-            ), format: .number).labelsHidden().frame(width: 92).textFieldStyle(.roundedBorder).accessibilityLabel("Minutes of history")
-            Stepper("Minutes", value: $c.config.conversation.historyMinutes, in: 1...10_080).labelsHidden()
+            ), format: .number).labelsHidden().frame(width: 92).textFieldStyle(.roundedBorder).accessibilityLabel("Minutes of message context")
+            Stepper("Minutes of message context", value: $c.config.conversation.historyMinutes, in: 1...10_080).labelsHidden()
           }
         }
       }
@@ -195,13 +194,13 @@ struct HistorySettings: View {
           }
         }.labelsHidden().frame(width: 196, alignment: .trailing)
       }
-      Divider()
-      DelayRow("Check for changes", $c.config.conversation.refreshSeconds, [0.75, 1.5, 3, 5, 10, 30])
       if c.config.conversation.historyMinutes > 0 {
         Divider()
         SettingSwitch("Include visible messages without timestamps", "Use the time each message first appeared.",
                       value: $c.config.conversation.includeUndatedVisible)
       }
+      Divider()
+      DelayRow("Check for changes", $c.config.conversation.refreshSeconds, [0.75, 1.5, 3, 5, 10, 30])
     }
     SettingsHint("Up to 512 messages loaded by the chat app.")
     SettingsCard("More Details") {
