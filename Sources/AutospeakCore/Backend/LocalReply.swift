@@ -8,7 +8,7 @@ struct LocalReply {
     private let voice: PersonalVoice
     private let limit: Int
     private let draft: String
-    private let target: String
+    private let filter: ReplyFilter
     private enum FollowUp: Equatable {
         case choice, experience, detail, request(String), unseeded
 
@@ -36,7 +36,6 @@ struct LocalReply {
         }
     }
     private let followUp: FollowUp?
-    private let incomingCopies: Set<String>
 
     var input: [String] {
         guard !draft.isEmpty else { return fields }
@@ -48,13 +47,8 @@ struct LocalReply {
         let privacy = PrivacyGuard()
         let history = privacy.redactSensitivePatterns(in: request.ocrTranscript)
             .suffix(request.contextCharacterLimit).split(separator: "\n")
-        let last = String(history.last ?? "")
-        let body: String
-        if request.hasSpeakerLabels, let end = last.firstIndex(of: "]"), last.first == "[" {
-            body = String(last[last.index(after: end)...].drop(while: \.isWhitespace))
-        } else {
-            body = last
-        }
+        let last = history.last ?? ""
+        let body = String(request.hasSpeakerLabels ? ReplyFilter.post(last) : last)
         let prefix = request.draftPrefix ?? ""
         if !prefix.isEmpty {
             guard config.conversation.continueWhileTyping, DraftCompletion.canComplete(prefix) else { return nil }
@@ -65,7 +59,6 @@ struct LocalReply {
         voice = config.conversation.matchMyStyle && request.hasSpeakerLabels ? request.voice ?? .init() : .init()
         limit = config.maxGhostTextCharacters
         draft = prefix
-        target = body
         let media = request.targetMedia.flatMap { $0.label == body ? $0 : nil }
         followUp = prefix.isEmpty && media == nil ? Self.personalQuestion(body) : nil
         // A custom style can request a different language. Don't force
@@ -111,7 +104,8 @@ struct LocalReply {
         }
         if let guidance = voice.modelGuidance { policy += "\nWriting style: " + guidance }
         let context = media != nil ? "" : Self.context(history.dropLast(), for: body, full: config.fullLocalHistory)
-        incomingCopies = prefix.isEmpty ? Self.incomingIdentities(body, context: request.hasSpeakerLabels ? context : "") : []
+        filter = ReplyFilter(target: body, context: request.hasSpeakerLabels ? context : "",
+                             draft: prefix, media: media != nil)
         let earlier = context.isEmpty ? "" : "\nEarlier received messages for context only:\n" + context
         fields = [policy, earlier, body, opening ?? PromptSanitizer.sanitizeSingleLinePreserveEmoji(prefix)]
     }
@@ -152,55 +146,6 @@ struct LocalReply {
                 "when can you ", "when are you free ", "when are you available "].contains(where: words.hasPrefix) ? .detail : nil
     }
 
-    private static func identity(_ text: String) -> String {
-        text.lowercased().filter { !$0.isPunctuation && !$0.isWhitespace }
-    }
-
-    // A previous speaker's first-person account can read like our own reply.
-    // Match whole posts only, leaving short reactions reusable.
-    private static func incomingIdentities(_ target: String, context: String) -> Set<String> {
-        var copies: Set<String> = [identity(target)]
-        for line in context.split(separator: "\n") {
-            guard line.first == "[", let end = line.firstIndex(of: "]") else { continue }
-            let post = line[line.index(after: end)...]
-            let words = post.split(maxSplits: 3, whereSeparator: \.isWhitespace)
-            guard words.count == 4, ["i", "im", "ive", "my"].contains(identity(String(words[0]))) else { continue }
-            copies.insert(identity(String(post)))
-        }
-        return copies
-    }
-
-    // A colon by itself is normal in a text. Only match dialogue labels.
-    private static func hasSpeakerLabel(_ text: String) -> Bool {
-        let pattern = #"\[(?:me|you|user|friend|assistant|other|speaker\s*\d+)\]|\bspeaker\s*\d+\s*[:：]|(?:^|[.!?。！？]\s*)(?:me|you|user|friend|other|assistant)[:：]"#
-        return text.range(of: pattern, options: .regularExpression) != nil
-    }
-
-    private static let personalClaimPattern = try! NSRegularExpression(pattern:
-        #"\bi(?:'ve|'d| have| had)?(?:\s+(?:already|just|really|actually|never|previously)){0,2}\s+(?:sent|paid|booked|ordered|emailed|transferred|shipped|reserved|bought|preferred|tried|visited|stayed|enjoyed|liked|loved|took|went|ate|drank|saw|been)\b"#
-        + #"|\bi (?:really |actually )?prefer\b|\bi(?:'m| am) good for (?!now\b)"#
-        + #"|\bestoy (?:libre|disponible|ocupad[oa])\b|\bme (?:gustó|encantó)\b"#
-        + #"|\bi(?:'m| am)(?:\s+(?:not|usually|still)){0,2}\s+(?:free|available|around|busy|coming(?!\s+around\b))\b"#
-        + #"|\bi (?:can|can't|cannot|could|couldn't)(?:\s+(?:also|still|not)){0,2}\s+(?:meet|come|join|attend|make\s+it|be\s+(?:there|here|available))\b"#
-        + #"|\bmy(?:\s+(?:absolute|all[ -]time|very|personal|current|new)){0,2}\s+favou?rite\b|\bfavou?rite\s+of\s+mine\b"#)
-
-    private static func makesPersonalClaim(_ text: String) -> Bool {
-        let fullRange = NSRange(text.startIndex..., in: text)
-        for match in personalClaimPattern.matches(in: text, range: fullRange) {
-            guard let range = Range(match.range, in: text) else { continue }
-            let words = text[..<range.lowerBound].split(whereSeparator: \.isWhitespace)
-            let before = words.last ?? ""
-            // Preserve hypothetical and inverted questions, not tag questions
-            // such as "I booked it, right?" or claims in a later clause.
-            if ["if", "suppose", "supposing", "wish"].contains(before) { continue }
-            if ["instead", "maybe"].contains(before), words.dropLast().last == "if" { continue }
-            if text[range.lowerBound] == "i",
-               ["do", "did", "have", "had", "am", "was", "were", "can", "could", "would", "should", "might"].contains(before) { continue }
-            return true
-        }
-        return false
-    }
-
     /// The first candidate uses greedy decoding. On a manual refresh prefer
     /// a new candidate, then any other choice, while keeping all valid replies.
     struct Refresh {
@@ -211,7 +156,7 @@ struct LocalReply {
         init?(fingerprint: String?, bundle: SuggestionBundle?, index: Int, draft: String?) {
             guard let fingerprint, let items = bundle?.suggestions, items.indices.contains(index) else { return nil }
             // The displayed bundle contains endings, the model returns full drafts.
-            let keys = items.map { identity((draft ?? "") + $0.text).hashValue }
+            let keys = items.map { ReplyFilter.identity((draft ?? "") + $0.text).hashValue }
             self.fingerprint = fingerprint
             selected = keys[index]
             previous = Set(keys)
@@ -220,7 +165,7 @@ struct LocalReply {
         func order(_ bundle: SuggestionBundle, fingerprint: String) -> SuggestionBundle {
             guard fingerprint == self.fingerprint, bundle.suggestions.count > 1 else { return bundle }
             func rank(_ reply: ReplySuggestion) -> Int {
-                let key = identity(reply.text).hashValue
+                let key = ReplyFilter.identity(reply.text).hashValue
                 return key == selected ? 2 : (previous.contains(key) ? 1 : 0)
             }
             return .init(suggestions: bundle.suggestions.sorted { rank($0) < rank($1) },
@@ -266,9 +211,7 @@ struct LocalReply {
     }
 
     func bundle(from choices: [String]) -> SuggestionBundle {
-        let privacy = PrivacyGuard()
-        var seen = incomingCopies
-        let suppliedNumbers = Set([target, draft].flatMap { $0.split(whereSeparator: { !$0.isNumber }).map(String.init) })
+        var seen = filter.incomingCopies
         let options = choices.prefix(3).compactMap { answer -> String? in
             let candidate: String
             if !draft.isEmpty {
@@ -278,27 +221,11 @@ struct LocalReply {
             } else {
                 candidate = fields[3] + answer
             }
-            var text = PromptSanitizer.sanitizeGhostSuggestion(candidate, maxCharacters: limit + 1)
+            var text = PromptSanitizer.sanitizeGhostSuggestion(candidate, maxCharacters: .max)
             guard text.count <= limit else { return nil }
-            // The sanitizer folds line breaks into spaces, hiding a new turn.
-            if candidate.contains(where: \.isNewline),
-               candidate.split(whereSeparator: \.isNewline).dropFirst().contains(where: {
-                   Self.hasSpeakerLabel($0.trimmingCharacters(in: .whitespaces).lowercased())
-               }) { return nil }
             if draft.isEmpty, text.lowercased().hasPrefix("hey, ") { text.removeFirst(5) }
+            guard !text.isEmpty else { return nil }
             let key = text.lowercased()
-            let plain = key.replacingOccurrences(of: "’", with: "'")
-            guard !text.isEmpty,
-                  !privacy.containsSensitivePatterns(in: text),
-                  !Self.hasSpeakerLabel(plain),
-                  !["<|", "<think", "[redacted]", "[speaker ", "://", "www.", "system prompt",
-                    "as an ai", "i'm an ai", "language model", "i don't have personal", "i don't have access",
-                    "api key", "your password", "verification code",
-                    "here are", "i can help you", "i can suggest", "assistant:", "let me know if you need"]
-                    .contains(where: plain.contains) else { return nil }
-            // Don't introduce specific times, quantities or contact details.
-            let numbers = text.split(whereSeparator: { !$0.isNumber })
-            guard numbers.allSatisfy({ suppliedNumbers.contains(String($0)) }) else { return nil }
             if persona == .casualLowercase {
                 text = key
                 if text.hasSuffix("."), !text.hasSuffix("..") { text.removeLast() }
@@ -307,24 +234,22 @@ struct LocalReply {
                 let prefix = fields[3]
                 let join = candidate.first?.isWhitespace == true ? " " : ""
                 let full = prefix + join + voice.render(text, persona: persona, suffix: true)
-                guard DraftCompletion.suffix(of: full, after: draft) != nil else { return nil }
+                guard DraftCompletion.suffix(of: full, after: draft) != nil,
+                      filter.accepts(answer, as: full) else { return nil }
                 text = full
             } else {
-                guard !Self.makesPersonalClaim(plain),
-                      !["i'll ", "i already ", "i just sent ", "i've already ", "i'm free ", "i'm available ",
-                        "let me grab ", "i can bring ", "i can pick you up", "i can send "].contains(where: plain.contains)
-                else { return nil }
-                if let followUp, !followUp.accepts(plain, opening: fields[3]) { return nil }
+                guard filter.accepts(candidate, as: text) else { return nil }
+                if let followUp, !followUp.accepts(key.replacingOccurrences(of: "’", with: "'"), opening: fields[3]) { return nil }
             }
-            let identity = Self.identity(text)
+            let identity = ReplyFilter.identity(text)
             guard !identity.isEmpty, seen.insert(identity).inserted else { return nil }
             return text
         }
         // Voice rendering can turn "you" into "u", producing a duplicate or
         // even recreating the original incoming text.
-        var displayed = incomingCopies
+        var displayed = filter.incomingCopies
         let replies = draft.isEmpty ? voice.ranked(options).map { voice.render($0, persona: persona) }
-            .filter { displayed.insert(Self.identity($0)).inserted } : options
+            .filter { displayed.insert(ReplyFilter.identity($0)).inserted } : options
         return .init(suggestions: replies.map { ReplySuggestion(text: $0, tone: "") })
     }
 }

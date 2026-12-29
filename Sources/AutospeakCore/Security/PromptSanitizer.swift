@@ -130,14 +130,45 @@ public struct PromptSanitizer: Sendable {
         return String(value.prefix(max(0, maxCharacters))).trimmingCharacters(in: .whitespaces)
     }
 
-    public static func sanitizeBundle(_ bundle: SuggestionBundle, maxGhostCharacters: Int) -> SuggestionBundle {
-        let scrub = sanitizeGhostSuggestion
-        let sanitizedSuggestions: [ReplySuggestion] = bundle.suggestions.prefix(maxSuggestions).compactMap {
-            let text = scrub($0.text, maxGhostCharacters)
-            return text.isEmpty ? nil : ReplySuggestion(id: $0.id, text: text, tone: scrub($0.tone, 80))
+    public static func sanitizeBundle(_ bundle: SuggestionBundle, maxGhostCharacters: Int,
+                                      request: SuggestionRequest? = nil) -> SuggestionBundle {
+        let privacy = PrivacyGuard()
+        func scrub(_ raw: String, _ limit: Int) -> String {
+            // Redact before clipping. A partial credential may no longer
+            // match the original rule once the display limit is applied.
+            let redacted = privacy.redactSensitivePatterns(in: raw)
+            let line = sanitizeSingleLinePreserveEmoji(redacted)
+            let safe = redacted == line ? line : privacy.redactSensitivePatterns(in: line)
+            return sanitizeGhostSuggestion(safe, maxCharacters: limit)
+        }
+        let filter = request.map(ReplyFilter.init(request:))
+        var seen = filter?.incomingCopies ?? []
+        let sanitizedSuggestions: [ReplySuggestion] = bundle.suggestions.prefix(maxSuggestions).compactMap { item in
+            let full = sanitizeGhostSuggestion(item.text, maxCharacters: .max)
+            guard !full.isEmpty else { return nil }
+            let text = String(full.prefix(max(0, maxGhostCharacters))).trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty, text == full || !privacy.containsSensitivePatterns(in: text) else { return nil }
+            if let filter {
+                guard filter.accepts(item.text, as: full),
+                      text == full || !filter.incomingCopies.contains(ReplyFilter.identity(full)) else { return nil }
+                if let draft = request?.draftPrefix, !draft.isEmpty,
+                   DraftCompletion.suffix(of: text, after: draft) == nil { return nil }
+                let key = ReplyFilter.identity(text)
+                guard !key.isEmpty, seen.insert(key).inserted else { return nil }
+            } else if privacy.containsSensitivePatterns(in: item.text) || privacy.containsSensitivePatterns(in: full) {
+                return nil
+            }
+            return ReplySuggestion(id: item.id, text: text, tone: scrub(item.tone, 80))
         }
         let sanitizedTerms: [TermExplanation] = bundle.terms.prefix(maxTerms).compactMap {
-            let term = scrub($0.term, 160), explanation = scrub($0.explanation, 1500)
+            // A model may put the credential label and its value in two
+            // different fields. Test their displayed relationship as well.
+            let label = scrub($0.term, .max)
+            let detail = scrub($0.explanation, .max)
+            guard !privacy.containsSensitivePatterns(in: label + ": " + detail),
+                  !privacy.containsSensitivePatterns(in: label + " " + detail) else { return nil }
+            let term = String(label.prefix(160)).trimmingCharacters(in: .whitespaces)
+            let explanation = String(detail.prefix(1500)).trimmingCharacters(in: .whitespaces)
             return term.isEmpty || explanation.isEmpty ? nil : TermExplanation(id: $0.id, term: term, explanation: explanation)
         }
         return SuggestionBundle(

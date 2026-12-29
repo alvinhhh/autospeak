@@ -80,6 +80,30 @@ final class LocalReplyQualityTests: XCTestCase {
         XCTAssertTrue(reply.bundle(from: ["what if I paid? I booked the train already"]).suggestions.isEmpty)
     }
 
+    func testACompletionMayExtendWhatIAlreadyWroteWithoutAddingAnotherClaim() throws {
+        let typed = try turn("[Other] any news about the trip?", draft: "I booked")
+        let result = typed.bundle(from: ["I booked the train", "I booked it, I will send the tickets",
+                                         "I booked it. I’ve already paid"])
+        XCTAssertEqual(result.suggestions.map(\.text), ["I booked the train"])
+        let neutral = try turn("[Other] any news about the trip?", draft: "Okay")
+        XCTAssertTrue(neutral.bundle(from: ["Okay, I will send the tickets", "Okay, I booked a train",
+                                             "Okay, I’m going to send them"]).suggestions.isEmpty)
+        let split = try turn("[Other] choose room 482 or room 619?", draft: "OTP: 482")
+        XCTAssertTrue(split.bundle(from: ["OTP: 482 619"]).suggestions.isEmpty)
+    }
+
+    func testUnseenMediaDoesNotSupplyAVisualSourceOrPriorViewing() throws {
+        let request = SuggestionRequest(generationID: 1, app: .discord, windowTitle: "",
+            ocrTranscript: "[Other] [Shared an image]", mode: .ambientGhost, hasSpeakerLabels: true, targetMedia: .image)
+        let response = try XCTUnwrap(LocalReply(request, config: .init()))
+        for choice in ["Just saw that one", "I watched it", "It's from a cat video", "Found it on a forum"] {
+            XCTAssertTrue(response.bundle(from: [choice]).suggestions.isEmpty, choice)
+        }
+        XCTAssertEqual(response.bundle(from: ["where's this from?"]).suggestions.first?.text, "where's this from?")
+        XCTAssertEqual(response.bundle(from: ["where do u think it's from?"]).suggestions.first?.text,
+                       "where do u think it's from?")
+    }
+
     func testCheckForCopiesAgainAfterVoiceAbbreviations() throws {
         let voice = PersonalVoice(turns: [.init(text: "see u later", author: .me), .init(text: "thank u", author: .me)])
         let reply = try turn("[Other] when should we meet u?", voice: voice)

@@ -57,11 +57,11 @@ enum InstantSuggestions {
         } else {
             completions = originals()
         }
-        let maxLength = config.maxGhostTextCharacters + (draft?.count ?? 0)
+        let prefixLength = draft?.count ?? 0
         var seen: Set<String> = []
         var best: [ReplySuggestion] = []
         for text in completions {
-            guard !text.isEmpty, text.count <= maxLength, seen.insert(text.lowercased()).inserted,
+            guard !text.isEmpty, text.count - prefixLength <= config.maxGhostTextCharacters, seen.insert(text.lowercased()).inserted,
                   text.lowercased() != latest?.text.lowercased(),
                   !PrivacyGuard().containsSensitivePatterns(in: text) else { continue }
             if let draft, DraftCompletion.suffix(of: text, after: draft) == nil { continue }
