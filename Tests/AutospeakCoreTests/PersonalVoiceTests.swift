@@ -43,7 +43,7 @@ final class PersonalVoiceTests: XCTestCase {
         XCTAssertEqual(profile.render("haha", persona: .casualLowercase), "haha 😂")
         XCTAssertEqual(profile.render("np", persona: .casualLowercase), "np")
         XCTAssertEqual(profile.render("no worries?", persona: .casualLowercase), "no worries")
-        XCTAssertEqual(profile.render("no worries", persona: .casualLowercase, suffix: true), "no worries")
+        XCTAssertEqual(profile.render("no worries", persona: .casualLowercase, after: "yeah "), "no worries")
         for decorated in ["no worries 👍", "no worries ❤️", "no worries 🐿️", "👍🏽 no worries", "no worries :)"] {
             XCTAssertEqual(profile.render(decorated, persona: .casualLowercase), decorated)
         }

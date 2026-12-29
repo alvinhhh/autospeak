@@ -16,6 +16,20 @@ final class LocalReplyQualityTests: XCTestCase {
         return try XCTUnwrap(LocalReply(request, config: config))
     }
 
+    func testThanksHistoryDoesNotPromoteAWelcomeAfterAnApology() throws {
+        for expression in ["you're welcome", "anytime"] {
+            let voice = PersonalVoice(turns: Array(repeating: .init(text: expression, author: .me), count: 2))
+            let options = ["no worries", expression, "let's fix it"]
+            for message in ["sorry about that", "no thanks", "thanks?", "thanks for nothing"] {
+                let reply = try turn("[Other] " + message, voice: voice)
+                XCTAssertEqual(reply.bundle(from: options).suggestions.map(\.text), options, message)
+            }
+            let thanks = try turn("[Other] thanks!", voice: voice)
+            XCTAssertEqual(thanks.bundle(from: options).suggestions.map(\.text),
+                           [expression, "no worries", "let's fix it"])
+        }
+    }
+
     func testDoesNotSpeakForAnotherParticipantOrRepeatTheQuestion() throws {
         let reply = try turn("""
             [Speaker 2] I left my bag on the train.

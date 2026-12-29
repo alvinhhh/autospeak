@@ -105,6 +105,22 @@ final class LocalDraftBoundaryTests: XCTestCase {
                        ["'after u finish'", "'before u finish'"])
     }
 
+    func testAbbreviationsOnlyApplyToWholeWordsWhenFinishingADraft() throws {
+        let voice = PersonalVoice(turns: [.init(text: "see u later", author: .me),
+                                          .init(text: "thank u", author: .me)])
+        for (draft, answer, expected) in [
+            ("the ba", "the bayou you mentioned", "the bayou u mentioned"),
+            ("which ba", "which bayou?", "which bayou?"),
+            ("did", "did you?", "did u?"),
+            ("did ", "did you?", "did u?")
+        ] {
+            let bundle = try reply(draft: draft, voice: voice).bundle(from: [answer])
+            XCTAssertEqual(bundle.suggestions.map(\.text), [expected], draft)
+            let endings = DraftCompletion.continuations(bundle, after: draft)
+            XCTAssertEqual(endings.suggestions.map { draft + $0.text }, [expected], draft)
+        }
+    }
+
     func testStandaloneRepliesStillUnwrapQuotePairs() throws {
         let local = try reply()
         for quoted in ["'amor'", "\"amor\"", "‘amor’", "“amor”"] {

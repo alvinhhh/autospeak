@@ -38,12 +38,7 @@ public enum DraftCompletion {
             if endsInWhitespace {
                 guard tail.first?.isWhitespace == true else { return nil }
                 tail = tail.drop(while: \.isWhitespace)
-            } else if tail.first?.isCased == true, text.last?.isCased == true, text.contains(" "),
-                      let restart = tail.range(of: text, options: [.anchored, .caseInsensitive]),
-                      restart.upperBound == tail.endIndex || tail[restart.upperBound].isWhitespace ||
-                        tail[restart.upperBound].isPunctuation {
-                // Some providers restart the entire phrase in the middle of
-                // a word ("see yousee you soon"). Leave spaced repeats alone.
+            } else if tail.first?.isCased == true, text.last?.isCased == true, restartsWordOrPhrase(tail) {
                 return nil
             }
             guard !tail.isEmpty, tail.utf16.count <= ReplySuggestion.maximumInsertionUTF16Count else { return nil }
@@ -56,6 +51,26 @@ public enum DraftCompletion {
                       !PrivacyGuard().containsSensitivePatterns(in: inserted) else { return nil }
             }
             return String(tail)
+        }
+
+        private func restartsWordOrPhrase(_ tail: Substring) -> Bool {
+            // A provider can restart the entire phrase ("see yousee you soon")
+            // or just its last contraction ("I can'tcan't wait").
+            if text.contains(" "), let match = tail.range(of: text, options: [.anchored, .caseInsensitive]),
+               match.upperBound == tail.endIndex || tail[match.upperBound].isWhitespace ||
+                tail[match.upperBound].isPunctuation { return true }
+
+            // Leave ordinary partial words and repeats like "haha" alone.
+            func inWord(_ c: Character) -> Bool { c.isLetter || c == "'" || c == "’" }
+            let token = tail.prefix(while: inWord)
+            guard let end = token.lastIndex(where: \.isLetter) else { return false }
+            let next = token[...end]
+            guard next.contains("'") || next.contains("’") else { return false }
+            let start = text.lastIndex(where: { !inWord($0) }).map { text.index(after: $0) } ?? text.startIndex
+            func normalized(_ word: Substring) -> String {
+                word.lowercased().replacingOccurrences(of: "’", with: "'")
+            }
+            return normalized(text[start...].drop(while: { !$0.isLetter })) == normalized(next)
         }
     }
 

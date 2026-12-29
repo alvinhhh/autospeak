@@ -2,6 +2,13 @@ import XCTest
 @testable import AutospeakCore
 
 final class InstantSuggestionsTests: XCTestCase {
+    func testRecognizedThanksKeepTheWritersUsualResponse() {
+        for expression in ["you're welcome", "anytime"] {
+            let own = ChatMessage(expression, author: .me)
+            XCTAssertEqual(answer([own, own, .init("thank you", author: .other)]).first, expression)
+        }
+    }
+
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
     private func context(_ turns: [ChatMessage], settings: ConversationPreferences = .init()) -> ConversationHistory {

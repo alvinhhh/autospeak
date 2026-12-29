@@ -26,7 +26,9 @@ enum InstantSuggestions {
         let short = voice.brief || config.personaStyle == .conciseDirect
         let options = intent.map { replies(to: $0, short: short) } ?? []
         func originals() -> [String] {
-            voice.ranked(options).map { voice.render($0, persona: config.personaStyle) }
+            voice.ranked(options, replyingToThanks: intent == .thanks).map {
+                voice.render($0, persona: config.personaStyle)
+            }
         }
         var completions: [String] = []
         if let draft {
@@ -52,12 +54,12 @@ enum InstantSuggestions {
                 }
             }
             let endings = continuations(of: fragment, in: intent)
-            completions += endings.map { prefix + voice.render($0, persona: config.personaStyle, suffix: true) }
+            completions += endings.map { prefix + voice.render($0, persona: config.personaStyle, after: prefix) }
             if completions.isEmpty, fragment.utf8.count >= 5, fragment.contains(" "), fragment.last?.isLetter == true {
                 let matches = Self.commonPhrases.filter { $0.hasPrefix(fragment) && $0.count > fragment.count }
                 for phrase in voice.ranked(matches) {
                     let suffix = String(phrase.dropFirst(fragment.count))
-                    let text = phrase.last == "?" ? voice.render(suffix, persona: config.personaStyle, suffix: true) : suffix
+                    let text = phrase.last == "?" ? voice.render(suffix, persona: config.personaStyle, after: prefix) : suffix
                     completions.append(prefix + text)
                 }
             }
@@ -177,6 +179,8 @@ enum InstantSuggestions {
         guard bounded || ["at", "around"].contains(marker) || period != nil || parts.count == 2 else { return nil }
         return !bounded
     }
+
+    static func isThanks(_ message: String) -> Bool { classify(message) == .thanks }
 
     private static func classify(_ message: String) -> Intent? {
         guard message.utf8.count <= 150, !message.contains("://"), !message.contains("@"),

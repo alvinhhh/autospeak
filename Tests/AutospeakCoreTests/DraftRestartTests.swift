@@ -37,6 +37,30 @@ final class DraftRestartTests: XCTestCase {
         }
     }
 
+    func testGluedContractionRestartsAreRemovedWithoutDroppingOtherChoices() throws {
+        let cases: [(String, String, String)] = [
+            ("I can't", "can't", " wait"),
+            ("I can’t", "can't", " wait"),
+            ("i don't", "don’t", " know"),
+            ("i don’t", "don’t", " know"),
+            ("can't", "can't", " wait"),
+            ("can’t", "can’t", " wait"),
+            ("i guess we’ll", "we'll", " see")
+        ]
+        for (draft, contraction, validSuffix) in cases {
+            let valid = draft + validSuffix
+            for restart in [contraction, contraction.uppercased()] {
+                let broken = draft + restart + validSuffix
+                XCTAssertNil(DraftCompletion.suffix(of: broken, after: draft), broken)
+                for bundle in try bundles([broken, valid], after: draft) {
+                    XCTAssertEqual(bundle.suggestions.map(\.text), [valid], broken)
+                    XCTAssertEqual(DraftCompletion.continuations(bundle, after: draft).suggestions.map(\.text),
+                                   [validSuffix], broken)
+                }
+            }
+        }
+    }
+
     func testSeparatedRepetitionAndLegitimateJoinsSurviveBothPipelines() throws {
         let cases: [(String, String, String)] = [
             ("nos vemos", "nos vemos nos vemos mañana", " nos vemos mañana"),
@@ -46,6 +70,14 @@ final class DraftRestartTests: XCTestCase {
             ("nos vemos  ", "nos vemos nos vemos mañana", "nos vemos mañana"),
             ("nos ve", "nos vemos mañana", "mos mañana"),
             ("see yo", "see you tomorrow", "u tomorrow"),
+            ("I can't", "I can't can't wait", " can't wait"),
+            ("I can’t", "I can’t can’t wait", " can’t wait"),
+            ("i don’t", "i don’t don’t know", " don’t know"),
+            ("I can", "I can't wait", "'t wait"),
+            ("I can", "I can’t wait", "’t wait"),
+            ("I can'", "I can't wait", "t wait"),
+            ("I can’", "I can’t wait", "t wait"),
+            ("say bye", "say byebye", "bye"),
             ("ha", "haha", "ha"),
             ("再见", "再见再见明天", "再见明天"),
             ("今日は", "今日はどう？", "どう？"),
@@ -59,5 +91,14 @@ final class DraftRestartTests: XCTestCase {
                                [suffix], full)
             }
         }
+    }
+
+    func testOpeningAndClosingQuotesAreOutsideTheContraction() {
+        for draft in ["He said 'can't", "He said ‘can’t", "He said ’can't"] {
+            XCTAssertNil(DraftCompletion.suffix(of: draft + "can't wait'", after: draft))
+            XCTAssertNil(DraftCompletion.suffix(of: draft + "CAN’T’", after: draft))
+            XCTAssertEqual(DraftCompletion.suffix(of: draft + " wait'", after: draft), " wait'")
+        }
+        XCTAssertEqual(DraftCompletion.suffix(of: "say 'haha'", after: "say 'ha"), "ha'")
     }
 }

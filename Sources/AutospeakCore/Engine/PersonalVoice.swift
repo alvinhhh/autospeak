@@ -101,8 +101,9 @@ public struct PersonalVoice: Equatable, Sendable {
 
     // These are interchangeable as standalone replies. Leave every other
     // option in its original slot, including other questions and opinions.
+    private static let reassurance: Set<String> = ["no worries", "np", "no problem", "no prob"]
+    private static let afterThanks = reassurance.union(["you're welcome", "anytime"])
     private static let variants: [Set<String>] = [
-        ["no worries", "np", "no problem", "no prob", "you're welcome", "anytime"],
         ["of course", "ofc"],
         ["thanks", "thank you", "thank u", "ty", "thx"],
         ["thanks so much", "thank you so much", "tysm"],
@@ -115,26 +116,33 @@ public struct PersonalVoice: Equatable, Sendable {
         ["what's up?", "sup?"]
     ]
 
-    func ranked(_ options: [String]) -> [String] {
-        guard !spellings.isEmpty else { return options }
+    func ranked(_ options: [String], replyingToThanks: Bool = false) -> [String] {
+        guard !spellings.isEmpty, options.count > 1 else { return options }
         let forms = options.map(Self.expression)
         var result = options
-        for variants in Self.variants {
+        func rank(_ variants: Set<String>) {
             let slots = forms.indices.filter { variants.contains(forms[$0]) }
-            guard slots.count > 1 else { continue }
+            guard slots.count > 1 else { return }
             let ranked = slots.sorted {
                 spellings[forms[$0].hashValue, default: 0] > spellings[forms[$1].hashValue, default: 0]
             }
             for (slot, source) in zip(slots, ranked) { result[slot] = options[source] }
         }
+        // "No worries" also answers an apology. "You're welcome" doesn't.
+        rank(replyingToThanks ? Self.afterThanks : Self.reassurance)
+        for variants in Self.variants { rank(variants) }
         return result
     }
 
-    func render(_ option: String, persona: ReplyPersonaStyle, suffix: Bool = false) -> String {
+    func render(_ option: String, persona: ReplyPersonaStyle, after prefix: String? = nil) -> String {
         var text = option
-        if likesAbbreviations {
-            text = text.split(separator: " ", omittingEmptySubsequences: false)
+        if likesAbbreviations, option.contains("you") {
+            text = option.split(separator: " ", omittingEmptySubsequences: false)
                 .map { word in
+                    // The first piece can finish a word in the editor ("ba" + "you").
+                    if word.startIndex == option.startIndex, prefix?.last?.isWhitespace == false {
+                        return String(word)
+                    }
                     if word == "you" { return "u" }
                     if word == "you?" { return "u?" }
                     return String(word)
@@ -142,14 +150,14 @@ public struct PersonalVoice: Equatable, Sendable {
         }
         // Match the chosen spelling before an omitted question mark can
         // turn a question into an apparent statement.
-        let signoffForm = !suffix && !signoffs.isEmpty ? Self.expression(text) : nil
+        let signoffForm = prefix == nil && !signoffs.isEmpty ? Self.expression(text) : nil
         if text.last == "?" {
             if omitsQuestionMarks { text.removeLast() }
         } else if !text.isEmpty, text.last?.isLetter == true {
             if sampleCount >= 2 && exclamations * 2 >= sampleCount { text.append("!") }
             else if sampleCount >= 2 && periods * 2 > sampleCount { text.append(".") }
         }
-        if !suffix && (tendsUppercase || (!tendsLowercase && persona == .naturalFriendly)) {
+        if prefix == nil && (tendsUppercase || (!tendsLowercase && persona == .naturalFriendly)) {
             text = text.prefix(1).uppercased() + text.dropFirst()
         }
         if let form = signoffForm {

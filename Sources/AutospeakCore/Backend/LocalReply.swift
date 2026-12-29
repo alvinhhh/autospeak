@@ -257,9 +257,8 @@ struct LocalReply {
                 if text.hasSuffix("."), !text.hasSuffix("..") { text.removeLast() }
             }
             if let typed {
-                let prefix = fields[3]
-                let join = candidate.first?.isWhitespace == true ? " " : ""
-                let full = prefix + join + voice.render(text, persona: persona, suffix: true)
+                let prefix = fields[3] + (candidate.first?.isWhitespace == true ? " " : "")
+                let full = prefix + voice.render(text, persona: persona, after: prefix)
                 guard typed.suffix(of: full) != nil,
                       filter.accepts(answer, as: full) else { return nil }
                 text = full
@@ -274,7 +273,8 @@ struct LocalReply {
         // Voice rendering can turn "you" into "u", producing a duplicate or
         // even recreating the original incoming text.
         var displayed = filter.incomingCopies
-        let replies = draft.isEmpty ? voice.ranked(options).map { voice.render($0, persona: persona) }
+        let thanks = draft.isEmpty && voice.sampleCount > 0 && options.count > 1 && InstantSuggestions.isThanks(fields[2])
+        let replies = draft.isEmpty ? voice.ranked(options, replyingToThanks: thanks).map { voice.render($0, persona: persona) }
             .filter { $0.utf16.count <= ReplySuggestion.maximumInsertionUTF16Count &&
                 displayed.insert(ReplyFilter.identity($0)).inserted } : options
         return .init(suggestions: replies.map { ReplySuggestion(text: $0, tone: "") })
