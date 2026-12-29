@@ -55,52 +55,34 @@ private final class Engine {
     private var context: OpaquePointer?
     private let count = 3
     private let maxNewTokens = 28
-    private struct Word {
-        let id: llama_token
-        let piece: String
-    }
-    // Index only model vocabulary, never words from the conversation. Build
-    // this once on the first mid-word completion, outside the UI process.
-    private var words: [UInt16: [Word]]?
+    // Build once on the first eligible partial word. Keep completed
+    // vocabulary only, so a cancellation can't leave a partial index.
+    private var words: WordIndex?
 
-    private func wordIndex(interrupted: () -> Bool) throws -> [UInt16: [Word]] {
+    private func wordIndex(interrupted: () -> Bool) throws -> WordIndex {
         guard !interrupted() else { throw Failure.interrupted }
         if let words { return words }
-        var result: [UInt16: [Word]] = [:]
-        var buffer = [CChar](repeating: 0, count: 32)
-        for id in 0..<llama_vocab_n_tokens(vocab) {
-            // Bound cancellation delay without polling for every vocabulary item.
-            if id % 256 == 0, interrupted() { throw Failure.interrupted }
-            if llama_vocab_is_control(vocab, id) { continue }
-            let size = llama_token_to_piece(vocab, id, &buffer, Int32(buffer.count), 0, false)
-            guard size > 0 else { continue }
-            let bytes = buffer.prefix(Int(size)).lazy.map { UInt8(bitPattern: $0) }
-            guard let key = Self.wordKey(bytes) else { continue }
-            let piece = String(decoding: bytes, as: UTF8.self)
-            result[key, default: []].append(Word(id: id, piece: piece))
+        var result = WordIndex()
+        var buffer = [CChar](repeating: 0, count: WordIndex.maximumLength)
+        try buffer.withUnsafeMutableBufferPointer { storage in
+            for id in 0..<llama_vocab_n_tokens(vocab) {
+                if id % 256 == 0, interrupted() { throw Failure.interrupted }
+                if llama_vocab_is_control(vocab, id) { continue }
+                let size = llama_token_to_piece(vocab, id, storage.baseAddress, Int32(storage.count), 0, false)
+                guard size > 0, size <= storage.count else { continue }
+                result.append(id, bytes: UnsafeRawBufferPointer(start: storage.baseAddress, count: Int(size)))
+            }
         }
         guard !interrupted() else { throw Failure.interrupted }
         words = result
         return result
     }
 
-    private static func wordKey<Bytes: Collection>(_ bytes: Bytes) -> UInt16? where Bytes.Element == UInt8 {
-        let space = bytes.first == 32
-        let letters = bytes.dropFirst(space ? 1 : 0)
-        guard let first = letters.first, letters.allSatisfy({ (97...122).contains($0 | 32) }) else { return nil }
-        return UInt16(first) + (space ? 256 : 0)
-    }
-
-    // A partial word often tokenizes differently from the word the writer
-    // means. Back up to its boundary and constrain the next token to words
-    // that start with the exact bytes already typed.
-    private func wordChoices(_ draft: String, interrupted: () -> Bool) throws -> (fragment: String, choices: LazyFilterSequence<[Word]>)? {
-        let fragment = String(draft[(draft.lastIndex(of: " ") ?? draft.startIndex)...])
-        guard fragment.utf8.count <= 32, let key = Self.wordKey(fragment.utf8) else { return nil }
-        guard let candidates = try wordIndex(interrupted: interrupted)[key] else { return nil }
-        let matching = candidates.lazy.filter { $0.piece.hasPrefix(fragment) }
-        guard matching.contains(where: { $0.piece.count > fragment.count }) else { return nil }
-        return (fragment, matching)
+    // A partial word can tokenize differently from the intended word.
+    // Constrain the next token to the exact bytes already typed.
+    private func wordChoices(_ draft: String, interrupted: () -> Bool) throws -> WordIndex.Choices? {
+        guard let fragment = WordIndex.fragment(in: draft) else { return nil }
+        return try wordIndex(interrupted: interrupted).choices(for: fragment)
     }
 
     init(file: UnsafeMutablePointer<FILE>, useMetal: Bool) throws {
@@ -265,7 +247,7 @@ private final class Engine {
         guard !interrupted() else { return [] }
         if let word {
             guard let logits = llama_get_logits_ith(ctx, -1),
-                  let best = word.choices.max(by: { logits[Int($0.id)] < logits[Int($1.id)] }) else { throw Failure.decode }
+                  let best = word.best(score: { logits[Int($0)] }) else { throw Failure.decode }
             // Slang and names can span several tokens. If the original split
             // is more likely, keep it rather than forcing a dictionary word.
             let keepSplit = original.count > 1 && logits[Int(original[0])] > logits[Int(best.id)]

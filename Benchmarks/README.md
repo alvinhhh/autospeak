@@ -74,6 +74,16 @@ For the switching tests, `cpuMS` covers the coordinator process and `workerCPUms
 
 For a separate Codex check, `./scripts/benchmark.sh --codex` uses the signed-in Codex default on fictional text and ends with a forced refresh. `--codex --novel` tests one unfamiliar question. These commands consume account usage. They exclude the app's automatic delay, Accessibility calls and screen capture. The deployed app uses the model selected in Settings.
 
+## Completing a partial word
+
+The local helper builds a vocabulary index on the first eligible partial word. This step runs after model loading. Later lookups scan the bucket for the first letter, keeping case and a leading space distinct.
+
+On an Apple M2 with macOS 27.0, a comparison against `57c9b6b` used the same loaded LFM2.5 vocabulary and `-Osize` for both implementations. Each run alternated the order for 24 pairs after a warm-up. Median thread CPU time for building the index went from 29.36 ms to 5.36 ms. A batch of 44 lookups went from 0.68 ms to 0.19 ms. These times exclude inference and editor access.
+
+The token and byte arrays reserved 600,544 bytes, compared with 1,535,184 bytes for the previous word arrays. These counts use array capacity times element stride. They exclude container overhead, allocator overhead and the model itself.
+
+All 80,924 prefixes of the 43,581 eligible tokens agreed on whether a longer completion existed. For the 53,401 prefixes with a longer completion, the comparison also checked candidate IDs in order and winners under tied and increasing scores. Run `swift test --package-path LocalModel --filter WordIndexTests` for the smaller regression set, which uses synthetic tokens and needs no model weights.
+
 ## Reading Messages timestamps
 
 `history/messages/clocks` parses a day separator and 511 fictional Messages rows, including sent attachments, commas in the text and multiple messages in the same minute. Each pass checks text, author, visibility and time against the original fixture. The timer excludes fetching the rows from Accessibility, reading pixels and generating a reply.
