@@ -167,6 +167,7 @@ struct MenuTickSchedule {
   private var permissionDrag: PermissionDragGuide?
   private let setupRelaunch = SetupRelaunch()
   private var firstRunTip: NSPopover?
+  private lazy var helpMenu = MenuHelp()
   private var memoryPressure: DispatchSourceMemoryPressure?
   private let chatSession = ChatSessionMonitor()
 
@@ -685,7 +686,9 @@ struct MenuTickSchedule {
       case .paused: status = "Paused"
       case .idle: status = "Active"
       case .permissionsRequired: status = "Setup needed"
-      case .watching(let app): status = app.displayName
+      case .watching(let app):
+        let reason = latest == c.activeSnapshot ? c.inlineWaitReason : nil
+        status = app.displayName + (reason.map { " · " + $0.label } ?? "")
       case .showingGhost:
         if case .rendered = lastRenderResult { status = "Reply ready" } else { status = "Waiting for message field" }
       case .generating: status = "Generating reply…"
@@ -699,6 +702,7 @@ struct MenuTickSchedule {
     if c.showingLocalFallback, let message = c.lastErrorMessage { label(message) }
     if needsSetup {
       action("Set Up Autospeak…", #selector(openSetup), "slider.horizontal.3", key: ",")
+      menu.addItem(helpMenu.item)
       menu.addItem(.separator())
       action("Quit Autospeak", #selector(quit), key: "q")
       return
@@ -741,6 +745,7 @@ struct MenuTickSchedule {
     action("Models…", #selector(openModels), "cpu")
     action("Clear Memory", #selector(clear), "eraser")
     action("Settings…", #selector(openSettings), "gearshape", key: ",")
+    menu.addItem(helpMenu.item)
     menu.addItem(.separator())
     action("Quit Autospeak", #selector(quit), key: "q")
   }

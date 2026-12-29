@@ -99,9 +99,13 @@ If the switch is already on, click **Check Again**, then **Quit & Reopen**. If s
 
 ### No suggestion appears
 
-Check the menu bar for **Paused** and the app list in **Apps & Privacy**. Click the message field and press **Option–R**. For older messages, check the [history window](privacy.md#message-history).
+Click the speech bubble in the menu bar and check the status.
 
-If the menu still says **Paused after screen lock** after you unlock your Mac, choose **Resume After Unlock**.
+- **Waiting for a new message** or **Suggestion dismissed** — Press **Option–R** for another reply.
+- **Waiting for an empty field** — To finish a single-line draft, turn on **Continue While Typing** and move the cursor to the end.
+- **Paused after screen lock** — If you’ve already unlocked your Mac, choose **Resume After Unlock**.
+
+If the field is empty, check that the app is enabled in **Apps & Privacy** and that the last incoming message falls within the [history window](privacy.md#message-history).
 
 ### Autospeak replies to your own Discord messages
 
@@ -125,6 +129,8 @@ Check the draft before pasting. Discord can reformat emoji. If the reply is miss
 
 ## Updates
 
-To update, quit Autospeak from the menu bar, replace the copy in Applications, and reopen it. Settings and the local model stay in place.
+Download the latest disk image from [GitHub Releases](https://github.com/alvinhhh/autospeak/releases). If your version has a **Help** menu, choose **Help → Releases on GitHub** to open the same page.
+
+Quit Autospeak from the menu bar, replace the copy in Applications, and reopen it. Settings and the local model stay in place.
 
 [Installation](../README.md#setup) · [Privacy](privacy.md) · [Report an issue](https://github.com/alvinhhh/autospeak/issues)

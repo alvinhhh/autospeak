@@ -62,6 +62,27 @@ import Foundation
     public var needsInlineCheck: Bool {
         config.conversation.automaticSuggestions || isGhostVisible || interruptedReply != nil
     }
+
+    public enum InlineWaitReason: Equatable, Sendable {
+        case manual, emptyFieldRequired, clickField, draftUnavailable, afterSend, dismissed
+    }
+
+    /// Read on demand when the menu opens. Reuse the same checks as an
+    /// automatic request without scheduling a capture or changing its timing.
+    public var inlineWaitReason: InlineWaitReason? {
+        guard case .watching = status, config.isEnabled, let field = activeSnapshot,
+              !isBusy, !awaitingDebounce, !isDetailsOpen, !isGhostVisible,
+              pendingManualCopyReply == nil else { return nil }
+        if !field.canSuggestInline {
+            if !config.conversation.continueWhileTyping { return .emptyFieldRequired }
+            return field.hasKeyboardFocus ? .draftUnavailable : .clickField
+        }
+        if !config.conversation.automaticSuggestions { return .manual }
+        if waitingForIncoming(field) { return .afterSend }
+        if let dismissedFingerprint, dismissedFingerprint == fingerprint(field) { return .dismissed }
+        return nil
+    }
+
     public private(set) var showingTemporaryReply = false
     private var previewTask: Task<Void, Never>?
     private var waitingForProvider = false

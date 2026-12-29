@@ -453,6 +453,7 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
                 await c.handleFocusUpdate(draftSnapshot(nil, id: field))
                 await c.pollCaptureIfNeeded()
                 let old = try XCTUnwrap(c.activeDisplayedToken)
+                XCTAssertNil(c.inlineWaitReason)
                 let sentCount = chat.requests.count
                 // A mouse send or a send from another device has no Return hint.
                 rows += [.init("my own message", author: .me, id: "b"), .init("status", author: .unknown)]
@@ -463,6 +464,7 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
                 XCTAssertNil(c.activeDisplayedToken)
                 XCTAssertNil(c.activeGhostText)
                 XCTAssertFalse(c.awaitingDebounce)
+                XCTAssertEqual(c.inlineWaitReason, .afterSend)
                 XCTAssertEqual(chat.requests.count, sentCount)
                 // A manual refresh is an explicit request, even in an answered chat.
                 await c.handleKeyEvent(.keyR(modifiers: .option))
@@ -470,7 +472,9 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
                 XCTAssertEqual(chat.requests.last?.ocrTranscript, "[Other] thanks")
                 await c.pollCaptureIfNeeded()
                 XCTAssertNotNil(c.activeGhostText)
+                XCTAssertNil(c.inlineWaitReason)
                 await c.handleFocusUpdate(nil)
+                XCTAssertNil(c.inlineWaitReason)
                 await c.handleFocusUpdate(draftSnapshot(nil, id: field))
                 await c.pollCaptureIfNeeded()
                 XCTAssertNil(c.activeGhostText)
@@ -481,11 +485,13 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
                 await c.handleFocusUpdate(draftSnapshot(nil, id: field))
                 await c.pollCaptureIfNeeded()
                 XCTAssertNil(c.activeGhostText)
+                XCTAssertEqual(c.inlineWaitReason, .afterSend)
                 rows.append(.init("thanks", author: .other, id: "c"))
                 chat.page = .init(messages: rows)
                 await c.pollCaptureIfNeeded(incomingHint: true)
                 XCTAssertNotNil(c.activeDisplayedToken)
                 XCTAssertNotEqual(c.activeDisplayedToken, old)
+                XCTAssertNil(c.inlineWaitReason)
             }
         }
     }
@@ -1233,12 +1239,16 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
         await c.pollCaptureIfNeeded()
         let token = try XCTUnwrap(c.activeDisplayedToken)
+        XCTAssertNil(c.inlineWaitReason)
         await c.handleKeyEvent(.escape)
+        XCTAssertEqual(c.inlineWaitReason, .dismissed)
         await c.pollCaptureIfNeeded()
         XCTAssertNil(c.activeGhostText)
+        XCTAssertEqual(c.inlineWaitReason, .dismissed)
         chat.page = .init(messages: [.init("hey", author: .other, id: "1")])
         await c.pollCaptureIfNeeded()
         let current = try XCTUnwrap(c.activeDisplayedToken)
+        XCTAssertNil(c.inlineWaitReason)
         await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
         XCTAssertTrue(chat.inserts.isEmpty)
         chat.page = .init(messages: [.init("Hey", author: .other, id: "1")])
@@ -1248,6 +1258,7 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertTrue(chat.requests.isEmpty)
         await c.handleFocusUpdate(nil)
         XCTAssertNil(c.contextSummary)
+        XCTAssertNil(c.inlineWaitReason)
     }
 
     @MainActor func testExactDraftCacheOnlyWithinVerifiedFieldAndThirtySeconds() async throws {
@@ -1394,6 +1405,8 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         chat.onRequest = { stream.continuation.yield(()) }
         let work = Task { await coordinator.pollCaptureIfNeeded() }
         for await _ in stream.stream { break }
+        XCTAssertTrue(coordinator.isGenerating)
+        XCTAssertNil(coordinator.inlineWaitReason)
         chat.transcriptToReturn = "Never mind, found it!"
         chat.onRequest = nil
         chat.suspended?.resume()
@@ -1496,21 +1509,64 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         config.conversation.automaticSuggestions = false
         let coordinator = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
         await coordinator.handleFocusUpdate(composerFixture())
+        XCTAssertEqual(coordinator.inlineWaitReason, .manual)
         await coordinator.pollCaptureIfNeeded()
         XCTAssertEqual(chat.captures.count, 0)
         await coordinator.handleKeyEvent(.keyR(modifiers: .option))
         XCTAssertEqual(coordinator.requestCount, 1)
+        XCTAssertNil(coordinator.inlineWaitReason)
         coordinator.config.conversation.automaticSuggestions = true
         await coordinator.handleFocusUpdate(composerFixture())
         await coordinator.pollCaptureIfNeeded()
         await coordinator.handleKeyEvent(.escape)
         for _ in 0..<4 { await coordinator.pollCaptureIfNeeded() }
         XCTAssertNil(coordinator.activeGhostText)
+        XCTAssertEqual(coordinator.inlineWaitReason, .dismissed)
         XCTAssertEqual(coordinator.requestCount, 2)
         chat.transcriptToReturn = "Changed"
         await coordinator.pollCaptureIfNeeded()
         XCTAssertNotNil(coordinator.activeGhostText)
+        XCTAssertNil(coordinator.inlineWaitReason)
         XCTAssertEqual(coordinator.requestCount, 3)
+    }
+
+    @MainActor func testInlineWaitReasonTracksEditorStateWithoutReadingOrRequesting() async {
+        let chat = ChatFixture()
+        let c = AutospeakCoordinator(config: .init(debounceSeconds: 0, minimumRequestIntervalSeconds: 0),
+                                     backend: chat, capturer: chat, inserter: chat)
+        let field = UUID()
+        let unverifiedDraft = composerFixture(focusToken: field, empty: false)
+        XCTAssertNil(c.inlineWaitReason)
+        await c.handleFocusUpdate(unverifiedDraft)
+        var focusChecks = 0
+        c.focusRevalidator = { focusChecks += 1; return unverifiedDraft }
+        for _ in 0..<3 { XCTAssertEqual(c.inlineWaitReason, .emptyFieldRequired) }
+        XCTAssertEqual(focusChecks, 0)
+        c.focusRevalidator = nil
+
+        c.config.conversation.continueWhileTyping = true
+        XCTAssertNil(c.inlineWaitReason)
+        await c.handleFocusUpdate(unverifiedDraft)
+        XCTAssertEqual(c.inlineWaitReason, .draftUnavailable)
+        await c.handleFocusUpdate(draftSnapshot("I can", id: field, focused: false))
+        XCTAssertEqual(c.inlineWaitReason, .clickField)
+        await c.handleFocusUpdate(draftSnapshot("I can", id: field))
+        XCTAssertNil(c.inlineWaitReason)
+        await c.handleFocusUpdate(draftSnapshot(nil, id: field))
+        XCTAssertNil(c.inlineWaitReason)
+        await c.handleFocusUpdate(nil)
+        XCTAssertNil(c.inlineWaitReason)
+
+        await c.handleFocusUpdate(unverifiedDraft)
+        XCTAssertEqual(c.inlineWaitReason, .draftUnavailable)
+        c.pause()
+        await c.handleFocusUpdate(unverifiedDraft)
+        XCTAssertNil(c.inlineWaitReason)
+        XCTAssertTrue(chat.captures.isEmpty)
+        XCTAssertEqual(chat.textChecks, 0)
+        XCTAssertTrue(chat.requests.isEmpty)
+        XCTAssertEqual(c.requestCount, 0)
+        XCTAssertEqual(c.localModelRequestCount, 0)
     }
 
     private func draftSnapshot(_ text: String?, id: UUID, focused: Bool = true,
