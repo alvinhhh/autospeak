@@ -16,6 +16,12 @@ select_identity() {
   kind="Apple Development"
   if [[ "$1" == release ]]; then kind="Developer ID Application"; fi
   wanted="${AUTOSPEAK_SIGN_IDENTITY:-}"
+  if [[ "$wanted" == - ]]; then
+    [[ "$1" == development ]] || fail "Ad hoc signing is only available for development builds."
+    identity=-
+    stamp=--timestamp=none
+    return
+  fi
   matches="$(security find-identity -v -p codesigning | awk -v kind="$kind" -v wanted="$wanted" '
     index($0, "\"" kind ":") && (wanted == "" || $2 == wanted) {print $2}')"
   count="$(printf '%s\n' "$matches" | awk 'NF {count++} END {print count+0}')"

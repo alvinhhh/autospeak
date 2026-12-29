@@ -19,6 +19,7 @@ if [[ "$mode" == release ]]; then
   xcrun --find stapler >/dev/null
 fi
 
+[[ ! -L "$dist" ]] || fail "Refusing a symbolic link at $dist."
 mkdir -p "$dist"
 name="Autospeak-$version-$architecture$suffix.dmg"
 work="$(mktemp -d "$dist/.autospeak-image.XXXXXXXX")"
@@ -81,9 +82,9 @@ if [[ "$mode" == release ]]; then
 fi
 verify_image "$image" "$mode" "$architecture" "$app"
 (cd "$work" && shasum -a 256 "$name" > "$name.sha256")
-mv -f "$image" "$dist/$name"
-mv -f "$work/$name.sha256" "$dist/$name.sha256"
-(cd "$dist" && shasum -a 256 -c "$name.sha256")
+source "$root/scripts/packaging/publish-image.sh"
+trap 'finish_publication; rm -rf "$work"' EXIT
+publish_image
 if [[ "$mode" == development ]]; then
   printf 'Local test only. Do not distribute. The release command requires Developer ID and notarization.\n'
 fi

@@ -91,11 +91,11 @@ jobs:
             echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           fi
           xcodebuild -version
-          /bin/bash Tests/Packaging/verify-image.sh
+          for check in Tests/Packaging/*.sh; do /bin/bash "$check"; done
           if [[ -n "$EXPECTED" ]]; then
             ./scripts/verify-release.sh "$IMAGE" "$EXPECTED"
           else
-            (umask 077; ./scripts/distribute.sh --test --native)
+            (umask 077; AUTOSPEAK_SIGN_IDENTITY=- ./scripts/distribute.sh --test --native)
             version=$(plutil -extract CFBundleShortVersionString raw -o - scripts/packaging/Info.plist)
             echo "IMAGE=$PWD/dist/Autospeak-$version-$ARCH-LOCAL-TEST.dmg" >> "$GITHUB_ENV"
           fi

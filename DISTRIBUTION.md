@@ -27,7 +27,7 @@ To install the development build, quit Autospeak and run `./scripts/bundle-app.s
 swift test --jobs 3
 swift test -c release --jobs 3 -Xswiftc -Osize
 ./scripts/benchmark.sh --check --soak
-/bin/bash Tests/Packaging/verify-image.sh
+for check in Tests/Packaging/*.sh; do /bin/bash "$check" || exit 1; done
 ./scripts/distribute.sh --test
 ~~~
 
@@ -35,7 +35,7 @@ The last command builds a read-only, LZMA-compressed disk image, mounts it witho
 
 The app must offer the installation guide on the mounted image and clear that step after copying. The copy must load its own inference framework, initialize a sampler and produce nine sample renders. The check runs on the build Mac’s processor without downloading weights, reading chats or contacting a provider. Test on both Apple silicon and Intel before advertising support for both. Use `--test --native` for a single-architecture build.
 
-Without a development certificate, local tests use ad hoc signatures. Only the ad hoc inference helper runs without the hardened runtime because it has no signing team to validate the bundled framework against. Release builds require Developer ID, the hardened runtime and a secure timestamp for the application, helper and framework.
+Local builds use an Apple Development certificate if available. To test without accessing a signing identity, run `AUTOSPEAK_SIGN_IDENTITY=- ./scripts/distribute.sh --test --native`. This uses ad hoc signatures, also the default without a development certificate. Only the ad hoc inference helper runs without the hardened runtime because it has no signing team to validate the bundled framework against. Release builds require Developer ID, the hardened runtime and a secure timestamp for the application, helper and framework.
 
 If the local model is installed, build a matching development app with `./scripts/bundle-app.sh` and run `./scripts/benchmark.sh --full-offline --soak` to check the packaged helper and the offscreen editor layouts.
 
@@ -85,9 +85,11 @@ The app ticket, framework links, Applications shortcut and installation instruct
 
 Only after a successful release run, take the new `dist/Autospeak-<version>-universal.dmg` and matching `.dmg.sha256`. Keep the checksum beside the image. Verify from the directory containing both files with `shasum -a 256 -c Autospeak-<version>-universal.dmg.sha256`, replacing `<version>` with the version number.
 
+When replacing an existing image, the build keeps the old pair in a hidden `.dmg.publish` folder until the new checksum matches. Use a filesystem that supports hard links. If a build stops and reports that folder, confirm no other build is running. Verify the pair in the folder and the pair in `dist` separately. Keep a verified copy before moving an incomplete pair or removing the folder.
+
 ## Verify the release files
 
-Use the SHA-256 recorded on the signing Mac after stapling. Keep both downloaded files in the same directory. The verifier checks the digest and the checksum file before mounting the image.
+Use the SHA-256 recorded on the signing Mac after stapling. Keep both downloaded files in the same directory. The verifier checks the digest and the checksum file before mounting the image. For a release built with `--native`, verify the `arm64` or `x86_64` image on the matching architecture. GitHub release checks expect a universal image.
 
 ~~~sh
 version=$(plutil -extract CFBundleShortVersionString raw -o - scripts/packaging/Info.plist)
