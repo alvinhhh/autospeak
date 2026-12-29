@@ -66,7 +66,11 @@ import XCTest
             config.provider = p
             config.providerModel = "mock:1"
             let command = try TextInvocation(config: config, request: request(), directory: dir)
-            XCTAssertTrue(command.arguments.contains("mock:1"))
+            if p == .ollama || p == .lmStudio {
+                XCTAssertEqual(command.arguments[1], "mock:1")
+            } else {
+                XCTAssertEqual(command.arguments.suffix(2), ["--model", "mock:1"])
+            }
             XCTAssertFalse(command.arguments.contains { $0.contains("brunch") || $0.contains("Private tab") })
             let text = String(decoding: command.input, as: UTF8.self)
             XCTAssertTrue(text.contains("what is brunch?"))
@@ -74,6 +78,7 @@ import XCTest
             XCTAssertFalse(text.contains("Private tab"))
             switch p {
             case .claude:
+                XCTAssertEqual(command.arguments.prefix(3), ["--print", "--output-format", "json"])
                 let i = try XCTUnwrap(command.arguments.firstIndex(of: "--tools"))
                 XCTAssertEqual(command.arguments[i+1], "")
                 for option in ["--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands"] {
@@ -106,9 +111,8 @@ import XCTest
     func testAllAdaptersThroughActualPipesForInlineDetailsAndFollowUp() async throws {
         let cli = try fixture(#"""
         case "$1" in
-          show) test "$2" = sample && exit 0 ;;
-          --output-format) test -s text-only.toml; gemini=yes ;;
-          *) gemini=no ;;
+          show) test "$2" = sample; exit 0 ;;
+          run|chat) test "$2" = sample ;;
         esac
         body=$(cat)
         case "$body" in
@@ -120,13 +124,17 @@ import XCTest
           *) reply='{"suggestions":["sure 🙂","let’s try it"]}' ;;
         esac
         echo 'diagnostic ignored' >&2
-        if [ "$gemini" = yes ]; then
-          printf '{"response":"%s","stats":{}}\n' "$(printf %s "$reply" | sed 's/"/\\"/g')"
-        elif [ "$1" = prompt ]; then
-          printf '```json\n%s\n```\n' "$reply"
-        else
-          printf '%s\n' "$reply"
-        fi
+        escaped=$(printf %s "$reply" | sed 's/"/\\"/g')
+        case "$1" in
+          --output-format)
+            test -s text-only.toml
+            printf 'Loaded cached credentials.\n{"response":"%s","stats":{}}\n' "$escaped" ;;
+          --print)
+            printf '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":"%s"}\n' "$escaped" ;;
+          run) printf '\033[?25l⠋\r\033[2K\033[?25h%s\n\033[0m' "$reply" ;;
+          prompt) printf '```json\r\n%s\r\n```\r\n' "$reply" ;;
+          *) printf '%s\n' "$reply" ;;
+        esac
         """#)
         for p in textProviders {
             var config = AutospeakConfig()
@@ -144,13 +152,84 @@ import XCTest
         }
     }
 
+    func testNestedFencedRepliesPreserveEscapesAndOptionalStopReasons() throws {
+        let dir = try fixture("exit 1").deletingLastPathComponent()
+        let expected = #"try the "blue" A\B sign"#
+        let reply = try JSONSerialization.data(withJSONObject: ["suggestions": [expected]])
+        let fenced = "```json\r\n" + String(decoding: reply, as: UTF8.self) + "\r\n```"
+        var config = AutospeakConfig()
+        for provider in [ReplyProvider.claude, .gemini] {
+            config.provider = provider
+            let command = try TextInvocation(config: config, request: request(), directory: dir)
+            var object: [String: Any] = provider == .gemini ? ["response": fenced] :
+                ["type": "result", "subtype": "success", "is_error": false, "result": fenced]
+            for fields: [String: Any] in [[:], ["stop_reason": NSNull()], ["stop_reason": "stop_sequence"]] {
+                object.merge(fields) { _, value in value }
+                let bytes = try JSONSerialization.data(withJSONObject: object)
+                let result = try command.parse(bytes, config: config, request: request())
+                XCTAssertEqual(result.suggestions.map(\.text), [expected])
+            }
+        }
+    }
+
+    func testFailedOrRefusedTurnsCannotSupplySuggestions() throws {
+        let dir = try fixture("exit 1").deletingLastPathComponent()
+        let reply = #"{"suggestions":["must not appear"]}"#
+        let claude: [String: Any] = ["type": "result", "subtype": "success", "is_error": false, "result": reply]
+        let cases: [(ReplyProvider, [String: Any], CLIError)] = [
+            (.claude, ["is_error": true], .failed(.claude)),
+            (.claude, ["is_error": 0], .invalid),
+            (.claude, ["subtype": "error_max_turns"], .failed(.claude)),
+            (.claude, ["stop_reason": "refusal"], .invalid),
+            (.claude, ["stop_reason": "max_tokens"], .invalid),
+            (.claude, ["result": "I cannot help with this."], .invalid),
+            (.claude, ["result": #"{"suggestions":[]}"#], .invalid),
+            (.gemini, ["error": ["code": 1, "message": "private diagnostic"]], .failed(.gemini)),
+            (.gemini, ["refusal": "private diagnostic"], .invalid),
+            (.gemini, ["response": ""], .invalid)
+        ]
+        var config = AutospeakConfig()
+        for provider in [ReplyProvider.claude, .gemini] {
+            config.provider = provider
+            let command = try TextInvocation(config: config, request: request(), directory: dir)
+            XCTAssertFalse(command.arguments.contains("--model"))
+            let success = provider == .claude ? claude : ["response": reply]
+            for (p, fields, expected) in cases where p == provider {
+                let data = try JSONSerialization.data(withJSONObject: success.merging(fields) { _, new in new })
+                XCTAssertThrowsError(try command.parse(data, config: config, request: request())) {
+                    XCTAssertEqual($0 as? CLIError, expected, "\(p), \(fields.keys)")
+                }
+            }
+        }
+    }
+
+    func testProgressCannotHideErrorsOrTurnLogsIntoReplies() throws {
+        var config = AutospeakConfig()
+        config.provider = .ollama
+        config.providerModel = "offline"
+        let dir = try fixture("exit 1").deletingLastPathComponent()
+        let command = try TextInvocation(config: config, request: request(), directory: dir)
+        let json = #"{"suggestions":["private diagnostic"]}"#
+        for text in ["⠋\r\u{1B}[2K", "Error: \(json)", "\(json)\nfailed", "\(json)\n\(json)",
+                     #"{"suggestions":["   "]}"#, #"{"suggestions":[]}"#, #"{"error":"failed"}"#,
+                     "{\"suggestions\":[\"bad\u{1B}[0moutput\"]}"] {
+            XCTAssertThrowsError(try command.parse(Data(text.utf8), config: config, request: request())) {
+                XCTAssertEqual($0 as? CLIError, .invalid)
+            }
+        }
+        let answer = #"{"suggestions":[],"topicSummary":"","terms":[],"answerToUserQuestion":"a meal"}"#
+        let followUp = try command.parse(Data(answer.utf8), config: config, request: request(.steerOrAsk))
+        XCTAssertEqual(followUp.answerToUserQuestion, "a meal")
+        XCTAssertTrue(followUp.suggestions.isEmpty)
+    }
+
     func testBadOutputAndMissingModelNeverUseAnotherCLI() async throws {
         var config = AutospeakConfig()
-        config.provider = .claude
+        config.provider = .copilot
         let backend = CLIBackend(config: config)
         let cases: [(String, CLIError)] = [
             ("echo partial", .invalid),
-            ("echo 'sensitive output' >&2; exit 7", .failed(.claude)),
+            (#"echo '{"suggestions":["wrong"]}'; echo 'sensitive output' >&2; exit 7"#, .failed(.copilot)),
             ("echo '{\"suggestions\":[\"bad\"],\"unexpected\":true}'", .invalid),
             ("echo '{\"suggestions\":[\"bad\"]}'; head -c 1200000 /dev/zero", .invalid)
         ]

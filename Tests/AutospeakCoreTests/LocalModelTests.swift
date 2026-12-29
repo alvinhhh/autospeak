@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 import XCTest
@@ -168,7 +169,8 @@ import XCTest
         let backend = LocalSuggestionBackend(config: cfg) {
             count.withLock { $0 += 1 }
             return try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
-                arguments: ["-c", #"while read -r line; do echo '["A quiet walk."]'; done"#], timeout: .seconds(2))
+                arguments: ["-c", #"while read -r id line; do printf '%s\t["A quiet walk."]\n' "$id"; done"#],
+                timeout: .seconds(5))
         }
         do { _ = try await backend.generateSuggestions(for: request()); XCTFail() } catch LocalModelFailure.unavailable {}
         cfg.usesLocalModel = true
@@ -197,8 +199,8 @@ import XCTest
         let script = #"""
         while test ! -e "$1"; do sleep 0.01; done
         printf '\006'
-        read -r line || exit 1
-        echo "$line"
+        IFS= read -r line || exit 1
+        printf '%s\n' "$line"
         """#
         let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
                                           arguments: ["-c", script, "fixture", ready.path],
@@ -226,12 +228,12 @@ import XCTest
         let backend = LocalSuggestionBackend(config: cfg) {
             launches.withLock { $0 += 1 }
             let script = #"""
-            read -r first || exit 1
+            read -r id first || exit 1
             : > "$1"
             read -r cancellation || exit 2
             test -z "$cancellation" || exit 3
-            echo '["stale answer"]'
-            while read -r next; do echo '["fresh answer"]'; done
+            printf '%s\t["stale answer"]\n' "$id"
+            while read -r id next; do printf '%s\t["fresh answer"]\n' "$id"; done
             """#
             return try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
                                         arguments: ["-c", script, "fixture", marker.path], timeout: .seconds(3))
@@ -250,30 +252,65 @@ import XCTest
         XCTAssertEqual(launches.withLock { $0 }, 1)
     }
 
+    func testCancelledDraftsCannotExtendTheSameLoadIndefinitely() throws {
+        var deadlines: [ContinuousClock.Instant] = []
+        let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                                          arguments: ["-c", "read -r line"], timeout: .seconds(10),
+                                          waitsForReady: true) { wakeup, stream, deadline, _ in
+            XCTAssertEqual(stream.events, Int16(POLLIN))
+            deadlines.append(deadline)
+            wakeup.signal()
+            return 0
+        }
+        for _ in 0..<3 {
+            XCTAssertEqual(try worker.exchange(Data("[]\n".utf8)), [])
+        }
+        XCTAssertEqual(deadlines.count, 3)
+        XCTAssertEqual(Set(deadlines).count, 1)
+    }
+
     func testColdStartAndFirstReplyHaveSeparateInactivityBudgets() throws {
         let script = #"""
-        sleep 0.35
         printf '\006'
-        read -r line
-        sleep 0.35
-        printf '["first reply"]\n'
+        read -r id line || exit 1
+        printf '%s\t["first reply"]\n' "$id"
         """#
+        // Observe the actual deadlines at the pipe instead of trying to fit
+        // two shell sleeps around a subsecond timeout on a busy machine.
+        var loading: ContinuousClock.Instant?
+        var readyAt: ContinuousClock.Instant?
+        var reply: ContinuousClock.Instant?
+        let budget = Duration.seconds(10)
         let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
-                                          arguments: ["-c", script], timeout: .milliseconds(560),
-                                          waitsForReady: true)
+                                          arguments: ["-c", script], timeout: budget,
+                                          waitsForReady: true) { wakeup, stream, deadline, observing in
+            let result = wakeup.wait(&stream, until: deadline, observing: observing)
+            if result > 0, stream.events == Int16(POLLIN) {
+                if loading == nil {
+                    loading = deadline
+                    readyAt = .now
+                } else {
+                    reply = deadline
+                }
+            }
+            return result
+        }
         XCTAssertEqual(try worker.exchange(Data("[]\n".utf8)), ["first reply"])
+        let replyDeadline = try XCTUnwrap(reply)
+        XCTAssertGreaterThan(replyDeadline, try XCTUnwrap(loading))
+        XCTAssertGreaterThanOrEqual(replyDeadline, try XCTUnwrap(readyAt) + budget)
     }
 
     func testWorkerAcceptsProgressOnlyBeforeACompleteReply() throws {
         let script = #"""
-        read -r line
+        read -r id line
         for step in 1 2 3 4 5; do
             printf '\026'
             sleep 0.30
         done
-        printf '\026\026["ready"]\n'
-        read -r line
-        printf '["no\026t valid"]\n'
+        printf '\026\026%s\t["ready"]\n' "$id"
+        read -r id line
+        printf '%s\t["no\026t valid"]\n' "$id"
         """#
         // The whole request exceeds the timeout. Each individual gap is
         // shorter even on a loaded machine starting a new sleep process.
@@ -284,8 +321,9 @@ import XCTest
     }
 
     func testWorkerFailsClosedOnMalformedDataExitAndTimeout() throws {
-        for script in ["exit 1", "echo 'no response'", #"echo '["a","b","c","d"]'"#,
-                       "while read -r line; do :; done", #"printf '%40000s\n' '[]'"#] {
+        for script in ["exit 1", #"read -r id line && printf '%s\tno response\n' "$id""#,
+                       #"read -r id line && printf '%s\t["a","b","c","d"]\n' "$id""#,
+                       "while read -r line; do :; done", #"read -r id line && printf '%s\t%40000s\n' "$id" '[]'"#] {
             let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
                                               arguments: ["-c", script], timeout: .milliseconds(150))
             XCTAssertThrowsError(try worker.exchange(Data("[]\n".utf8)))

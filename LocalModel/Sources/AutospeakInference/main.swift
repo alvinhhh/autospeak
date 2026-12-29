@@ -4,8 +4,8 @@ import Foundation
 import Metal
 import llama
 
-// In serving mode requests and replies are bounded JSON lines on the
-// parent's private pipes. The standalone runtime check never opens a model.
+// The app prefixes each bounded JSON line with a decimal sequence and tab.
+// Standalone invocation without --ready retains plain JSON lines.
 private enum Failure: Error { case model, request, decode }
 
 // Some macOS guests expose a virtual Metal device that accepts compilation
@@ -185,13 +185,7 @@ private final class Engine {
         return s
     }
 
-    func replies(to fields: [String], signalProgress: Bool) throws -> [String] {
-        // The parent sends only one request at a time. An extra newline
-        // during a decode cancels this request without unloading the model.
-        func interrupted() -> Bool {
-            var fd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-            return poll(&fd, 1, 0) > 0 && (fd.revents & Int16(POLLIN)) != 0
-        }
+    func replies(to fields: [String], signalProgress: Bool, interrupted: () -> Bool) throws -> [String] {
         guard fields.count == 4 || (fields.count == 5 && ["word", "continue"].contains(fields[4])) else { throw Failure.request }
         let isDraft = fields.count == 5
         let prefix = fields[3]
@@ -307,8 +301,20 @@ private final class Engine {
 // newline, hiding a cancellation from poll() during a long prompt evaluation.
 private func serve(_ engine: Engine, signalReady: Bool) throws {
     if signalReady { try engine.signalWhenReady() }
+    var lastID: UInt64 = 0
     var input = Data()
     var buffer = [UInt8](repeating: 0, count: 16_384)
+    func interrupted() -> Bool {
+        // Only a blank line cancels a decode. A standalone caller can have
+        // another JSON line waiting, so preserve its first byte for the reader.
+        if let first = input.first { return first == 10 }
+        var fd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        guard poll(&fd, 1, 0) > 0, fd.revents & Int16(POLLIN) != 0 else { return false }
+        var byte: UInt8 = 0
+        guard read(STDIN_FILENO, &byte, 1) == 1 else { return false }
+        input.append(byte)
+        return byte == 10
+    }
     while true {
         let n = read(STDIN_FILENO, &buffer, buffer.count)
         if n == 0 { return }
@@ -321,16 +327,29 @@ private func serve(_ engine: Engine, signalReady: Bool) throws {
             input.removeSubrange(...end)
             if line.isEmpty { continue }
             try autoreleasepool {
+                // Parse the prefix even when cancellation is already buffered.
+                // Every completed request has exactly one tagged reply.
+                var payload = line
+                var bytes = Data()
+                if signalReady {
+                    guard let tab = line.firstIndex(of: 9),
+                          line.distance(from: line.startIndex, to: tab) <= 20,
+                          let id = UInt64(String(decoding: line[..<tab], as: UTF8.self)),
+                          id > lastID, line[..<tab].elementsEqual(String(id).utf8) else { throw Failure.request }
+                    lastID = id
+                    bytes.append(contentsOf: line[...tab])
+                    payload = line[line.index(after: tab)...]
+                }
                 let replies: [String]
                 if input.first == 10 {
                     // The request and its cancellation arrived together.
                     input.removeFirst()
                     replies = []
                 } else {
-                    let fields = try JSONDecoder().decode([String].self, from: line)
-                    replies = try engine.replies(to: fields, signalProgress: signalReady)
+                    let fields = try JSONDecoder().decode([String].self, from: payload)
+                    replies = try engine.replies(to: fields, signalProgress: signalReady, interrupted: interrupted)
                 }
-                var bytes = try JSONEncoder().encode(replies)
+                bytes.append(try JSONEncoder().encode(replies))
                 bytes.append(10)
                 try FileHandle.standardOutput.write(contentsOf: bytes)
             }

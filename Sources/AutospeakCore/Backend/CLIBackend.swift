@@ -51,7 +51,7 @@ struct TextInvocation {
         case .claude:
             // --bare skips the user's sign-in. Disable individual capabilities
             // while leaving account selection to the CLI.
-            arguments = ["--print", "--output-format", "text", "--tools", "",
+            arguments = ["--print", "--output-format", "json", "--tools", "",
                          "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands",
                          "--setting-sources", "", "--settings", #"{"disableAllHooks":true,"autoMemoryEnabled":false}"#,
                          "--max-turns", "1", "--system-prompt", output] + modelFlags
@@ -88,22 +88,51 @@ struct TextInvocation {
         input = Data((output + "\n" + text + "\n").utf8)
     }
 
-    func parse(_ bytes: Data, config: AutospeakConfig, request: SuggestionRequest) throws -> SuggestionBundle {
-        guard !bytes.isEmpty, bytes.count <= CLIOutput.limit else { throw CLIError.invalid }
-        let raw: String?
-        if provider == .gemini {
-            struct GeminiResult: Decodable {
-                var response: String
-                var error: String?
-            }
-            guard let object = try? JSONDecoder().decode(GeminiResult.self, from: bytes), object.error == nil else {
-                throw CLIError.invalid
-            }
-            raw = object.response
-        } else {
-            raw = String(data: bytes, encoding: .utf8)
+    // Allow terminal decoration around a single response. Never search logs
+    // for a JSON substring or strip control sequences inside a reply.
+    private func payload(_ stdout: String) throws -> String {
+        guard let start = stdout.firstIndex(where: { $0 == "{" || $0 == "`" }),
+              let end = stdout.lastIndex(where: { $0 == "}" || $0 == "`" }), start <= end else {
+            throw CLIError.invalid
         }
-        guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines) else { throw CLIError.invalid }
+        func withoutProgress(_ fragment: Substring) -> String {
+            guard !fragment.isEmpty else { return "" }
+            let spinner = CharacterSet(charactersIn: "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+            return String(fragment)
+                .replacingOccurrences(of: #"\x1B\[\??[0-9;]*[A-HJKmhl]"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines.union(spinner))
+        }
+        let prefix = withoutProgress(stdout[..<start])
+        guard prefix.isEmpty || (provider == .gemini && prefix == "Loaded cached credentials."),
+              withoutProgress(stdout[stdout.index(after: end)...]).isEmpty else { throw CLIError.invalid }
+        let body = String(stdout[start...end])
+        guard provider == .gemini || provider == .claude else { return body }
+        guard let object = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any] else {
+            throw CLIError.invalid
+        }
+        if let error = object["error"], !(error is NSNull) { throw CLIError.failed(provider) }
+        if let refusal = object["refusal"], !(refusal is NSNull) { throw CLIError.invalid }
+        if provider == .gemini {
+            guard let response = object["response"] as? String else { throw CLIError.invalid }
+            return response
+        }
+        // A zero exit status alone cannot establish a completed Claude turn.
+        guard object["type"] as? String == "result", let subtype = object["subtype"] as? String,
+              let failed = object["is_error"] as? NSNumber,
+              CFGetTypeID(failed) == CFBooleanGetTypeID() else { throw CLIError.invalid }
+        guard subtype == "success", !failed.boolValue else { throw CLIError.failed(provider) }
+        if let reason = object["stop_reason"], !(reason is NSNull) {
+            guard let value = reason as? String, ["end_turn", "stop_sequence"].contains(value) else { throw CLIError.invalid }
+        }
+        guard let result = object["result"] as? String else { throw CLIError.invalid }
+        return result
+    }
+
+    func parse(_ bytes: Data, config: AutospeakConfig, request: SuggestionRequest) throws -> SuggestionBundle {
+        guard !bytes.isEmpty, bytes.count <= CLIOutput.limit,
+              let stdout = String(data: bytes, encoding: .utf8) else { throw CLIError.invalid }
+        var text = try payload(stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\r\n", with: "\n")
         if text.hasPrefix("```json\n") || text.hasPrefix("```\n"), text.hasSuffix("\n```") {
             text = String(text.drop(while: { $0 != "\n" }).dropLast(4))
         }

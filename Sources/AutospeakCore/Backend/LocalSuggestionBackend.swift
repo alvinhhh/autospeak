@@ -6,8 +6,14 @@ import os
 /// exactly one response, including after cancellation, to keep replies isolated.
 public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.alvin.autospeak.inference", qos: .userInitiated)
-    private let config: OSAllocatedUnfairLock<AutospeakConfig>
+    private struct State {
+        var config: AutospeakConfig
+        var generation: UInt64 = 0
+        var active: PipeWakeup?
+    }
+    private let state: OSAllocatedUnfairLock<State>
     private let launch: @Sendable () throws -> LocalModelWorker
+    private let onEnqueue: @Sendable () -> Void
     private var worker: LocalModelWorker?
     private var idle: DispatchWorkItem?
 
@@ -15,30 +21,47 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
         let helper = LocalModel.helper(in: application)
         self.init(config: config) {
             guard let executable = helper, LocalModel.installed else { throw LocalModelFailure.unavailable }
-            return try LocalModelWorker(executable: executable, arguments: [LocalModel.modelURL.path, LocalModel.digest],
+            return try LocalModelWorker(executable: executable, arguments: [LocalModel.modelURL.path, LocalModel.digest, "--ready"],
                                         waitsForReady: true)
         }
     }
 
-    init(config: AutospeakConfig, launch: @escaping @Sendable () throws -> LocalModelWorker) {
-        self.config = OSAllocatedUnfairLock(initialState: config)
+    init(config: AutospeakConfig, onEnqueue: @escaping @Sendable () -> Void = {},
+         launch: @escaping @Sendable () throws -> LocalModelWorker) {
+        state = OSAllocatedUnfairLock(initialState: State(config: config))
+        self.onEnqueue = onEnqueue
         self.launch = launch
     }
 
     public func updateConfig(_ newValue: AutospeakConfig) {
-        config.withLock { $0 = newValue }
-        if !newValue.canUseLocalWorker { unload() }
+        state.withLock {
+            $0.config = newValue
+            if !newValue.canUseLocalWorker { invalidate(&$0) }
+        }
     }
 
     public func prewarm() {
+        guard let generation = state.withLock({ $0.config.canUseLocalWorker ? $0.generation : nil }) else { return }
         queue.async { [self] in
-            guard config.withLock({ $0.canUseLocalWorker }) else { return }
+            guard isCurrent(generation) else { return }
             if worker?.isRunning != true { worker = try? launch() }
             releaseWhenIdle()
         }
     }
 
     public func unload() {
+        state.withLock { invalidate(&$0) }
+    }
+
+    private func isCurrent(_ generation: UInt64) -> Bool {
+        state.withLock { $0.generation == generation }
+    }
+
+    // Queue cleanup before admitting another generation. Wake the blocked
+    // exchange directly, since it owns the queue until it finishes.
+    private func invalidate(_ state: inout State) {
+        state.generation &+= 1
+        state.active?.signal()
         queue.async { [self] in
             idle?.cancel()
             idle = nil
@@ -55,17 +78,41 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
     }
 
     public func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
-        let cfg = config.withLock { $0 }
+        let (cfg, generation) = state.withLock { ($0.config, $0.generation) }
         guard cfg.canUseLocalWorker, request.mode == .ambientGhost else { throw LocalModelFailure.unavailable }
         try Task.checkCancellation()
         guard let turn = LocalReply(request, config: cfg) else { return .init(suggestions: []) }
         let input = try JSONEncoder().encode(turn.input) + Data([10])
         let cancellation = PipeWakeup()
+        // Until the queue claims the continuation, cancellation can resume
+        // it directly. Once claimed, the worker owns the exchange and drain.
+        typealias Pending = (reply: CheckedContinuation<[String], any Error>, input: Data, wakeup: PipeWakeup)
+        let pending = OSAllocatedUnfairLock<Pending?>(initialState: nil)
+        @Sendable func claim() -> Pending? {
+            pending.withLock { value in
+                defer { value = nil }
+                return value
+            }
+        }
         let choices: [String] = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                pending.withLock { $0 = (continuation, input, cancellation) }
+                if cancellation.isSignalled {
+                    claim()?.reply.resume(throwing: CancellationError())
+                    return
+                }
                 queue.async { [self] in
-                    guard !cancellation.isSignalled else { continuation.resume(throwing: CancellationError()); return }
-                    defer { releaseWhenIdle() }
+                    guard let (continuation, input, cancellation) = claim() else { return }
+                    let admitted = state.withLock { state in
+                        guard state.generation == generation, !cancellation.isSignalled else { return false }
+                        state.active = cancellation
+                        return true
+                    }
+                    guard admitted else { continuation.resume(throwing: CancellationError()); return }
+                    defer {
+                        state.withLock { $0.active = nil }
+                        releaseWhenIdle()
+                    }
                     do {
                         if worker?.isRunning != true { worker = try launch() }
                         guard let worker else { throw LocalModelFailure.unavailable }
@@ -73,113 +120,248 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
                         continuation.resume(returning: response)
                     } catch {
                         worker = nil
-                        continuation.resume(throwing: (error as? LocalModelFailure) ?? LocalModelFailure.inference)
+                        if cancellation.isSignalled { continuation.resume(throwing: CancellationError()) }
+                        else { continuation.resume(throwing: (error as? LocalModelFailure) ?? LocalModelFailure.inference) }
                     }
                 }
+                onEnqueue()
             }
         } onCancel: {
             cancellation.signal()
+            claim()?.reply.resume(throwing: CancellationError())
         }
         try Task.checkCancellation()
-        return turn.bundle(from: choices)
+        let result = turn.bundle(from: choices)
+        try Task.checkCancellation()
+        guard isCurrent(generation) else { throw CancellationError() }
+        return result
     }
 }
 
 final class LocalModelWorker {
-    private let process = Process()
+    typealias Wait = (PipeWakeup, inout pollfd, ContinuousClock.Instant, Bool) -> Int32
+    private let child: LocalChild
     private let input: FileHandle
     private let output: FileHandle
     private let timeout: Duration
-    private var awaitingReady: Bool
-    var isRunning: Bool { process.isRunning }
+    private let wait: Wait
+    private var readyBy: ContinuousClock.Instant?
+    private var sequence: UInt64 = 0
+    var isRunning: Bool {
+        guard child.isRunning else { return false }
+        guard let readyBy, readyBy <= .now else { return true }
+        // A prewarmed model may have signalled readiness long before the
+        // first draft. Only keep an overdue worker if that byte is waiting.
+        var stream = pollfd(fd: output.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        return poll(&stream, 1, 0) > 0 && stream.revents & Int16(POLLIN) != 0
+    }
 
-    init(executable: URL, arguments: [String], timeout: Duration = .seconds(40), waitsForReady: Bool = false) throws {
-        let incoming = Pipe(), outgoing = Pipe()
-        input = incoming.fileHandleForWriting
-        output = outgoing.fileHandleForReading
+    init(executable: URL, arguments: [String], timeout: Duration = .seconds(40), waitsForReady: Bool = false,
+         wait: @escaping Wait = { wakeup, stream, deadline, observing in
+             wakeup.wait(&stream, until: deadline, observing: observing)
+         }) throws {
+        let (childInput, writer) = try Self.makePipe()
+        let (reader, childOutput) = try Self.makePipe()
+        defer {
+            try? childInput.close()
+            try? childOutput.close()
+        }
+        input = writer
+        output = reader
         self.timeout = timeout
-        awaitingReady = waitsForReady
+        self.wait = wait
         guard fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw LocalModelFailure.inference }
         for handle in [input, output] {
             let fd = handle.fileDescriptor
             let flags = fcntl(fd, F_GETFL, 0)
             guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { throw LocalModelFailure.inference }
         }
-        process.executableURL = executable
-        process.arguments = arguments + (waitsForReady ? ["--ready"] : [])
-        process.currentDirectoryURL = executable.deletingLastPathComponent()
-        process.standardInput = incoming
-        process.standardOutput = outgoing
-        process.standardError = FileHandle.nullDevice
-        process.environment = ["PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory(), "TMPDIR": NSTemporaryDirectory()]
-        process.qualityOfService = .userInitiated
-        try process.run()
+        child = try LocalChild(executable: executable, arguments: arguments, input: childInput, output: childOutput)
+        if waitsForReady { readyBy = .now + timeout }
     }
 
-    deinit {
-        try? input.close()
-        try? output.close()
-        if process.isRunning { process.terminate() }
+    private static func makePipe() throws -> (FileHandle, FileHandle) {
+        var pair: [Int32] = [-1, -1]
+        guard pipe(&pair) == 0 else { throw LocalModelFailure.inference }
+        let handles = (FileHandle(fileDescriptor: pair[0], closeOnDealloc: true),
+                       FileHandle(fileDescriptor: pair[1], closeOnDealloc: true))
+        for fd in pair {
+            guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw LocalModelFailure.inference }
+        }
+        return handles
     }
 
     func exchange(_ request: Data, cancellation: PipeWakeup = PipeWakeup()) throws -> [String] {
-        guard request.count <= 1_048_576, request.last == 10 else { throw LocalModelFailure.inference }
-        let stop = ContinuousClock.now + .seconds(240)
-        var deadline = min(stop, ContinuousClock.now + timeout)
+        do { return try transact(request, cancellation: cancellation) }
+        catch {
+            child.stop()
+            throw error
+        }
+    }
+
+    private func transact(_ payload: Data, cancellation: PipeWakeup) throws -> [String] {
+        // The prefix is transport metadata, never a conversation or draft ID.
+        // A prior reply can arrive even after the pre-write poll succeeds.
+        guard isRunning, sequence < .max else { throw LocalModelFailure.inference }
+        sequence += 1
+        let prefix = Data("\(sequence)\t".utf8)
+        guard payload.count <= 1_048_576 - prefix.count, payload.last == 10,
+              !payload.dropLast().contains(10) else { throw LocalModelFailure.inference }
+        let request = prefix + payload
+        let now = ContinuousClock.now
+        let stop = now + .seconds(240)
+        // A cancelled draft must not give a hung model a fresh load budget.
+        // If an older readiness signal is buffered, consume it immediately.
+        var deadline = min(stop, readyBy.flatMap { $0 > now ? $0 : nil } ?? now + timeout)
         let writer = input.fileDescriptor
         let reader = output.fileDescriptor
         var sent = 0
         var interrupted = false
         var bytes = Data()
+        var received = 0
         var buffer = [UInt8](repeating: 0, count: 4096)
         while ContinuousClock.now < deadline {
             // A cancelled draft can be dropped immediately while the model
             // loads. Don't write stale chat input or restart a cold helper.
-            let writing = !awaitingReady && sent < request.count
+            let writing = readyBy == nil && sent < request.count
             let cancelled = cancellation.isSignalled
             if !interrupted, cancelled {
                 if sent == 0 { return [] }
-                // Let the helper drop pending batches. A stuck helper is
-                // discarded, so its next line can't belong to a newer request.
+                // A partial frame cannot be retracted. Never finish sending a
+                // cancelled draft or append another request to its prefix.
+                guard !writing else { throw CancellationError() }
+                var newline: UInt8 = 10
+                guard write(writer, &newline, 1) == 1 else { throw CancellationError() }
+                interrupted = true
                 deadline = min(deadline, ContinuousClock.now + .milliseconds(600))
-                if !writing {
-                    var newline: UInt8 = 10
-                    interrupted = write(writer, &newline, 1) == 1
-                }
             }
             var descriptor = pollfd(fd: writing ? writer : reader, events: Int16(writing ? POLLOUT : POLLIN), revents: 0)
-            let ready = cancellation.wait(&descriptor, until: deadline, observing: !cancelled)
+            let ready = wait(cancellation, &descriptor, deadline, !cancelled)
             if ready == 0 || (ready < 0 && errno == EINTR) { continue }
             guard ready > 0 else { throw LocalModelFailure.inference }
+            if writing {
+                // A reply is only valid after the entire request. Reject any
+                // leftover output, including a second line in a separate read.
+                var pending = pollfd(fd: reader, events: Int16(POLLIN), revents: 0)
+                let count = poll(&pending, 1, 0)
+                if count < 0 && errno == EINTR { continue }
+                guard count == 0 else { throw LocalModelFailure.inference }
+                if cancellation.isSignalled { continue }
+            }
             let n = writing ? request.withUnsafeBytes {
                 write(writer, $0.baseAddress!.advanced(by: sent), $0.count - sent)
             } : read(reader, &buffer, buffer.count)
             if n == -1 && (errno == EAGAIN || errno == EINTR) { continue }
             guard n > 0 else { throw LocalModelFailure.inference }
             if writing { sent += n; continue }
-            if awaitingReady {
+            if readyBy != nil {
                 guard n == 1, buffer[0] == 0x06 else { throw LocalModelFailure.inference }
-                awaitingReady = false
+                readyBy = nil
                 // Loading and verifying weights shouldn't use up the first
                 // reply's inactivity budget. Keep the overall deadline.
                 deadline = min(stop, ContinuousClock.now + timeout)
                 continue
             }
+            received += n
+            guard received <= 32_768 else { throw LocalModelFailure.inference }
             let part = buffer[..<n]
             let data = bytes.isEmpty ? part.drop(while: { $0 == 0x16 }) : part
             if data.count != n, !interrupted {
                 // Only completed batches extend the inactivity deadline.
                 deadline = min(stop, ContinuousClock.now + timeout)
             }
-            guard bytes.count + data.count <= 32_768 else { throw LocalModelFailure.inference }
+            if let newline = data.firstIndex(of: 10), newline != data.endIndex - 1 {
+                throw LocalModelFailure.inference
+            }
             bytes.append(contentsOf: data)
             if bytes.last == 10 {
-                guard let values = try? JSONDecoder().decode([String].self, from: bytes), values.count <= 3 else {
+                guard bytes.starts(with: prefix),
+                      let values = try? JSONDecoder().decode([String].self, from: bytes.dropFirst(prefix.count)),
+                      values.count <= 3 else {
                     throw LocalModelFailure.inference
                 }
-                return values
+                return cancellation.isSignalled ? [] : values
             }
         }
         throw LocalModelFailure.timeout
+    }
+}
+
+/// Own the helper's process group until all signals have been sent. Foundation
+/// Process reaps the leader independently, making delayed PID-based kills unsafe.
+private final class LocalChild {
+    private let owner: OSAllocatedUnfairLock<pid_t>
+    private let exitSource: DispatchSourceProcess
+    var isRunning: Bool { owner.withLock { $0 > 0 } }
+
+    init(executable: URL, arguments: [String], input: FileHandle, output: FileHandle) throws {
+        var actions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else { throw LocalModelFailure.inference }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        let directory = executable.deletingLastPathComponent().path
+        let changeDirectory: Int32
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            changeDirectory = posix_spawn_file_actions_addchdir(&actions, directory)
+        } else {
+            changeDirectory = posix_spawn_file_actions_addchdir_np(&actions, directory)
+        }
+        #else
+        changeDirectory = posix_spawn_file_actions_addchdir_np(&actions, directory)
+        #endif
+        guard changeDirectory == 0,
+              posix_spawn_file_actions_adddup2(&actions, input.fileDescriptor, STDIN_FILENO) == 0,
+              posix_spawn_file_actions_adddup2(&actions, output.fileDescriptor, STDOUT_FILENO) == 0,
+              posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0
+        else { throw LocalModelFailure.inference }
+
+        var attr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attr) == 0 else { throw LocalModelFailure.inference }
+        defer { posix_spawnattr_destroy(&attr) }
+        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        guard posix_spawnattr_setflags(&attr, flags) == 0, posix_spawnattr_setpgroup(&attr, 0) == 0
+        else { throw LocalModelFailure.inference }
+
+        let environment = ["PATH=/usr/bin:/bin", "HOME=\(NSHomeDirectory())", "TMPDIR=\(NSTemporaryDirectory())"]
+        var argv: [UnsafeMutablePointer<CChar>?] = ([executable.path] + arguments).map { strdup($0) }
+        var env: [UnsafeMutablePointer<CChar>?] = environment.map { strdup($0) }
+        defer {
+            for ptr in argv { free(ptr) }
+            for ptr in env { free(ptr) }
+        }
+        guard !argv.contains(nil), !env.contains(nil) else { throw LocalModelFailure.inference }
+        argv.append(nil)
+        env.append(nil)
+        var pid: pid_t = 0
+        let status = withExtendedLifetime((input, output)) {
+            posix_spawn(&pid, executable.path, &actions, &attr, &argv, &env)
+        }
+        guard status == 0, pid > 0 else { throw LocalModelFailure.inference }
+        let owner = OSAllocatedUnfairLock(initialState: pid)
+        self.owner = owner
+        exitSource = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global(qos: .utility))
+        exitSource.setEventHandler { Self.stop(owner) }
+        exitSource.activate()
+    }
+
+    deinit { stop() }
+
+    func stop() {
+        exitSource.cancel()
+        Self.stop(owner)
+    }
+
+    private static func stop(_ owner: OSAllocatedUnfairLock<pid_t>) {
+        // Exit notification, timeout and unload can race. Only the winner
+        // signals the group and reaps the child. Never wait on the UI thread.
+        let pid = owner.withLock { value in
+            defer { value = 0 }
+            return value
+        }
+        guard pid > 0 else { return }
+        _ = kill(-pid, SIGKILL)
+        DispatchQueue.global(qos: .utility).async {
+            while waitpid(pid, nil, 0) == -1 && errno == EINTR {}
+        }
     }
 }

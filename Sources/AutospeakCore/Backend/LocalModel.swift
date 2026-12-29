@@ -25,10 +25,13 @@ public enum LocalModel {
     }
     public static var supported: Bool { helper(in: .main) != nil }
 
-    public static var installed: Bool {
+    public static var installed: Bool { isInstalled(at: modelURL, bytes: size) }
+
+    static func isInstalled(at url: URL, bytes: Int) -> Bool {
+        guard (try? checkedDirectories(for: url)) != nil else { return false }
         var st = stat()
-        return lstat(modelURL.path, &st) == 0 && st.st_mode & S_IFMT == S_IFREG &&
-            st.st_uid == getuid() && st.st_mode & 0o022 == 0 && st.st_size == size
+        return lstat(url.path, &st) == 0 && st.st_mode & S_IFMT == S_IFREG &&
+            st.st_uid == getuid() && st.st_nlink == 1 && st.st_mode & 0o022 == 0 && st.st_size == bytes
     }
 
     public enum DownloadProgress: Equatable, Sendable {
@@ -46,101 +49,214 @@ public enum LocalModel {
     }
 
     public static func checkInstallation() async throws {
-        guard installed else { throw URLError(.cannotOpenFile) }
-        try verify(modelURL, bytes: size, digest: digest)
+        try checkInstallation(at: modelURL, bytes: size, digest: digest)
+    }
+
+    static func checkInstallation(at url: URL, bytes: Int, digest: String) throws {
+        guard isInstalled(at: url, bytes: bytes) else { throw URLError(.cannotOpenFile) }
+        try verify(url, bytes: bytes, digest: digest)
+        guard (try? checkedDirectories(for: url)) != nil else { throw URLError(.cannotOpenFile) }
+    }
+
+    private static func checkedDirectories(for file: URL, create: Bool = false) throws -> (parent: FileID, models: FileID) {
+        func checkedID(_ directory: URL) throws -> FileID {
+            if create && mkdir(directory.path, 0o700) != 0 && errno != EEXIST { throw CocoaError(.fileWriteUnknown) }
+            var st = stat()
+            guard lstat(directory.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR,
+                  st.st_uid == getuid(), st.st_mode & 0o022 == 0 else { throw CocoaError(.fileWriteNoPermission) }
+            return FileID(st)
+        }
+        let models = file.deletingLastPathComponent()
+        let parent = try checkedID(models.deletingLastPathComponent())
+        return (parent, try checkedID(models))
     }
 
     static func download(from source: URL, to destination: URL, bytes: Int, digest: String,
-                         config: URLSessionConfiguration, report: @escaping @Sendable (DownloadProgress) -> Void) async throws {
+                         config: URLSessionConfiguration, beforeCommit: @Sendable () throws -> Void = {},
+                         report: @escaping @Sendable (DownloadProgress) -> Void) async throws {
         try Task.checkCancellation()
         guard source.scheme == "https", bytes > 0 else { throw URLError(.badURL) }
         let directory = destination.deletingLastPathComponent()
-        for path in [directory.deletingLastPathComponent(), directory] {
-            if mkdir(path.path, 0o700) != 0 && errno != EEXIST { throw CocoaError(.fileWriteUnknown) }
-            var st = stat()
-            guard lstat(path.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR,
-                  st.st_uid == getuid(), st.st_mode & 0o022 == 0 else { throw CocoaError(.fileWriteNoPermission) }
+        let directories = try checkedDirectories(for: destination, create: true)
+        // A second app instance must not race a repair or clean up a live transfer.
+        // Closing the descriptor (including on process exit) releases the lock.
+        let directoryFD = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directoryFD >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        defer { close(directoryFD) }
+        guard flock(directoryFD, LOCK_EX | LOCK_NB) == 0 else { throw URLError(.resourceUnavailable) }
+        var lockedDirectory = stat()
+        guard fstat(directoryFD, &lockedDirectory) == 0, FileID(lockedDirectory) == directories.models,
+              lockedDirectory.st_uid == getuid(), lockedDirectory.st_mode & 0o022 == 0 else {
+            throw CocoaError(.fileWriteNoPermission)
         }
-        try checkDestination(destination)
-        // Publish only a complete, verified file. A cancelled or failed retry
-        // must leave any previously installed model untouched.
-        let fm = FileManager.default
-        let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
-                                 appropriateFor: directory, create: true)
-        defer { try? fm.removeItem(at: staging) }
-        let temporary = staging.appendingPathComponent(filename)
+        let name = destination.lastPathComponent
+        let original = try fileVersion(name, in: directoryFD)
+        let temporary = ".autospeak-\(name).partial"
+        // This name is reserved for interrupted downloads while we hold the lock.
+        if try fileVersion(temporary, in: directoryFD) != nil, unlinkat(directoryFD, temporary, 0) != 0 {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        try Task.checkCancellation()
         report(.downloading(0))
-        try await ModelTransfer.fetch(source, config: config, to: temporary, bytes: bytes, report: report)
+        let fd = openat(directoryFD, temporary, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw writeError() }
+        defer { close(fd) }
+        var staged = stat()
+        guard fstat(fd, &staged) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        var cleanupID: FileID? = FileID(staged)
+        defer {
+            if let cleanupID, let current = try? fileVersion(temporary, in: directoryFD), current.id == cleanupID {
+                unlinkat(directoryFD, temporary, 0)
+            }
+        }
+        try await ModelTransfer.fetch(source, config: config, to: FileHandle(fileDescriptor: fd, closeOnDealloc: false),
+                                      bytes: bytes, report: report)
         try Task.checkCancellation()
         report(.verifying)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
-        try verify(temporary, bytes: bytes, digest: digest)
         try Task.checkCancellation()
-        try checkDestination(destination)
-        guard rename(temporary.path, destination.path) == 0 else {
-            throw CocoaError(errno == ENOSPC ? .fileWriteOutOfSpace : .fileWriteUnknown)
+        guard fsync(fd) == 0 else { throw writeError() }
+        let verified = try verify(fd, bytes: bytes, digest: digest)
+        guard try fileVersion(name, in: directoryFD) == original else { throw URLError(.resourceUnavailable) }
+        try beforeCommit()
+        guard try checkedDirectories(for: destination) == directories,
+              try fileVersion(temporary, in: directoryFD) == verified else {
+            throw URLError(.resourceUnavailable)
+        }
+        try Task.checkCancellation()
+        guard let original else {
+            guard renameatx_np(directoryFD, temporary, directoryFD, name, UInt32(RENAME_EXCL)) == 0 else {
+                throw writeError()
+            }
+            cleanupID = nil
+            return
+        }
+
+        // macOS has no conditional replace-by-inode. Swap so we can put back a
+        // late replacement instead of destroying it. The lock serializes app
+        // instances, but cannot exclude repeated writes by another same-uid process.
+        guard renameatx_np(directoryFD, temporary, directoryFD, name, UInt32(RENAME_SWAP)) == 0 else {
+            throw writeError()
+        }
+        guard let displaced = try? fileVersion(temporary, in: directoryFD), displaced.matchesAfterRename(original) else {
+            guard (try? fileVersion(name, in: directoryFD))?.id == FileID(staged),
+                  renameatx_np(directoryFD, temporary, directoryFD, name, UInt32(RENAME_SWAP)) == 0 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            throw URLError(.resourceUnavailable)
+        }
+        cleanupID = displaced.id
+    }
+
+    private static func writeError() -> Error {
+        if errno == EEXIST || errno == ENOENT { return URLError(.resourceUnavailable) }
+        return CocoaError(errno == ENOSPC ? .fileWriteOutOfSpace : .fileWriteUnknown)
+    }
+
+    private struct FileID: Equatable {
+        let device: dev_t
+        let inode: ino_t
+
+        init(_ st: stat) {
+            device = st.st_dev
+            inode = st.st_ino
         }
     }
 
-    private static func checkDestination(_ destination: URL) throws {
+    private struct FileVersion: Equatable {
+        let id: FileID
+        let size: off_t
+        let modifiedSeconds, modifiedNanoseconds, changedSeconds, changedNanoseconds: Int
+
+        init(_ st: stat) {
+            id = FileID(st)
+            size = st.st_size
+            modifiedSeconds = st.st_mtimespec.tv_sec
+            modifiedNanoseconds = st.st_mtimespec.tv_nsec
+            changedSeconds = st.st_ctimespec.tv_sec
+            changedNanoseconds = st.st_ctimespec.tv_nsec
+        }
+
+        // Renaming a file can change ctime.
+        func matchesAfterRename(_ other: FileVersion) -> Bool {
+            id == other.id && size == other.size && modifiedSeconds == other.modifiedSeconds &&
+                modifiedNanoseconds == other.modifiedNanoseconds
+        }
+    }
+
+    private static func fileVersion(_ path: String, in directoryFD: Int32) throws -> FileVersion? {
         var st = stat()
-        if lstat(destination.path, &st) == 0 {
+        if fstatat(directoryFD, path, &st, AT_SYMLINK_NOFOLLOW) == 0 {
             guard st.st_mode & S_IFMT == S_IFREG, st.st_uid == getuid(), st.st_nlink == 1 else {
                 throw CocoaError(.fileWriteNoPermission)
             }
+            return FileVersion(st)
         } else if errno != ENOENT { throw CocoaError(.fileWriteNoPermission) }
+        return nil
     }
 
     static func verify(_ url: URL, bytes: Int, digest: String) throws {
-        var st = stat()
-        guard lstat(url.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
-              st.st_size == bytes else { throw URLError(.cannotDecodeContentData) }
+        try Task.checkCancellation()
         let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { throw URLError(.cannotOpenFile) }
         defer { close(fd) }
+        let verified = try verify(fd, bytes: bytes, digest: digest)
+        guard try fileVersion(url.path, in: AT_FDCWD) == verified else { throw URLError(.cannotDecodeContentData) }
+    }
+
+    private static func verify(_ fd: Int32, bytes: Int, digest: String) throws -> FileVersion {
+        try Task.checkCancellation()
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_uid == getuid(),
+              st.st_nlink == 1, st.st_mode & 0o022 == 0, st.st_size == bytes, lseek(fd, 0, SEEK_SET) == 0 else {
+            throw URLError(.cannotDecodeContentData)
+        }
         var hash = SHA256()
         var buffer = [UInt8](repeating: 0, count: 1 << 20)
+        var remaining = bytes
         while true {
             try Task.checkCancellation()
-            let n = read(fd, &buffer, buffer.count)
-            if n == 0 { break }
+            // Probe one byte for EOF even if another writer keeps appending.
+            let limit = remaining == 0 ? 1 : min(remaining, buffer.count)
+            let n = read(fd, &buffer, limit)
+            if n == 0 && remaining == 0 { break }
             if n < 0 && errno == EINTR { continue }
-            guard n > 0 else { throw URLError(.cannotDecodeContentData) }
+            guard n > 0, n <= remaining else { throw URLError(.cannotDecodeContentData) }
+            remaining -= n
             buffer.withUnsafeBytes { hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0.prefix(n))) }
         }
         guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == digest else {
             throw URLError(.cannotDecodeContentData)
         }
+        return FileVersion(st)
     }
 }
 
-/// Coalesce networking callbacks to at most one UI update per percent.
-private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
-    let bytes: Int64
-    let file: URL
+/// Write directly to the pinned file. Only URLSession's default serial delegate
+/// queue accesses the counters, error and file until didComplete resumes the caller.
+private final class ModelTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    let bytes: Int
+    let file: FileHandle
     let completion: CheckedContinuation<Void, Error>
     let report: @Sendable (LocalModel.DownloadProgress) -> Void
-    let latest = OSAllocatedUnfairLock(initialState: 0)
-    let outcome = OSAllocatedUnfairLock<Result<Void, Error>>(initialState: .failure(URLError(.badServerResponse)))
+    private var written = 0
+    private var failure: Error?
 
-    init(bytes: Int, file: URL, completion: CheckedContinuation<Void, Error>,
+    init(bytes: Int, file: FileHandle, completion: CheckedContinuation<Void, Error>,
          report: @escaping @Sendable (LocalModel.DownloadProgress) -> Void) {
-        self.bytes = Int64(bytes)
+        self.bytes = bytes
         self.file = file
         self.completion = completion
         self.report = report
     }
 
-    /// The async download convenience method can bypass didWriteData. Create
-    /// a delegate-backed task so cancellation and progress refer to one transfer.
-    static func fetch(_ source: URL, config: URLSessionConfiguration, to file: URL, bytes: Int,
+    static func fetch(_ source: URL, config: URLSessionConfiguration, to file: FileHandle, bytes: Int,
                       report: @escaping @Sendable (LocalModel.DownloadProgress) -> Void) async throws {
-        let running = OSAllocatedUnfairLock<URLSessionDownloadTask?>(initialState: nil)
+        let running = OSAllocatedUnfairLock<URLSessionDataTask?>(initialState: nil)
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { completion in
                 let delegate = ModelTransfer(bytes: bytes, file: file, completion: completion, report: report)
                 let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-                let task = session.downloadTask(with: source)
+                let task = session.dataTask(with: source)
                 running.withLock { $0 = task }
                 if Task.isCancelled { task.cancel() } else { task.resume() }
                 session.finishTasksAndInvalidate()
@@ -156,27 +272,35 @@ private final class ModelTransfer: NSObject, URLSessionDownloadDelegate {
         completionHandler(request.url?.scheme == "https" ? request : nil)
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData: Int64,
-                    totalBytesWritten written: Int64, totalBytesExpectedToWrite expected: Int64) {
-        guard written <= bytes, expected <= bytes else { downloadTask.cancel(); return }
-        let percent = Int(100 * written / bytes)
-        if latest.withLock({ old in
-            guard percent > old else { return false }
-            old = percent
-            return true
-        }) { report(.downloading(percent)) }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url?.scheme == "https", http.expectedContentLength <= bytes else {
+            failure = URLError(.badServerResponse)
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard let http = downloadTask.response as? HTTPURLResponse, http.statusCode == 200,
-              http.url?.scheme == "https" else { return }
-        let result = Result { try FileManager.default.moveItem(at: location, to: file) }
-        outcome.withLock { $0 = result }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard failure == nil else { return }
+        do {
+            guard data.count <= bytes - written else { throw URLError(.cannotDecodeContentData) }
+            try file.write(contentsOf: data)
+            let previous = 100 * written / bytes
+            written += data.count
+            let percent = 100 * written / bytes
+            if percent > previous { report(.downloading(percent)) }
+        } catch {
+            failure = error
+            dataTask.cancel()
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error { completion.resume(throwing: error) }
-        else { completion.resume(with: outcome.withLock { $0 }) }
+        if let error = failure ?? error { completion.resume(throwing: error) }
+        else { completion.resume() }
     }
 }
 

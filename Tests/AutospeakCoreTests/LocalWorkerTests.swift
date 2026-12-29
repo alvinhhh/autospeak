@@ -1,0 +1,249 @@
+import Darwin
+import Foundation
+import os
+import XCTest
+@testable import AutospeakCore
+
+@MainActor final class LocalWorkerTests: XCTestCase {
+    private let request = SuggestionRequest(generationID: 1, app: .discord, windowTitle: "",
+        ocrTranscript: "[Other] What should I draw?", contextCharacterLimit: 512,
+        mode: .ambientGhost, hasSpeakerLabels: true)
+
+    private func waitFor(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !condition() {
+            guard ContinuousClock.now < deadline else { throw LocalModelFailure.timeout }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    func testUnloadInvalidatesActiveReplyEvenIfReenabledImmediately() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let launches = OSAllocatedUnfairLock(initialState: 0)
+        var config = AutospeakConfig()
+        config.usesLocalModel = true
+        let backend = LocalSuggestionBackend(config: config) {
+            let first = launches.withLock { count in count += 1; return count == 1 }
+            let script = first ? #"""
+                printf '\006'
+                read -r id line || exit 1
+                : > "$1"
+                read -r cancel || exit 2
+                printf '%s\t["old reply"]\n' "$id"
+                """# : #"""
+                printf '\006'
+                read -r id line || exit 1
+                printf '%s\t["new reply"]\n' "$id"
+                """#
+            return try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", script, "fixture", marker.path], timeout: .seconds(5), waitsForReady: true)
+        }
+        defer { backend.unload() }
+        backend.prewarm()
+        let pending = Task { try await backend.generateSuggestions(for: request) }
+        defer { pending.cancel() }
+        try await waitFor { FileManager.default.fileExists(atPath: marker.path) }
+        config.usesLocalModel = false
+        backend.updateConfig(config)
+        config.usesLocalModel = true
+        backend.updateConfig(config)
+        do { _ = try await pending.value; XCTFail("Accepted an invalidated reply") } catch is CancellationError {}
+        let fresh = try await backend.generateSuggestions(for: request)
+        XCTAssertEqual(fresh.suggestions.map(\.text), ["new reply"])
+        XCTAssertEqual(launches.withLock { $0 }, 2)
+    }
+
+    func testCancelledPartialWriteDiscardsWorker() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let cancellation = PipeWakeup()
+        let pending = Task.detached {
+            let script = #"""
+                dd bs=1 count=1 >/dev/null 2>&1 || exit 1
+                : > "$1"
+                exec sleep 8
+                """#
+            let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", script, "fixture", marker.path], timeout: .seconds(5))
+            let frame = Data(repeating: 32, count: 1_000_000) + Data("[]\n".utf8)
+            do { _ = try worker.exchange(frame, cancellation: cancellation); return false }
+            catch is CancellationError { return !worker.isRunning }
+        }
+        defer { cancellation.signal() }
+        try await waitFor { FileManager.default.fileExists(atPath: marker.path) }
+        cancellation.signal()
+        let discarded = try await pending.value
+        XCTAssertTrue(discarded)
+    }
+
+    func testUnloadStopsStalledHelperAndDescendantHoldingOutputOpen() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        var config = AutospeakConfig()
+        config.usesLocalModel = true
+        let backend = LocalSuggestionBackend(config: config) {
+            let script = #"""
+                read -r line || exit 1
+                trap '' TERM
+                sleep 10 &
+                echo "$$ $!" > "$1"
+                wait
+                """#
+            return try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", script, "fixture", marker.path], timeout: .seconds(6))
+        }
+        let pending = Task { try await backend.generateSuggestions(for: request) }
+        defer { pending.cancel(); backend.unload() }
+        var pids: [pid_t] = []
+        try await waitFor {
+            guard let line = try? String(contentsOf: marker, encoding: .utf8), line.hasSuffix("\n") else { return false }
+            pids = line.split(whereSeparator: \.isWhitespace).compactMap { pid_t($0) }
+            return pids.count == 2
+        }
+        backend.unload()
+        try await waitFor { pids.allSatisfy { kill($0, 0) == -1 && errno == ESRCH } }
+        do { _ = try await pending.value; XCTFail("Stalled exchange succeeded") } catch is CancellationError {}
+    }
+
+    func testLeaderExitClosesDescendantsPipeWithoutWaitingForTimeout() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let script = #"""
+            read -r line || exit 1
+            sleep 10 &
+            echo "$!" > "$1"
+            exit 1
+            """#
+        let pending = Task.detached {
+            let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", script, "fixture", marker.path], timeout: .seconds(6))
+            do { _ = try worker.exchange(Data("[]\n".utf8)); return false }
+            catch LocalModelFailure.inference { return true }
+        }
+        try await waitFor {
+            guard let line = try? String(contentsOf: marker, encoding: .utf8), line.hasSuffix("\n"),
+                  let pid = pid_t(line.dropLast()) else { return false }
+            return kill(pid, 0) == -1 && errno == ESRCH
+        }
+        let sawEOF = try await pending.value
+        XCTAssertTrue(sawEOF)
+    }
+
+    func testUnexpectedBufferedLineCannotBecomeNextReply() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let release = marker.appendingPathExtension("release")
+        defer {
+            try? FileManager.default.removeItem(at: marker)
+            try? FileManager.default.removeItem(at: release)
+        }
+        let script = #"""
+            read -r id line || exit 1
+            printf '%s\t["first"]\n' "$id"
+            while test ! -e "$2"; do sleep 0.01; done
+            printf '%s\t["stale"]\n' "$id"
+            : > "$1"
+            read -r line
+            """#
+        let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", script, "fixture", marker.path, release.path], timeout: .seconds(3))
+        let frame = Data("[]\n".utf8)
+        XCTAssertEqual(try worker.exchange(frame), ["first"])
+        try Data().write(to: release)
+        try await waitFor { FileManager.default.fileExists(atPath: marker.path) }
+        XCTAssertThrowsError(try worker.exchange(frame))
+        XCTAssertFalse(worker.isRunning)
+    }
+
+    func testDelayedDuplicateAfterSecondWriteDiscardsWorker() throws {
+        let script = #"""
+            printf '\006'
+            read -r first line || exit 1
+            printf '%s\t["first"]\n' "$first"
+            read -r second line || exit 2
+            printf '%s\t["first"]\n' "$first"
+            read -r line
+            """#
+        let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", script], timeout: .seconds(5), waitsForReady: true)
+        XCTAssertEqual(try worker.exchange(Data("[\"chat A\"]\n".utf8)), ["first"])
+        XCTAssertThrowsError(try worker.exchange(Data("[\"chat B\"]\n".utf8))) { error in
+            guard case LocalModelFailure.inference = error else { return XCTFail("Unexpected error \(error)") }
+        }
+        XCTAssertFalse(worker.isRunning)
+    }
+
+    func testCancelledTurnStillValidatesReplyID() throws {
+        let script = #"""
+            read -r id line || exit 1
+            read -r cancel || exit 2
+            test -z "$cancel" || exit 3
+            printf '%s0\t[]\n' "$id"
+            read -r line
+            """#
+        let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", script], timeout: .seconds(5)) { wakeup, stream, deadline, observing in
+            // Cancel on the first read, after the full request has been sent.
+            if stream.events == Int16(POLLIN), observing { wakeup.signal() }
+            return wakeup.wait(&stream, until: deadline, observing: observing)
+        }
+        XCTAssertThrowsError(try worker.exchange(Data("[]\n".utf8))) { error in
+            guard case LocalModelFailure.inference = error else { return XCTFail("Unexpected error \(error)") }
+        }
+        XCTAssertFalse(worker.isRunning)
+    }
+
+    func testQueuedCancellationCompletesBeforeActiveRequestIsReleased() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let release = marker.appendingPathExtension("release")
+        defer {
+            try? FileManager.default.removeItem(at: marker)
+            try? FileManager.default.removeItem(at: release)
+        }
+        let enqueued = OSAllocatedUnfairLock(initialState: 0)
+        var config = AutospeakConfig()
+        config.usesLocalModel = true
+        let backend = LocalSuggestionBackend(config: config, onEnqueue: { enqueued.withLock { $0 += 1 } }) {
+            let script = #"""
+                printf '\006'
+                read -r id line || exit 1
+                : > "$1"
+                while test ! -e "$2"; do sleep 0.01; done
+                printf '%s\t["first reply"]\n' "$id"
+                read -r id line || exit 2
+                printf '%s\t["next reply"]\n' "$id"
+                """#
+            return try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", script, "fixture", marker.path, release.path],
+                timeout: .seconds(20), waitsForReady: true)
+        }
+        let first = Task { try await backend.generateSuggestions(for: request) }
+        defer { first.cancel(); backend.unload() }
+        try await waitFor { FileManager.default.fileExists(atPath: marker.path) }
+        var finished = false
+        let queued = Task {
+            defer { finished = true }
+            return try await backend.generateSuggestions(for: request)
+        }
+        defer { queued.cancel() }
+        try await waitFor { enqueued.withLock { $0 } == 2 }
+        queued.cancel()
+        try await waitFor { finished }
+        do { _ = try await queued.value; XCTFail("Accepted a cancelled request") } catch is CancellationError {}
+        try Data().write(to: release)
+        let initial = try await first.value
+        XCTAssertEqual(initial.suggestions.map(\.text), ["first reply"])
+        let next = try await backend.generateSuggestions(for: request)
+        XCTAssertEqual(next.suggestions.map(\.text), ["next reply"])
+    }
+
+    func testReplyLimitIncludesProgressAndRejectsExtraNewlines() throws {
+        let progress = String(repeating: "\u{16}", count: 32_768)
+        for output in [progress + "1\t[]\n", "1\t[]\n\n", "1\t[\n\"split\"]\n", "[]\n"] {
+            let worker = try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", #"read -r line && printf '%s' "$1""#, "fixture", output], timeout: .seconds(3))
+            XCTAssertThrowsError(try worker.exchange(Data("[]\n".utf8)))
+            XCTAssertFalse(worker.isRunning)
+        }
+    }
+}
