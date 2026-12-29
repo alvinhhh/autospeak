@@ -361,6 +361,7 @@ struct ConversationHistory {
     var verifiedText: String? { pageCache?.text }
     var validThrough: Date? { pageCache?.valid.upperBound }
     private let privacy = PrivacyGuard()
+    private var redactions = HistoryRedactions()
 
     // Length-prefix every field. A chat message can contain any separator.
     private static func digest(_ page: ConversationPage) -> SHA256.Digest {
@@ -487,6 +488,7 @@ struct ConversationHistory {
         verifiedInterval = nil
         guard let page = capture.page else {
             rows.removeAll()
+            redactions = HistoryRedactions()
             latestIsOutgoing = false
             incomingID = nil
             turns = []
@@ -585,7 +587,7 @@ struct ConversationHistory {
         }
         let clipped = onlyVisible || page.reachedReadLimit || page.messages.count > Self.rowLimit
         let sensitive = previouslyChecked?.digest == digest && prefix.isEmpty && scan.count == texts.count
-            ? [] : privacy.sensitiveRanges(in: scan.joined(separator: "\n"))
+            ? [] : redactions.sensitiveRanges(in: scan, using: privacy.sensitiveRanges(in:))
         var remaining = sensitive[...]
         let priorMasks = MaskIndex(recentMasks, rows: rows)
         var offset = scan.count > pageRows.count ? scan[0].utf16.count + 1 : 0

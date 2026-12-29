@@ -44,7 +44,7 @@ private struct Counts {
     let verified: Bool
     let patch: CGImage
     var onVerify: @Sendable () -> Void = {}
-    var onRequest: ((SuggestionRequest, String) throws -> Void)?
+    var onRequest: ((SuggestionRequest, String) -> Void)?
 
     init(count: Int, verified: Bool, model: CodexBackend?) {
         self.verified = verified
@@ -96,7 +96,7 @@ private struct Counts {
 
     func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
         let prompt = PromptSanitizer.buildPrompt(for: request, customStylePrompt: "")
-        try onRequest?(request, prompt)
+        onRequest?(request, prompt)
         calls += 1
         promptBytes += prompt.utf8.count
         if let backend {
@@ -153,9 +153,13 @@ private struct Counts {
         let c = AutospeakCoordinator(config: config, backend: data, capturer: data, inserter: data)
         defer { c.clearMemory() }
         var inspected = 0, maxContext = 0
-        var requestFailure: Error?
-        data.onRequest = { request, prompt in
-            do {
+        // Checking hundreds of fictional codes costs more than a short
+        // edit. Record each generated prompt and its target, then validate
+        // them outside the timed phase. No chat contents go into the report.
+        var pending: [(SuggestionRequest, String, String)] = []
+        data.onRequest = { request, prompt in pending.append((request, prompt, target)) }
+        func inspectRequests() throws {
+            for (request, prompt, target) in pending {
                 // Delimiter UUIDs can coincidentally contain a synthetic six-digit code.
                 let payload = prompt.split(separator: "\n").filter { !$0.hasPrefix("<") }.joined(separator: "\n")
                 try require(request.contextCharacterLimit == 500 && request.ocrTranscript.count <= 500,
@@ -177,10 +181,8 @@ private struct Counts {
                             !request.ocrTranscript.contains("\u{1}"), "unsanitized context")
                 inspected += 1
                 maxContext = max(maxContext, request.ocrTranscript.count)
-            } catch {
-                requestFailure = error
-                throw error
             }
+            pending.removeAll(keepingCapacity: true)
         }
         func sample(_ name: String, times: Int, calls: Int, reads: Int, patches: Int,
                     _ action: (Int) async throws -> Void) async throws {
@@ -192,10 +194,10 @@ private struct Counts {
                 let start = DispatchTime.now().uptimeNanoseconds
                 try await action(index)
                 latencies.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
-                if let requestFailure { throw requestFailure }
                 try require(c.activeDisplayedToken != nil, "missing displayed reply")
             }
             let after = Counts()
+            try inspectRequests()
             latencies.sort()
             let stats: [String: Any] = [
                 "scenario": (multilingual ? "history/multilingual/" : "history/") + name, "n": times, "rows": data.rows.count,
@@ -256,6 +258,7 @@ private struct Counts {
         try require(data.inputs.isEmpty, "accepted an obsolete reply")
         await c.handleKeyEvent(.tab(modifiers: []), expectedToken: edited)
         try require(data.inputs == [edited.text], "incorrect insertion")
+        try require(pending.isEmpty, "unexpected model call during insertion")
     }
 
     static func measureRendering(check: Bool) throws {
