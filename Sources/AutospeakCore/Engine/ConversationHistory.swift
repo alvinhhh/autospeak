@@ -152,8 +152,8 @@ struct ConversationHistory {
         let range: NSRange
         let digest: SHA256.Digest
 
-        init(_ range: NSRange, in text: String) {
-            self.range = range
+        init(_ range: NSRange, in text: String, originalLocation: Int? = nil) {
+            self.range = NSRange(location: originalLocation ?? range.location, length: range.length)
             digest = SHA256.hash(data: Data((text as NSString).substring(with: range).utf8))
         }
     }
@@ -166,6 +166,7 @@ struct ConversationHistory {
     private struct Row {
         let key: String
         let hasStableID: Bool
+        let originalUTF16Length: Int
         var text: String
         var concealedBody: SHA256.Digest?
         let author: ChatMessage.Author
@@ -183,7 +184,7 @@ struct ConversationHistory {
 
         // Compare the sanitized body before masking. Two different values
         // can render identically, and a hidden row retains no readable text.
-        private var bodyDigest: SHA256.Digest {
+        var bodyDigest: SHA256.Digest {
             concealedBody ?? SHA256.hash(data: Data(text.utf8))
         }
 
@@ -196,7 +197,7 @@ struct ConversationHistory {
 
         mutating func redact(_ indices: IndexSet) {
             guard !text.isEmpty, !indices.isEmpty else { return }
-            if hasStableID, concealedBody == nil { concealedBody = bodyDigest }
+            if concealedBody == nil { concealedBody = bodyDigest }
             let part = NSMutableString(string: text)
             for interval in indices.rangeView.reversed() {
                 part.replaceCharacters(in: NSRange(interval), with: "[REDACTED]")
@@ -218,7 +219,7 @@ struct ConversationHistory {
             } else {
                 tail = nil
             }
-            if hasStableID, concealedBody == nil { concealedBody = bodyDigest }
+            if hasStableID || canCarry, concealedBody == nil { concealedBody = bodyDigest }
             if let tail, author.isIncoming {
                 // Keep one extra character so the suffix can never become
                 // a complete turn when an overlapping message is shortened.
@@ -241,35 +242,48 @@ struct ConversationHistory {
         let id: String?
         let mask: SplitMask
         let label: PrivacyGuard.TrailingLabel?
-        let wholeRow: Bool
+        let length: Int
+        let body: SHA256.Digest
     }
 
     // A host without row IDs may have hundreds of values at the same
     // position. Hash each candidate substring once per distinct range.
     private struct MaskIndex {
         private var byID: [String?: [NSRange: Set<SHA256.Digest>]] = [:]
-        private var namedWhole: [Int: Set<SHA256.Digest>] = [:]
-        private var anonymousWhole: [Int: Set<SHA256.Digest>] = [:]
+        private var suffixes: [String: [Int: Set<SHA256.Digest>]] = [:]
+        private struct BodyKey: Hashable {
+            let named: Bool
+            let length: Int
+        }
+        private var bodies: [BodyKey: [SHA256.Digest: Set<SplitMask>]] = [:]
 
         init(_ recent: [RememberedMask], rows: [Row]) {
             for entry in recent {
-                let mask = entry.mask
-                byID[entry.id, default: [:]][mask.range, default: []].insert(mask.digest)
-                if entry.wholeRow {
-                    if entry.id == nil { anonymousWhole[mask.range.length, default: []].insert(mask.digest) }
-                    else { namedWhole[mask.range.length, default: []].insert(mask.digest) }
-                }
+                add(entry.mask, id: entry.id, length: entry.length, body: entry.body)
             }
             for row in rows where !row.masks.isEmpty {
                 let id = row.hasStableID ? row.key : nil
                 for mask in row.masks {
-                    byID[id, default: [:]][mask.range, default: []].insert(mask.digest)
+                    add(mask, id: id, length: row.originalUTF16Length, body: row.bodyDigest)
                 }
             }
         }
 
-        func contains(_ mask: SplitMask, id: String?) -> Bool {
-            byID[id]?[mask.range]?.contains(mask.digest) == true
+        private mutating func add(_ mask: SplitMask, id: String?, length: Int, body: SHA256.Digest) {
+            byID[id, default: [:]][mask.range, default: []].insert(mask.digest)
+            if let id, NSMaxRange(mask.range) == length {
+                suffixes[id, default: [:]][mask.range.length, default: []].insert(mask.digest)
+            }
+            let key = BodyKey(named: id != nil, length: length)
+            bodies[key, default: [:]][body, default: []].insert(mask)
+        }
+
+        func contains(_ mask: SplitMask, id: String?, length: Int, body: SHA256.Digest) -> Bool {
+            // The same value can stay at the same offset after an edit.
+            // Remember the revised body before the host drops its ID.
+            let key = BodyKey(named: id != nil, length: length)
+            return byID[id]?[mask.range]?.contains(mask.digest) == true &&
+                bodies[key]?[body]?.contains(mask) == true
         }
 
         func matches(_ text: String, length: Int, id: String?) -> Set<SplitMask> {
@@ -280,11 +294,21 @@ struct ConversationHistory {
                     if digests.contains(mask.digest) { found.insert(mask) }
                 }
             }
-            // IDs can appear or disappear on refresh. Across that change
-            // require an exact whole-row match, never a substring.
-            if let whole = (id == nil ? namedWhole : anonymousWhole)[length] {
-                let mask = SplitMask(NSRange(location: 0, length: length), in: text)
-                if whole.contains(mask.digest) { found.insert(mask) }
+            // Editing the beginning of a post can move a code at
+            // the end. Only follow that move within the same stable ID.
+            if let id, let endings = suffixes[id] {
+                for (size, digests) in endings where size <= length {
+                    let range = NSRange(location: length - size, length: size)
+                    if let checked = byID[id]?[range], digests.isSubset(of: checked) { continue }
+                    let mask = SplitMask(range, in: text)
+                    if digests.contains(mask.digest) { found.insert(mask) }
+                }
+            }
+            // If IDs appear or disappear, restore even partial masks only
+            // when the entire sanitized message still matches.
+            if let candidates = bodies[BodyKey(named: id == nil, length: length)],
+               let matches = candidates[SHA256.hash(data: Data(text.utf8))] {
+                found.formUnion(matches)
             }
             return found
         }
@@ -510,7 +534,8 @@ struct ConversationHistory {
                 author = message.author
             }
             let concealedBody = message.id != nil && !include ? SHA256.hash(data: Data(text.utf8)) : nil
-            incoming.append(.init(key: id, hasStableID: message.id != nil, text: include ? text : "",
+            incoming.append(.init(key: id, hasStableID: message.id != nil,
+                                  originalUTF16Length: text.utf16.count, text: include ? text : "",
                                   concealedBody: concealedBody, author: author, sentAt: message.sentAt,
                                   media: message.media, wasEmpty: text.isEmpty, firstSeen: now))
         }
@@ -545,17 +570,25 @@ struct ConversationHistory {
            let match = sensitive.first(where: { $0.location < offset - 1 && NSMaxRange($0) > offset }) {
             let text = scan[0]
             let part = NSIntersectionRange(match, NSRange(location: 0, length: text.utf16.count))
-            let mask = SplitMask(part, in: text)
-            let id = prefix[index].hasStableID ? prefix[index].key : nil
-            if prefix[index].masks.insert(mask).inserted {
-                recentMasks.append(.init(id: id, mask: mask, label: nil, wholeRow: part.length == text.utf16.count))
+            // A match spanning the newline always ends at this row's edge.
+            // Compaction or a previous redaction may have moved the value
+            // in the retained text. A restored row uses the original bounds.
+            let originalLength = prefix[index].originalUTF16Length
+            if part.length <= originalLength {
+                let location = originalLength - part.length
+                let mask = SplitMask(part, in: text, originalLocation: location)
+                let id = prefix[index].hasStableID ? prefix[index].key : nil
+                if prefix[index].masks.insert(mask).inserted {
+                    recentMasks.append(.init(id: id, mask: mask, label: nil, length: originalLength,
+                                             body: prefix[index].bodyDigest))
+                }
             }
             prefix[index].hiddenLabel = PrivacyGuard.trailingLabel(in: text)
             prefix[index].redact(IndexSet(integersIn: part.location..<NSMaxRange(part)))
         }
         for (index, text) in zip(incoming.indices, texts.suffix(pageRows.count)) {
             let id = incoming[index].hasStableID ? incoming[index].key : nil
-            let range = NSRange(location: offset, length: text.utf16.count)
+            let range = NSRange(location: offset, length: incoming[index].originalUTF16Length)
             offset += range.length + 1
             // Ranges are sorted and disjoint. A spanning match remains at
             // the front until its last bubble has been processed.
@@ -586,8 +619,12 @@ struct ConversationHistory {
                     }
                 }
             }
-            for mask in masks where !priorMasks.contains(mask, id: id) {
-                recentMasks.append(.init(id: id, mask: mask, label: label, wholeRow: mask.range.length == range.length))
+            if !masks.isEmpty {
+                let body = incoming[index].concealedBody ?? SHA256.hash(data: Data(text.utf8))
+                incoming[index].concealedBody = body
+                for mask in masks where !priorMasks.contains(mask, id: id, length: range.length, body: body) {
+                    recentMasks.append(.init(id: id, mask: mask, label: label, length: range.length, body: body))
+                }
             }
             incoming[index].masks = masks
             if incoming[index].text.isEmpty || !indices.isEmpty {
