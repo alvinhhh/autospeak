@@ -40,9 +40,50 @@ struct MessageTimestamps {
     return prefix.trimmingCharacters(in: separators)
   }
 
-  private static func clockParts(_ value: String) -> (start: String.Index, hour: Int, minute: Int)? {
+  struct Clock {
+    let hour: Int
+    let minute: Int
+    let day: Date?
+  }
+
+  // Most bubbles contain just H:mm or HH:mm, optionally followed by AM/PM.
+  // Leave dates, localized spacing and punctuated suffixes to the full parser.
+  private static func shortClock(_ value: String) -> Clock? {
+    var raw = value
+    return raw.withUTF8 { bytes in
+      guard (4...8).contains(bytes.count) else { return nil }
+      let colon = bytes[1] == UInt8(ascii: ":") ? 1 : 2
+      let end = colon + 3
+      guard end <= bytes.count, bytes[colon] == UInt8(ascii: ":") else { return nil }
+      func digit(_ i: Int) -> Int? {
+        let n = Int(bytes[i]) - Int(UInt8(ascii: "0"))
+        return (0...9).contains(n) ? n : nil
+      }
+      guard let h = digit(0), let unit = digit(colon - 1),
+            let tens = digit(colon + 1), tens <= 5, let minutes = digit(colon + 2) else { return nil }
+      var hour = colon == 1 ? h : h * 10 + unit
+      guard hour < 24 else { return nil }
+      if end < bytes.count {
+        let start = bytes[end] == UInt8(ascii: " ") ? end + 1 : end
+        guard start + 2 == bytes.count, (1...12).contains(hour),
+              bytes[start + 1] == UInt8(ascii: "M") || bytes[start + 1] == UInt8(ascii: "m") else { return nil }
+        switch bytes[start] {
+        case UInt8(ascii: "A"), UInt8(ascii: "a"): hour %= 12
+        case UInt8(ascii: "P"), UInt8(ascii: "p"): hour = hour % 12 + 12
+        default: return nil
+        }
+      }
+      return Clock(hour: hour, minute: tens * 10 + minutes, day: nil)
+    }
+  }
+
+  /// Validate the label independently of the date. A valid clock may have
+  /// two possible times or none on the day the clocks change.
+  func clockLabel(_ raw: String) -> Clock? {
+    if let clock = Self.shortClock(raw) { return clock }
+    let value = PromptSanitizer.sanitizeSingleLinePreserveEmoji(raw).lowercased()
     guard value.count <= 80,
-          let match = time.firstMatch(in: value, range: NSRange(location: 0, length: value.utf16.count)),
+          let match = Self.time.firstMatch(in: value, range: NSRange(location: 0, length: value.utf16.count)),
           let range = Range(match.range, in: value) else { return nil }
     func number(_ i: Int) -> Int? {
       Range(match.range(at: i), in: value).flatMap { Int(value[$0]) }
@@ -52,18 +93,10 @@ struct MessageTimestamps {
       guard (1...12).contains(hour) else { return nil }
       hour = hour % 12 + (value[marker] == "p" ? 12 : 0)
     }
-    return (range.lowerBound, hour, minute)
-  }
-
-  /// A valid label can have no unique instant during a DST fold or gap.
-  /// Require a whole clock or a recognized day prefix, never a body ending in a time.
-  func isTimestampLabel(_ raw: String) -> Bool {
-    let value = PromptSanitizer.sanitizeSingleLinePreserveEmoji(raw).lowercased()
-    guard let parts = Self.clockParts(value) else { return false }
-    let prefix = Self.dayPrefix(value, before: parts.start)
-    if prefix.isEmpty { return true }
-    if case .known = parseDay(prefix) { return true }
-    return false
+    let prefix = Self.dayPrefix(value, before: range.lowerBound)
+    if prefix.isEmpty { return Clock(hour: hour, minute: minute, day: nil) }
+    guard case .known(let date) = parseDay(prefix) else { return nil }
+    return Clock(hour: hour, minute: minute, day: date)
   }
 
   /// A separator can establish the day even when its clock falls in a DST fold
@@ -92,21 +125,30 @@ struct MessageTimestamps {
   }
 
   func parse(_ raw: String, inheriting day: Day, before upperBound: Date? = nil) -> Date? {
-    let value = PromptSanitizer.sanitizeSingleLinePreserveEmoji(raw).lowercased()
-    guard let parts = Self.clockParts(value) else { return nil }
-    let prefix = Self.dayPrefix(value, before: parts.start)
-    let upper = min(upperBound ?? now, now)
+    guard let parts = clockLabel(raw) else { return nil }
+    return resolve(parts, inheriting: day, before: min(upperBound ?? now, now))
+  }
+
+  private func resolve(_ parts: Clock, inheriting day: Day, before upper: Date,
+                       ordinaryMidnight: (Date) -> Date? = { _ in nil }) -> Date? {
     let base: Date
-    switch prefix.isEmpty ? day : parseDay(prefix) {
+    let effectiveDay = parts.day.map(Day.known) ?? day
+    switch effectiveDay {
     case .known(let date): base = date
-    case .unspecified where prefix.isEmpty: base = upper
-    default: return nil
+    case .unspecified: base = upper
+    case .invalid: return nil
     }
-    let candidates = clock(hour: parts.hour, minute: parts.minute, on: base)
-    let preceding = candidates.filter { $0 <= upper }
-    if preceding.count == 1 { return preceding[0] }
-    // A nonexistent clock or two possible DST occurrences have no reliable date.
-    guard preceding.isEmpty, !candidates.isEmpty, prefix.isEmpty, case .unspecified = day,
+    if let midnight = ordinaryMidnight(base) {
+      let date = midnight.addingTimeInterval(TimeInterval(parts.hour * 3600 + parts.minute * 60))
+      if date <= upper { return date }
+    } else {
+      let candidates = clock(hour: parts.hour, minute: parts.minute, on: base)
+      let preceding = candidates.filter { $0 <= upper }
+      if preceding.count == 1 { return preceding[0] }
+      // A nonexistent clock or two possible occurrences have no reliable date.
+      guard preceding.isEmpty, !candidates.isEmpty else { return nil }
+    }
+    guard case .unspecified = effectiveDay,
           let previous = calendar.date(byAdding: .day, value: -1, to: calendar.startOfDay(for: base)) else {
       return nil
     }
@@ -204,15 +246,61 @@ struct MessageTimestamps {
   struct Bubble {
     let text: String
     let author: ChatMessage.Author
-    let clock: String
+    let clock: Clock
+  }
+
+  typealias Row = (bubble: Bubble, day: Day, visible: Bool)
+
+  /// The next dated message constrains a clock-only bubble across midnight.
+  func messages(from rows: [Row]) -> [ChatMessage] {
+    var upper = now
+    var interval: DateInterval?
+    var ordinary = false
+    func midnight(_ base: Date) -> Date? {
+      // Check half-open bounds. DateInterval.contains includes midnight of
+      // the next day, which must use its own time zone rules.
+      if let interval, interval.start <= base, base < interval.end { return ordinary ? interval.start : nil }
+      interval = calendar.dateInterval(of: .day, for: base)
+      ordinary = false
+      guard let interval, interval.duration == 86_400,
+            calendar.component(.hour, from: interval.start) == 0,
+            calendar.component(.minute, from: interval.start) == 0,
+            calendar.component(.second, from: interval.start) == 0,
+            calendar.timeZone.secondsFromGMT(for: interval.start) ==
+              calendar.timeZone.secondsFromGMT(for: interval.end.addingTimeInterval(-1)),
+            (calendar.timeZone.nextDaylightSavingTimeTransition(after: interval.start.addingTimeInterval(-1))
+              ?? .distantFuture) >= interval.end else { return nil }
+      ordinary = true
+      return interval.start
+    }
+    var messages: [ChatMessage] = []
+    messages.reserveCapacity(rows.count)
+    for (bubble, day, visible) in rows.reversed() {
+      let date = resolve(bubble.clock, inheriting: day, before: upper, ordinaryMidnight: midnight)
+      if let date { upper = date }
+      messages.append(ChatMessage(bubble.text, author: bubble.author, sentAt: date, visible: visible))
+    }
+    messages.reverse()
+    return messages
   }
 
   func bubble(_ description: String) -> Bubble? {
-    guard let first = description.range(of: ", "),
-          let last = description.range(of: ", ", options: .backwards) else { return nil }
+    // Most rows have a comma and space after the sender and before the clock.
+    // Fall back to the full delimiter search for names like "Lee,Sam" and
+    // separators next to combining characters.
+    let bytes = description.utf8
+    func separator(at comma: String.Index?) -> Range<String.Index>? {
+      guard let comma, let start = comma.samePosition(in: description) else { return nil }
+      let space = bytes.index(after: comma)
+      guard space != bytes.endIndex, bytes[space] == UInt8(ascii: " "),
+            let end = bytes.index(after: space).samePosition(in: description) else { return nil }
+      return start..<end
+    }
+    guard let first = separator(at: bytes.firstIndex(of: UInt8(ascii: ","))) ?? description.range(of: ", "),
+          let last = separator(at: bytes.lastIndex(of: UInt8(ascii: ","))) ??
+            description.range(of: ", ", options: .backwards) else { return nil }
     let label = PromptSanitizer.sanitizeSingleLinePreserveEmoji(String(description[..<first.lowerBound])).lowercased()
-    let clock = PromptSanitizer.sanitizeSingleLinePreserveEmoji(String(description[last.upperBound...]))
-    guard !label.isEmpty, label.count < 256, isTimestampLabel(clock) else { return nil }
+    guard !label.isEmpty, label.count < 256, let clock = clockLabel(String(description[last.upperBound...])) else { return nil }
     let mine: Bool
     switch label {
     case "you", "your imessage", "you imessage", "your text message", "you text message",

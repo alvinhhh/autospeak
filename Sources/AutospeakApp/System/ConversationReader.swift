@@ -360,7 +360,7 @@ struct ConversationReader: Sendable {
   static func messages<Element: ConversationElement>(in list: Element, dates: MessageTimestamps,
                                                     pane: CGRect, limit: Int, collectRegions: Bool = false)
     -> (page: ConversationPage?, regions: MessageRegions) {
-    var rows: [(MessageTimestamps.Bubble, MessageTimestamps.Day, Bool)] = []
+    var rows: [MessageTimestamps.Row] = []
     var regions = MessageRegions()
     guard limit > 0 else { return (nil, regions) }
     // A separator is identified by an empty row description. Looking behind the
@@ -385,14 +385,8 @@ struct ConversationReader: Sendable {
         }
       }
     }
-    var upper = dates.now
-    let messages = rows.reversed().map { bubble, day, visible -> ChatMessage in
-      let date = dates.parse(bubble.clock, inheriting: day, before: upper)
-      if let date { upper = date }
-      return ChatMessage(bubble.text, author: bubble.author, sentAt: date, visible: visible)
-    }
     return (rows.isEmpty ? nil : ConversationPage(
-      messages: messages.reversed(), reachedReadLimit: list.children.count > limit), regions)
+      messages: dates.messages(from: rows), reachedReadLimit: list.children.count > limit), regions)
   }
 
   static func messagesList<Element: ConversationElement>(in parent: Element, excluding entry: Element,

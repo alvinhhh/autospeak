@@ -121,7 +121,8 @@ final class MessageTimestampTests: XCTestCase {
     let today = parser.messageDay(after: "Today 01:30", inheriting: yesterday)
     let bubble = try XCTUnwrap(parser.bubble("Alice, hello, 02:05 AM"))
     XCTAssertNil(parser.parse("01:30", inheriting: today))
-    XCTAssertEqual(parser.parse(bubble.clock, inheriting: today), try date(2026, 11, 1, 10, 5, in: utc))
+    XCTAssertEqual(parser.messages(from: [(bubble, today, true)]).first?.sentAt,
+                   try date(2026, 11, 1, 10, 5, in: utc))
     let spring = MessageTimestamps(now: try date(2026, 3, 8, 12, in: utc), calendar: local)
     let gap = spring.messageDay(after: "Today 02:30", inheriting: .unspecified)
     XCTAssertNil(spring.parse("23:50", inheriting: gap))
@@ -239,13 +240,48 @@ final class MessageTimestampTests: XCTestCase {
     XCTAssertNil(MessageTimestamps.discordID("chat-messages-123-456-\(id)", inChannel: "123-456"))
   }
 
+  func testShortClocksAgreeWithDatedLabelsForEveryMinute() throws {
+    let calendar = try calendar()
+    let start = try date(2026, 12, 28, in: calendar)
+    let parser = MessageTimestamps(now: start.addingTimeInterval(86_399), calendar: calendar)
+    for i in 0..<1440 {
+      let hour = i / 60
+      let minute = String(format: "%02d", i % 60)
+      let suffix = hour < 12 ? "aM" : "Pm"
+      let twelve = hour % 12 == 0 ? 12 : hour % 12
+      let reference = try XCTUnwrap(parser.clockLabel("Today \(hour):\(minute)"))
+      for label in ["\(hour):\(minute)", "\(twelve):\(minute)\(suffix)", "\(twelve):\(minute) \(suffix)"] {
+        let parts = try XCTUnwrap(parser.clockLabel(label), label)
+        XCTAssertNil(parts.day, label)
+        XCTAssertEqual(parts.hour, reference.hour, label)
+        XCTAssertEqual(parts.minute, reference.minute, label)
+      }
+    }
+  }
+
+  func testBubbleSeparatorsPreserveSenderAndUnmodifiedUnicodeBody() throws {
+    let parser = MessageTimestamps(now: Date(timeIntervalSince1970: 1_800_000_000))
+    for (name, author) in [("Lee,Sam", "lee,sam"), ("Éloïse", "éloïse"), ("李", "李")] {
+      for text in ["👨‍👩‍👧, a,b", "yes, e\u{301}!", "🇬🇧, 🇨🇦, 🇫🇷", ", start, then,,"] {
+        let bubble = try XCTUnwrap(parser.bubble("\(name), \(text), 1:02 PM"))
+        XCTAssertEqual(bubble.author, .participant(author))
+        XCTAssertEqual(Array(bubble.text.utf8), Array(text.utf8))
+        XCTAssertEqual(bubble.clock.hour, 13)
+      }
+    }
+    XCTAssertNil(parser.bubble("You,body,09:01"))
+    XCTAssertNil(parser.bubble("Name, 09:01"))
+  }
+
   func testBubblePreservesBodyCommasAndNormalizesClockWhitespace() throws {
     let calendar = try calendar()
     let parser = MessageTimestamps(now: try date(2026, 12, 28, 13, in: calendar), calendar: calendar)
     let bubble = try XCTUnwrap(parser.bubble("Your iMessage, yes, after lunch, 12:30\u{202f}PM"))
     XCTAssertEqual(bubble.text, "yes, after lunch")
     XCTAssertEqual(bubble.author, .me)
-    XCTAssertEqual(bubble.clock, "12:30 PM")
-    XCTAssertEqual(parser.parse(bubble.clock), try date(2026, 12, 28, 12, 30, in: calendar))
+    XCTAssertEqual(bubble.clock.hour, 12)
+    XCTAssertEqual(bubble.clock.minute, 30)
+    XCTAssertEqual(parser.messages(from: [(bubble, .unspecified, true)]).first?.sentAt,
+                   try date(2026, 12, 28, 12, 30, in: calendar))
   }
 }

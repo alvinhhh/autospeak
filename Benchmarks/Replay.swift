@@ -110,6 +110,56 @@ private struct Counts {
 }
 
 @main private struct Benchmark {
+    // Replay the sender and clock labels that Messages exposes, including
+    // bursts in one minute and attachments with no accessible text.
+    private static func measureMessageTimes(soak: Bool) throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let start = calendar.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 8))!
+        let count = 511, passes = soak ? 40 : 8
+        var descriptions: [String] = []
+        var expected: [ChatMessage] = []
+        for i in 0..<count {
+            let sent = i.isMultiple(of: 3)
+            let author = sent ? "Your iMessage" : "Robin"
+            let text = i.isMultiple(of: 21) ? "" : "Let's meet at the station, gate \(i)"
+            let minute = i / 2
+            let clock = String(format: "%02d:%02d", 8 + minute / 60, minute % 60)
+            descriptions.append([author, text, clock].filter { !$0.isEmpty }.joined(separator: ", "))
+            expected.append(ChatMessage(text, author: sent ? .me : .participant("robin"),
+                                        sentAt: start.addingTimeInterval(Double(minute * 60)), visible: i >= count - 10))
+        }
+        func read() throws -> [ChatMessage] {
+            let parser = MessageTimestamps(now: start.addingTimeInterval(6 * 3600), calendar: calendar)
+            let day = parser.messageDay(after: "Today", inheriting: .unspecified)
+            var rows: [MessageTimestamps.Row] = []
+            rows.reserveCapacity(count)
+            for (i, description) in descriptions.enumerated() {
+                guard let bubble = parser.bubble(description) else {
+                    throw NSError(domain: "Messages dropped row \(i)", code: 15)
+                }
+                rows.append((bubble, day, i >= count - 10))
+            }
+            return parser.messages(from: rows)
+        }
+        guard try read() == expected else { throw NSError(domain: "Messages timestamp or sender regression", code: 15) }
+        var times: [Double] = []
+        let before = Counts()
+        for _ in 0..<passes {
+            let began = DispatchTime.now().uptimeNanoseconds
+            let messages = try read()
+            times.append(Double(DispatchTime.now().uptimeNanoseconds - began) / 1e6)
+            guard messages == expected else { throw NSError(domain: "Messages replay changed", code: 15) }
+        }
+        let cpu = Counts().cpu - before.cpu
+        times.sort()
+        let stats: [String: Any] = [
+            "scenario": "history/messages/clocks", "n": passes, "rows": count, "cpuMS": cpu,
+            "ms50": (times[passes / 2 - 1] + times[passes / 2]) / 2, "ms95": times[(passes * 95 - 1) / 100]
+        ]
+        print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+    }
+
     @MainActor private static func measureHistory(check: Bool, soak: Bool, multilingual: Bool) async throws {
         let rowBytes = multilingual ? 1_536 : 8_192, edits = 6
         let codes = (0..<512).map { String(610_000 + $0) }
@@ -467,6 +517,7 @@ private struct Counts {
         }
         if args.contains("--history") {
             guard !focused else { throw NSError(domain: "--focused is for the default replay", code: 10) }
+            try measureMessageTimes(soak: soak)
             try await measureHistory(check: check, soak: soak, multilingual: false)
             try await measureHistory(check: check, soak: soak, multilingual: true)
             return

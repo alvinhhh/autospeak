@@ -119,7 +119,7 @@ final class MessagesHistoryRegressionTests: XCTestCase {
   func testClockValidationDoesNotRequireADateOrAcceptBodyText() throws {
     let dates = try timestamps("2026-11-01T10:15:00Z", zone: "America/Los_Angeles")
     for clock in ["01:30", "1:30 AM", "Yesterday 01:30", "Today 01:30"] {
-      XCTAssertTrue(dates.isTimestampLabel(clock), clock)
+      XCTAssertNotNil(dates.clockLabel(clock), clock)
       let bubble = try XCTUnwrap(dates.bubble("You, \(clock)"))
       XCTAssertEqual(bubble.author, .me)
       XCTAssertEqual(bubble.text, "")
@@ -127,7 +127,7 @@ final class MessagesHistoryRegressionTests: XCTestCase {
     for clock in ["99:99", "24:00", "00:30 AM", "13:30 PM", "1:60 AM", "123:45",
                   "see you at 18:13", "a reminder 01:30", "18:13 trailing", "not a clock",
                   "2026-02-30 01:30", "03/04/26 01:30"] {
-      XCTAssertFalse(dates.isTimestampLabel(clock), clock)
+      XCTAssertNil(dates.clockLabel(clock), clock)
       XCTAssertNil(dates.bubble("You, \(clock)"), clock)
       XCTAssertNil(dates.bubble("You, , \(clock)"), clock)
       XCTAssertNil(dates.bubble("Alice, body, \(clock)"), clock)

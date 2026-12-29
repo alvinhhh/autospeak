@@ -37,7 +37,7 @@ The idle check needs one running copy of Autospeak. Leave an unrelated app in fr
 - The default replay opens an invitation, polls the same chat, types a matching prefix, clears a draft, changes direction and verifies Tab insertion. It exercises 8, 24 and 512 rows plus a 56-row page with a successful revision check.
 - `--editor` rebuilds the focused field for every check of an unchanged 56-row conversation in Discord, Messages and Instagram. Each of 2,000 passes per editor (20,000 with `--soak`) must check the live field twice and the page revision once, keep the same Tab choice, and avoid extra message reads, captures, provider traffic and UI notifications. It verifies one final insertion. `cpuUSPerCheck` is process CPU time in microseconds per pass. The fixture measures the coordinator and privacy checks with simulated Accessibility responses. It excludes actual cross-process calls.
 - `--burst` types a 55-character draft before the first suggestion. The check requires one initial page read and zero requests during continuous typing.
-- `--history` replays two 512-message chats. The first uses mostly 8 KiB ASCII messages with tabs, repeated spaces and trailing controls. The second uses 1.5 KiB messages mixing English, Spanish, Chinese, Japanese and emoji. Each chat receives six edits to the latest message without changing its ID. The second also receives six new messages as older ones leave the page.
+- `--history` checks the Messages timestamp parser, then replays two 512-message chats. The first uses mostly 8 KiB ASCII messages with tabs, repeated spaces and trailing controls. The second uses 1.5 KiB messages mixing English, Spanish, Chinese, Japanese and emoji. Each chat receives six edits to the latest message without changing its ID. The second also receives six new messages as older ones leave the page.
   The mock backend records each prompt in memory. After timing each phase, the replay checks that the 500-character context contains the current target and excludes sender names, the user's posts and private values, including a login code separated from its label. Unchanged reads must keep the reply without another request or image capture. Stale Tab tokens must fail and insertion must make no model requests. Each phase reports total CPU time, iteration count, physical footprint and latency. Divide `cpuMS` by `n` to compare CPU time per action. `--soak` raises unchanged reads from 20 to 1,000 per phase. This workload rejects `--codex` and runs in its own process under `--check`.
 - `--mixed` exercises 30 questions, replies and draft changes in a growing chat. `--novel` checks that an open question still reaches the backend. After generation, an unchanged verified page needs no second history read. The other fixtures require a fresh read. The mix is fixed for regression testing. It does not estimate how often an individual will get a local suggestion.
 - `--render` draws flat, translucent and typing variants and reports SHA-256 pixel digests. Compare on the same Mac, display scale, fonts and OS.
@@ -68,6 +68,12 @@ The `local/quality/draft` rows measure nine continuations. In each app, the writ
 For the switching tests, `cpuMS` covers the coordinator process and `workerCPUms` covers the helper over the measured visits. `totalCPUms` sums both. GPU time is separate.
 
 For a separate Codex check, `./scripts/benchmark.sh --codex` uses the signed-in Codex default on fictional text and ends with a forced refresh. `--codex --novel` tests one unfamiliar question. These commands consume account usage. They exclude the app's automatic delay, Accessibility calls and screen capture. The deployed app uses the model selected in Settings.
+
+## Reading Messages timestamps
+
+`history/messages/clocks` parses a day separator and 511 fictional Messages rows, including sent attachments, commas in the text and multiple messages in the same minute. Each pass checks text, author, visibility and time against the original fixture. The timer excludes fetching the rows from Accessibility, reading pixels and generating a reply.
+
+On an Apple M2 running macOS 27.0, the previous parser (`b7a5e61`, with its row loop extracted for replay) used 17.4–21.6 ms of CPU per page. Parsing each clock once and reusing the start of an ordinary day took 0.79–0.96 ms per page. These ranges cover four runs per build in alternating pairs, with 40 passes per run (`--history --soak --check`). Divide `cpuMS` by `n` for CPU per page. The fixture uses an ordinary day. Separate tests cover skipped and repeated times, which still use calendar lookups.
 
 ## Editing long conversations
 
@@ -149,7 +155,7 @@ To compare versions, build each release with `-Xswiftc -Osize` and link the same
 
 ## Replaying 0.2.0
 
-Run this block in Bash from the current checkout. It builds an archive of the original engine in a temporary directory and uses the current replay file. Keep the release flags from each app version. The older engine predates the new regression checks, so use the ordinary measurements for this comparison.
+Run this block in Bash from the current checkout. It builds the original engine in a temporary directory with the replay used for the 0.3.0 comparison. The older engine predates the new regression checks.
 
 ~~~bash
 (
@@ -157,10 +163,11 @@ Run this block in Bash from the current checkout. It builds an archive of the or
   baseline="$(mktemp -d)"
   trap 'rm -rf "$baseline"' EXIT
   git archive fb70291 Package.swift Sources Tests | tar -x -C "$baseline"
+  git show cdfaeaa:Benchmarks/Replay.swift > "$baseline/Replay.swift"
   swift build --package-path "$baseline" --jobs 3 -c release --target AutospeakCore >&2
   bin=$(swift build --package-path "$baseline" -c release --show-bin-path)
   swiftc -O -parse-as-library -I "$bin/Modules" "$bin"/AutospeakCore.build/*.swift.o \
-    Benchmarks/Replay.swift -o "$baseline/replay"
+    "$baseline/Replay.swift" -o "$baseline/replay"
   for mode in --burst --mixed --render --novel; do "$baseline/replay" "$mode"; done
   "$baseline/replay"
 )

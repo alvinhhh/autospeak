@@ -558,7 +558,8 @@ final class ConversationReaderTests: XCTestCase {
     let outgoing = try XCTUnwrap(dates.bubble("Your iMessage, yeah, let's go, 18:13"))
     XCTAssertEqual(outgoing.author, .me)
     XCTAssertEqual(outgoing.text, "yeah, let's go")
-    XCTAssertEqual(outgoing.clock, "18:13")
+    XCTAssertEqual(outgoing.clock.hour, 18)
+    XCTAssertEqual(outgoing.clock.minute, 13)
     let incoming = try XCTUnwrap(dates.bubble("Friend, are you around?, 3:10 PM"))
     XCTAssertEqual(incoming.author, .participant("friend"))
     XCTAssertEqual(incoming.text, "are you around?")
@@ -573,7 +574,7 @@ final class ConversationReaderTests: XCTestCase {
       let sent = try XCTUnwrap(dates.bubble(row))
       XCTAssertEqual(sent.author, .me)
       XCTAssertEqual(sent.text, "")
-      XCTAssertNotNil(dates.parse(sent.clock))
+      XCTAssertNotNil(dates.messages(from: [(sent, .unspecified, true)]).first?.sentAt)
     }
     for row in ["June, 18:13", "You, 99:99", "You, see you at 18:13", "Delivered, today"] {
       XCTAssertNil(dates.bubble(row))

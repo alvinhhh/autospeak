@@ -95,7 +95,7 @@ if [[ "$*" == "--panel" || "$*" == "--panel-serial" || "$*" == "--panel --local"
   fi
   exit 0
 fi
-swiftc -O "${core[@]}" Benchmarks/Replay.swift -o "$scratch/replay"
+swiftc -O "${core[@]}" Sources/AutospeakApp/System/MessageTimestamps.swift Benchmarks/Replay.swift -o "$scratch/replay"
 "$scratch/replay" "$@"
 if [[ " $* " == *" --check "* && " $* " != *" --mixed "* && " $* " != *" --render "* && " $* " != *" --novel "* && " $* " != *" --burst "* &&
       " $* " != *" --editor "* && " $* " != *" --history "* ]]; then
