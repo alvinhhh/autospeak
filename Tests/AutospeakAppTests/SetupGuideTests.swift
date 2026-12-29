@@ -28,11 +28,19 @@ import XCTest
     let name = "setup-test-" + UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
     defer { defaults.removePersistentDomain(forName: name) }
-    XCTAssertFalse(ConfigStore.load(defaults).corruptedSavedData)
+    let fresh = ConfigStore.load(defaults)
+    XCTAssertFalse(fresh.corruptedSavedData)
+    XCTAssertFalse(fresh.config.isEnabled)
+    XCTAssertTrue(fresh.setup.needsSetup)
+    XCTAssertFalse(fresh.setup.skipWelcome)
+    XCTAssertFalse(ConfigStore.load(defaults, simulated: true).setup.needsSetup)
+    defaults.set(true, forKey: SetupLaunch.startedKey)
+    XCTAssertTrue(ConfigStore.load(defaults).setup.skipWelcome)
     for invalid in ["not a profile", Data([0, 1]), 123] as [Any] {
       defaults.set(invalid, forKey: ConfigStore.key)
       let loaded = ConfigStore.load(defaults)
       XCTAssertTrue(loaded.corruptedSavedData)
+      XCTAssertTrue(loaded.setup.needsSetup)
       XCTAssertFalse(loaded.config.isEnabled)
       XCTAssertFalse(loaded.config.attachScreenshotForDetails)
     }
@@ -40,7 +48,21 @@ import XCTest
     profile.temporaryLocalReplies = true
     profile.inlineSpeed = .fast
     defaults.set(try JSONEncoder().encode(profile), forKey: ConfigStore.key)
-    XCTAssertEqual(ConfigStore.load(defaults).config, profile)
+    let returning = ConfigStore.load(defaults)
+    XCTAssertEqual(returning.config, profile)
+    XCTAssertFalse(returning.setup.needsSetup)
+    XCTAssertFalse(returning.setup.skipWelcome)
+  }
+
+  func testPermissionRepairHasADistinctWindowTitle() {
+    _ = NSApplication.shared
+    let denied = SystemAccess(accessibility: false, recording: false)
+    for purpose in [SetupGuide.Purpose.firstRun, .edit, .repair] {
+      let guide = SetupGuide(config: .init(), session: makeSession(denied), purpose: purpose, appURL: nil)
+      let window = SetupWindow.make(guide)
+      defer { window.close() }
+      XCTAssertEqual(window.title, purpose == .repair ? "Restore Autospeak Access" : "Set Up Autospeak")
+    }
   }
 
   func testWindowReturnAdvancesOneStepAtATimeAndNeverAutoEnables() async throws {

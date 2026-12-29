@@ -116,9 +116,8 @@ import XCTest
     defaults.set(bytes, forKey: ConfigStore.key)
     let saved = ConfigStore.load(defaults)
     XCTAssertFalse(saved.corruptedSavedData)
-    let launch = SetupLaunch(saved: defaults.object(forKey: ConfigStore.key) != nil,
-                             corrupted: saved.corruptedSavedData, started: false, simulated: false)
-    XCTAssertFalse(launch.needsSetup)
+    XCTAssertFalse(saved.setup.needsSetup)
+    XCTAssertFalse(saved.setup.skipWelcome)
     XCTAssertEqual(saved.config.provider, .claude)
     XCTAssertEqual(saved.config.providerModel, "sonnet")
     XCTAssertFalse(saved.config.conversation.prepareRecentReplies)

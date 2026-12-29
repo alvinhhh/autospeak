@@ -5,12 +5,23 @@ import SwiftUI
 enum ConfigStore {
   static let key = "AutospeakConfig"
 
-  static func load(_ defaults: UserDefaults = .standard) -> (config: AutospeakConfig, corruptedSavedData: Bool) {
-    guard let value = defaults.object(forKey: key) else { return (AutospeakConfig(), false) }
-    if let data = value as? Data, let decoded = try? JSONDecoder().decode(AutospeakConfig.self, from: data) {
-      return (decoded, false)
-    }
-    return (AutospeakConfig(isEnabled: false, attachScreenshotForDetails: false), true)
+  struct Startup {
+    let config: AutospeakConfig
+    let setup: SetupLaunch
+    let corruptedSavedData: Bool
+  }
+
+  static func load(_ defaults: UserDefaults = .standard, simulated: Bool = false) -> Startup {
+    // Use one read for the profile and the decision to start first-run setup.
+    let value = defaults.object(forKey: key)
+    let saved = (value as? Data).flatMap { try? JSONDecoder().decode(AutospeakConfig.self, from: $0) }
+    let corrupted = value != nil && saved == nil
+    let setup = SetupLaunch(saved: value != nil, corrupted: corrupted,
+                            started: defaults.bool(forKey: SetupLaunch.startedKey), simulated: simulated)
+    var config = saved ?? AutospeakConfig()
+    if corrupted { config.attachScreenshotForDetails = false }
+    if corrupted || setup.needsSetup { config.isEnabled = false }
+    return Startup(config: config, setup: setup, corruptedSavedData: corrupted)
   }
 
   static func save(_ config: AutospeakConfig) {
@@ -239,13 +250,8 @@ struct MenuTickSchedule {
 
   init(mock: MockSuggestionBackend? = nil, requestPermissionsOnLaunch: Bool = false) {
     Task.detached(priority: .utility) { CodexBackend.reapStaleTempDirectories() }
-    var loaded = ConfigStore.load()
-    let launch = SetupLaunch(saved: UserDefaults.standard.object(forKey: ConfigStore.key) != nil,
-                             corrupted: loaded.corruptedSavedData,
-                             started: UserDefaults.standard.bool(forKey: SetupLaunch.startedKey),
-                             simulated: mock != nil)
-    needsSetup = launch.needsSetup
-    if needsSetup { loaded.config.isEnabled = false }
+    let loaded = ConfigStore.load(simulated: mock != nil)
+    needsSetup = loaded.setup.needsSetup
     corruptedConfigOnLaunch = loaded.corruptedSavedData
 
     var activeConfigBox = loaded.config
@@ -429,7 +435,7 @@ struct MenuTickSchedule {
       }
     }
     if needsSetup {
-      presentGuide(.firstRun, skipWelcome: launch.skipWelcome)
+      presentGuide(.firstRun, skipWelcome: loaded.setup.skipWelcome)
     } else if permissionState?.ready == false {
       if mock == nil { presentGuide(.repair) } else { presentSettings(.setup) }
     }

@@ -5,6 +5,11 @@ import AutospeakCore
 @main struct FirstLaunch {
   static let bundleID = "com.alvin.autospeak"
   enum Phase: String { case installer, installed, seed, previous, update, replaced }
+  enum Screen: String {
+    case installer = "Install Autospeak"
+    case setup = "Set Up Autospeak"
+    case repair = "Restore Autospeak Access"
+  }
 
   // Use the bytes written by the previous release, even if the current
   // encoder or its defaults change. The workflow runs from the project root.
@@ -66,7 +71,8 @@ import AutospeakCore
     }
 
     let installer = phase == .installer || phase == .update
-    let title = installer ? "Install Autospeak" : "Set Up Autospeak"
+    let screen: Screen = installer ? .installer : (phase == .replaced ? .repair : .setup)
+    let title = screen.rawValue
     let folder = installer ? temporary + "/installer" : "/Applications"
     let url = URL(fileURLWithPath: folder, isDirectory: true).appendingPathComponent("Autospeak.app")
     let workspace = NSWorkspace.shared
@@ -91,10 +97,13 @@ import AutospeakCore
         print("After \(start.duration(to: clock.now)): \(state)")
         previous = state
       }
-      if windows.contains(where: { $0.matches(title) }) {
+      if screen == .repair && windows.contains(where: { $0.visible && $0.title == Screen.setup.rawValue }) {
+        throw Failure("The upgraded app opened first-run setup for a saved profile")
+      }
+      if windows.contains(where: { $0.matches(screen) }) {
         try await Task.sleep(for: .seconds(1))
         guard !app.isTerminated, app.activationPolicy == (installer ? .regular : .accessory),
-              appWindows(pid: app.processIdentifier).contains(where: { $0.matches(title) }) else {
+              appWindows(pid: app.processIdentifier).contains(where: { $0.matches(screen) }) else {
           throw Failure("Expected a stable window with the correct activation policy")
         }
         try verifyProfile(phase)
@@ -118,13 +127,15 @@ import AutospeakCore
 
     var description: String {
       var label = "redacted"
-      if let title, !title.isEmpty { label = ["Set Up Autospeak", "Install Autospeak"].contains(title) ? title : "other" }
+      if let title, !title.isEmpty { label = Screen(rawValue: title)?.rawValue ?? "other" }
       return "\(width)x\(height) visible=\(visible) title=\(label)"
     }
-    func matches(_ expectedTitle: String) -> Bool {
+    func matches(_ expected: Screen) -> Bool {
       guard visible else { return false }
-      // Window titles may be redacted without Screen Recording access.
-      if let title, !title.isEmpty { return title == expectedTitle }
+      if let title, !title.isEmpty { return title == expected.rawValue }
+      // First-run setup and permission repair have identical dimensions.
+      // A redacted window cannot establish that the saved profile was recognized.
+      guard expected != .repair else { return false }
       return (462...580).contains(width) && (460...630).contains(height)
     }
   }

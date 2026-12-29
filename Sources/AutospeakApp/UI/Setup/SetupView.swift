@@ -289,7 +289,7 @@ private struct SetupExampleFocus: NSViewRepresentable {
                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                              backing: .buffered, defer: false)
     window.guide = guide
-    window.title = "Set Up Autospeak"
+    window.title = guide.purpose == .repair ? "Restore Autospeak Access" : "Set Up Autospeak"
     window.styleForSetup(SetupView(guide: guide))
     window.contentView?.layoutSubtreeIfNeeded()
     return window
