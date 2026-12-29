@@ -24,6 +24,9 @@ public struct PrivacyGuard: Sendable {
         var hasInvisible = false
 
         static func invisible(_ scalar: Unicode.Scalar) -> Bool {
+            if scalar.isASCII {
+                return scalar.value == 127 || (scalar.value < 32 && !(9...13).contains(scalar.value))
+            }
             let properties = scalar.properties
             return properties.isDefaultIgnorableCodePoint || properties.generalCategory == .format
                 || (properties.generalCategory == .control && !properties.isWhitespace)
@@ -98,10 +101,39 @@ public struct PrivacyGuard: Sendable {
 
     private static let secretLabel = #"(?:password|passwd|pwd|passcode|pin|secret|api[_ -]?key|access[_ -]?token|private[_ -]?key)"#
     private static let separator = #"(?:[=-]>|[:：=#→]|\p{Pd}(?=\s))"#
-    private static let secretValue = #"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|\S+)"#
+    // In a chain such as pwd=pwd=... the unquoted values share one
+    // endpoint. Capture their starts without rescanning the entire suffix.
+    private static let secretValue = #"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|(\S))"#
+    private static let unquotedValue = try! NSRegularExpression(pattern: #"\S+"#)
     private static let codeLabel = #"(?:verification|security|login|one[\h\p{Pd}]?time|2fa|otp|passcode|auth|pin)(?:\s+(?:code|password|passcode))?"#
     private static let codeDigits = #"\d(?:\h*+(?:[.\p{Pd}]\h*+)?\d){3,7}\b"#
     private static let isolatedCode = try! NSRegularExpression(pattern: #"\A\#(codeDigits)[!?]?\z"#)
+
+    // Keep only the kind of label when its original row must be discarded.
+    // These stand-ins go to the next privacy scan, never to a reply provider.
+    enum TrailingLabel: String {
+        case assignment = "password:"
+        case code = "login code:"
+        case authorization = "Authorization:"
+        case bearer = "Bearer"
+    }
+    private static let assignmentLead = #"\#(secretLabel)[\"']?\s*(?:is\b(?:\s*\#(separator))?|\#(separator))\s*"#
+    private static let codeLead = #"\#(codeLabel)(?:\s+is)?[\s:：#=→>\p{Pd}]*"#
+    private static let trailingLabelPattern = try! NSRegularExpression(
+        pattern: #"(?i)\b(?:(\#(assignmentLead))|(\#(codeLead))|(authorization\s*[:=]\s*(?:(?:basic|bearer|digest|token|api[- ]?key)\s+)?)|(bearer\s+))\z"#)
+
+    static func trailingLabel(in text: String) -> TrailingLabel? {
+        guard let last = text.utf8.last, !(48...57).contains(last) else { return nil }
+        let value = text.unicodeScalars.contains(where: Features.invisible)
+            ? String(text.unicodeScalars.filter { !Features.invisible($0) }) : text
+        let probe = value + "\n"
+        guard let match = trailingLabelPattern.firstMatch(in: probe, range: NSRange(location: 0, length: probe.utf16.count))
+        else { return nil }
+        if match.range(at: 1).location != NSNotFound { return .assignment }
+        if match.range(at: 2).location != NSNotFound { return .code }
+        if match.range(at: 3).location != NSNotFound { return .authorization }
+        return .bearer
+    }
 
     /// At a clipped page edge the code's label may be offscreen. Match only
     /// an entire numeric bubble, without fetching the previous message.
@@ -122,10 +154,10 @@ public struct PrivacyGuard: Sendable {
         // API keys & cloud credentials (OpenAI, GitHub, AWS, Slack, Google)
         Rule(#"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]+|AKIA[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})\b"#, requires: .key),
         // Capture inside a lookahead so a value that starts another label cannot hide it.
-        Rule(#"(?i)\b\#(secretLabel)[\"']?\s*(?:is\b(?:\s*\#(separator))?|\#(separator))\s*(?=(\#(secretValue)))"#,
+        Rule(#"(?i)\b\#(assignmentLead)(?=(\#(secretValue)))"#,
              requires: .assignment, valueInLookahead: true),
         // Allow a newline before a code, but keep grouped digits on the same line.
-        Rule(#"(?i)\b\#(codeLabel)(?:\s+is)?[\s:：#=→>\p{Pd}]*\#(codeDigits)"#, requires: .digits(4)),
+        Rule(#"(?i)\b\#(codeLead)\#(codeDigits)"#, requires: .digits(4)),
         Rule(#"(?i)\b\#(codeDigits)\s+is\s+your\s+\#(codeLabel)\b"#, requires: .digits(4)),
         // US SSN
         Rule(#"\b\d{3}-\d{2}-\d{4}\b"#, requires: .digits(9)),
@@ -312,10 +344,11 @@ public struct PrivacyGuard: Sendable {
     /// Returns sorted, disjoint UTF-16 ranges in the original transcript for both text and image redaction.
     public func sensitiveRanges(in text: String) -> [NSRange] {
         var matches: [NSRange] = []
-        _ = scan(text) { range in
-            matches.append(range)
-            return false
-        }
+        _ = scan(text) { matches.append($0) }
+        return Self.merged(&matches)
+    }
+
+    private static func merged(_ matches: inout [NSRange]) -> [NSRange] {
         guard matches.count > 1 else { return matches }
         matches.sort { $0.location < $1.location }
         var merged: [NSRange] = []
@@ -330,7 +363,7 @@ public struct PrivacyGuard: Sendable {
     }
 
     public func containsSensitivePatterns(in text: String) -> Bool {
-        scan(text) { _ in true }
+        scan(text)
     }
 
     public func redactSensitivePatterns(in text: String) -> String {
@@ -343,48 +376,82 @@ public struct PrivacyGuard: Sendable {
         return redacted as String
     }
 
-    // The original scan preserves word boundaries that can disappear when controls
-    // are removed. The second catches labels and values split by those controls.
-    private func scan(_ text: String, stopAt: @escaping (NSRange) -> Bool) -> Bool {
-        let features = Features(text)
-        func search(_ value: String, features: Features, offsets: [Int] = []) -> Bool {
+    // All offsets are UTF-16. Map just the disjoint matches, in order,
+    // instead of keeping an offset for every character of the transcript.
+    private static func mapMatches(_ ranges: [NSRange], in text: String, emit: (NSRange) -> Void) {
+        guard !ranges.isEmpty else { return }
+        var source = 0, cleaned = 0, index = 0, start = 0
+        for scalar in text.unicodeScalars {
+            let width = scalar.utf16.count
+            if !Features.invisible(scalar) {
+                let match = ranges[index]
+                if match.location >= cleaned && match.location < cleaned + width {
+                    start = source + (match.location - cleaned)
+                }
+                if NSMaxRange(match) <= cleaned + width {
+                    let end = source + (NSMaxRange(match) - cleaned)
+                    emit(NSRange(location: start, length: end - start))
+                    index += 1
+                    if index == ranges.count { return }
+                }
+                cleaned += width
+            }
+            source += width
+        }
+    }
+
+    // Search both forms. Removing invisible scalars can join a split label
+    // but can also remove a word boundary needed by the original match.
+    private func scan(_ text: String, collect: ((NSRange) -> Void)? = nil) -> Bool {
+        var original: NSString?
+        func emit(_ range: NSRange) {
+            let source = original ?? (text as NSString)
+            original = source
+            collect?(source.rangeOfComposedCharacterSequences(for: range))
+        }
+        func search(_ value: String, features: Features, onMatch: @escaping (NSRange) -> Void) -> Bool {
             let full = NSRange(location: 0, length: value.utf16.count)
             for rule in Self.rules where rule.applies(to: features) {
-                var found = false
+                if collect == nil {
+                    if rule.regex.firstMatch(in: value, range: full) != nil { return true }
+                    continue
+                }
+                var unquotedEnd = 0
                 rule.regex.enumerateMatches(in: value, range: full) { match, _, stop in
                     guard let match, match.range.length > 0 else { return }
-                    var range = rule.valueInLookahead ? NSUnionRange(match.range, match.range(at: 1)) : match.range
-                    if !offsets.isEmpty {
-                        let start = offsets[range.location]
-                        let end = offsets[NSMaxRange(range) - 1] + 1
-                        range = NSRange(location: start, length: end - start)
+                    var range = match.range
+                    if rule.valueInLookahead {
+                        let start = match.range(at: 2).location
+                        if start == NSNotFound {
+                            range = NSUnionRange(range, match.range(at: 1))
+                        } else {
+                            if start < unquotedEnd { return }
+                            let remainder = NSRange(location: start, length: full.length - start)
+                            let word = Self.unquotedValue.rangeOfFirstMatch(in: value, options: .anchored, range: remainder)
+                            // The lookahead already matched a non-space character.
+                            unquotedEnd = word.location == NSNotFound ? full.length : NSMaxRange(word)
+                            range.length = unquotedEnd - range.location
+                        }
                     }
-                    if stopAt((text as NSString).rangeOfComposedCharacterSequences(for: range)) {
-                        found = true
-                        stop.pointee = true
-                    }
+                    // A nested label can extend coverage only if the value stops before EOF.
+                    if NSMaxRange(range) == full.length { stop.pointee = true }
+                    onMatch(range)
                 }
-                if found { return true }
             }
             return false
         }
-        if search(text, features: features) { return true }
+        let features = Features(text)
+        if search(text, features: features, onMatch: emit) { return true }
         guard features.hasInvisible else { return false }
 
-        // Strip only in the search copy. Each retained UTF-16 unit points back to
-        // its source, so controls inside a match are covered and nearby emoji stay intact.
         var cleaned = ""
-        var offsets: [Int] = []
-        offsets.reserveCapacity(text.utf16.count)
-        var offset = 0
-        for scalar in text.unicodeScalars {
-            let next = offset + scalar.utf16.count
-            if !Features.invisible(scalar) {
-                cleaned.unicodeScalars.append(scalar)
-                offsets.append(contentsOf: offset..<next)
-            }
-            offset = next
+        cleaned.reserveCapacity(text.utf8.count)
+        for scalar in text.unicodeScalars where !Features.invisible(scalar) {
+            cleaned.unicodeScalars.append(scalar)
         }
-        return search(cleaned, features: Features(cleaned), offsets: offsets)
+        var matches: [NSRange] = []
+        if search(cleaned, features: Features(cleaned), onMatch: { matches.append($0) }) { return true }
+        Self.mapMatches(Self.merged(&matches), in: text, emit: emit)
+        return false
     }
 }

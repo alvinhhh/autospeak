@@ -156,10 +156,6 @@ struct ConversationHistory {
             self.range = range
             digest = SHA256.hash(data: Data((text as NSString).substring(with: range).utf8))
         }
-
-        func matches(_ text: String, length: Int) -> Bool {
-            NSMaxRange(range) <= length && self == SplitMask(range, in: text)
-        }
     }
 
     private enum AlignmentKey: Hashable {
@@ -175,9 +171,11 @@ struct ConversationHistory {
         let author: ChatMessage.Author
         let sentAt: Date?
         let media: ChatMessage.Media?
-        let masks: Set<SplitMask>
+        let wasEmpty: Bool
+        var masks: Set<SplitMask> = []
         var firstSeen: Date
         var exceedsStyleBudget = false
+        var hiddenLabel: PrivacyGuard.TrailingLabel?
 
         var alignmentKey: AlignmentKey {
             hasStableID ? .stable(key) : .anonymous(key, media)
@@ -194,6 +192,16 @@ struct ConversationHistory {
         func continuesObservation(of previous: Row) -> Bool {
             !hasStableID || author == previous.author ||
                 (media == previous.media && bodyDigest == previous.bodyDigest)
+        }
+
+        mutating func redact(_ indices: IndexSet) {
+            guard !text.isEmpty, !indices.isEmpty else { return }
+            if hasStableID, concealedBody == nil { concealedBody = bodyDigest }
+            let part = NSMutableString(string: text)
+            for interval in indices.rangeView.reversed() {
+                part.replaceCharacters(in: NSRange(interval), with: "[REDACTED]")
+            }
+            text = part as String
         }
 
         // Only dated rows strictly before the next overlap can be carried
@@ -217,6 +225,9 @@ struct ConversationHistory {
                 text = String(text[tail...])
             } else {
                 exceedsStyleBudget = canCarry && author == .me
+                if exceedsStyleBudget, hiddenLabel == nil {
+                    hiddenLabel = PrivacyGuard.trailingLabel(in: text)
+                }
                 text = ""
             }
         }
@@ -224,6 +235,62 @@ struct ConversationHistory {
 
     static let rowLimit = 512
     private var rows: [Row] = []
+    // The host can unload both halves of a split match, then restore just
+    // its value. Retain bounded fingerprints for this conversation only.
+    private struct RememberedMask {
+        let id: String?
+        let mask: SplitMask
+        let label: PrivacyGuard.TrailingLabel?
+        let wholeRow: Bool
+    }
+
+    // A host without row IDs may have hundreds of values at the same
+    // position. Hash each candidate substring once per distinct range.
+    private struct MaskIndex {
+        private var byID: [String?: [NSRange: Set<SHA256.Digest>]] = [:]
+        private var namedWhole: [Int: Set<SHA256.Digest>] = [:]
+        private var anonymousWhole: [Int: Set<SHA256.Digest>] = [:]
+
+        init(_ recent: [RememberedMask], rows: [Row]) {
+            for entry in recent {
+                let mask = entry.mask
+                byID[entry.id, default: [:]][mask.range, default: []].insert(mask.digest)
+                if entry.wholeRow {
+                    if entry.id == nil { anonymousWhole[mask.range.length, default: []].insert(mask.digest) }
+                    else { namedWhole[mask.range.length, default: []].insert(mask.digest) }
+                }
+            }
+            for row in rows where !row.masks.isEmpty {
+                let id = row.hasStableID ? row.key : nil
+                for mask in row.masks {
+                    byID[id, default: [:]][mask.range, default: []].insert(mask.digest)
+                }
+            }
+        }
+
+        func contains(_ mask: SplitMask, id: String?) -> Bool {
+            byID[id]?[mask.range]?.contains(mask.digest) == true
+        }
+
+        func matches(_ text: String, length: Int, id: String?) -> Set<SplitMask> {
+            var found: Set<SplitMask> = []
+            if let candidates = byID[id] {
+                for (range, digests) in candidates where NSMaxRange(range) <= length {
+                    let mask = SplitMask(range, in: text)
+                    if digests.contains(mask.digest) { found.insert(mask) }
+                }
+            }
+            // IDs can appear or disappear on refresh. Across that change
+            // require an exact whole-row match, never a substring.
+            if let whole = (id == nil ? namedWhole : anonymousWhole)[length] {
+                let mask = SplitMask(NSRange(location: 0, length: length), in: text)
+                if whole.contains(mask.digest) { found.insert(mask) }
+            }
+            return found
+        }
+    }
+
+    private var recentMasks: [RememberedMask] = []
     var retainedRowTextBytes: Int { rows.reduce(0) { $0 + $1.text.utf8.count } }
     private var identity: String?
     private var lastScreenText: (hash: String, firstSeen: Date)?
@@ -425,60 +492,14 @@ struct ConversationHistory {
         // Find cross-row matches before filtering the page or adding speaker prefixes.
         let scanRows = page.messages.suffix(Self.rowLimit + 1)
         let texts = scanRows.map { PromptSanitizer.sanitizeSingleLinePreserveEmoji($0.text) }
-        let clipped = onlyVisible || page.reachedReadLimit || page.messages.count > Self.rowLimit
-        let sensitive = previouslyChecked?.digest == digest
-            ? [] : privacy.sensitiveRanges(in: texts.joined(separator: "\n"))
-        var remaining = sensitive[...]
-        var priorMasks: [String?: Set<SplitMask>] = [:]
-        for row in rows where !row.masks.isEmpty {
-            priorMasks[row.hasStableID ? row.key : nil, default: []].formUnion(row.masks)
-        }
-        var offset = texts.count > pageRows.count ? texts[0].utf16.count + 1 : 0
         var incoming: [Row] = []
         incoming.reserveCapacity(pageRows.count)
         for (message, text) in zip(pageRows, texts.suffix(pageRows.count)) {
-            let range = NSRange(location: offset, length: text.utf16.count)
-            offset += range.length + 1
-            // Ranges are sorted and disjoint. A spanning match remains at
-            // the front until its last bubble has been processed.
-            while let match = remaining.first, NSMaxRange(match) <= range.location { remaining.removeFirst() }
-            var indices = IndexSet()
-            var masks: Set<SplitMask> = []
-            if clipped, range.location == 0, PrivacyGuard.isIsolatedCode(text) {
-                indices.insert(integersIn: 0..<range.length)
-                masks.insert(SplitMask(NSRange(location: 0, length: range.length), in: text))
-            }
-            for match in remaining {
-                if match.location >= NSMaxRange(range) { break }
-                let portion = NSIntersectionRange(range, match)
-                guard portion.length > 0 else { continue }
-                let local = NSRange(location: portion.location - range.location, length: portion.length)
-                indices.insert(integersIn: local.location..<NSMaxRange(local))
-                if portion != match { masks.insert(SplitMask(local, in: text)) }
-            }
-            if let prior = priorMasks[message.id] {
-                for mask in prior where mask.matches(text, length: range.length) {
-                    indices.insert(integersIn: mask.range.location..<NSMaxRange(mask.range))
-                    masks.insert(mask)
-                }
-            }
             // Align the complete page, including rows omitted from the
             // transcript. An edited, removed or reattributed bubble is still
             // an observation at this position and replaces its former text.
             let include = !text.isEmpty && withinWindow(message) && (message.author.isIncoming ||
                 (message.author == .me && message.media == nil && settings.matchMyStyle))
-            let redacted: String
-            if !include {
-                redacted = ""
-            } else if !indices.isEmpty {
-                let part = NSMutableString(string: text)
-                for interval in indices.rangeView.reversed() {
-                    part.replaceCharacters(in: NSRange(interval), with: "[REDACTED]")
-                }
-                redacted = part as String
-            } else {
-                redacted = text
-            }
             let id = message.id ?? ChangeDetector.fingerprint("\(message.author)\u{0}\(message.sentAt?.timeIntervalSince1970 ?? 0)\u{0}\(text)")
             let author: ChatMessage.Author
             if !include && message.id == nil {
@@ -488,13 +509,97 @@ struct ConversationHistory {
             } else {
                 author = message.author
             }
-            let concealedBody = message.id != nil && (!include || !indices.isEmpty)
-                ? SHA256.hash(data: Data(text.utf8)) : nil
-            incoming.append(.init(key: id, hasStableID: message.id != nil, text: redacted,
-                                  concealedBody: concealedBody, author: author,
-                                  sentAt: message.sentAt, media: message.media, masks: masks, firstSeen: now))
+            let concealedBody = message.id != nil && !include ? SHA256.hash(data: Data(text.utf8)) : nil
+            incoming.append(.init(key: id, hasStableID: message.id != nil, text: include ? text : "",
+                                  concealedBody: concealedBody, author: author, sentAt: message.sentAt,
+                                  media: message.media, wasEmpty: text.isEmpty, firstSeen: now))
         }
-        let prefix = onlyVisible ? [] : reconcile(&incoming, cutoff: cutoff)
+        // Reconcile before scanning: an edit can put a new value immediately
+        // after a label that has just scrolled off the visible page.
+        var prefix = onlyVisible ? [] : reconcile(&incoming, cutoff: cutoff)
+        var scan = texts
+        var precedingRow: Int?
+        if scan.count == incoming.count {
+            if let index = prefix.lastIndex(where: { !$0.wasEmpty }) {
+                let last = prefix[index]
+                if let lead = last.hiddenLabel {
+                    scan.insert(lead.rawValue, at: 0)
+                } else if !last.text.isEmpty {
+                    // The value can also come first ("123456 is your code").
+                    scan.insert(last.text, at: 0)
+                    precedingRow = index
+                }
+            } else if !recentMasks.isEmpty,
+                      let first = incoming.first(where: { !$0.wasEmpty }), first.hasStableID,
+                      let lead = recentMasks.last(where: { $0.id == first.key && $0.label != nil })?.label {
+                scan.insert(lead.rawValue, at: 0)
+            }
+        }
+        let clipped = onlyVisible || page.reachedReadLimit || page.messages.count > Self.rowLimit
+        let sensitive = previouslyChecked?.digest == digest && prefix.isEmpty && scan.count == texts.count
+            ? [] : privacy.sensitiveRanges(in: scan.joined(separator: "\n"))
+        var remaining = sensitive[...]
+        let priorMasks = MaskIndex(recentMasks, rows: rows)
+        var offset = scan.count > pageRows.count ? scan[0].utf16.count + 1 : 0
+        if let index = precedingRow,
+           let match = sensitive.first(where: { $0.location < offset - 1 && NSMaxRange($0) > offset }) {
+            let text = scan[0]
+            let part = NSIntersectionRange(match, NSRange(location: 0, length: text.utf16.count))
+            let mask = SplitMask(part, in: text)
+            let id = prefix[index].hasStableID ? prefix[index].key : nil
+            if prefix[index].masks.insert(mask).inserted {
+                recentMasks.append(.init(id: id, mask: mask, label: nil, wholeRow: part.length == text.utf16.count))
+            }
+            prefix[index].hiddenLabel = PrivacyGuard.trailingLabel(in: text)
+            prefix[index].redact(IndexSet(integersIn: part.location..<NSMaxRange(part)))
+        }
+        for (index, text) in zip(incoming.indices, texts.suffix(pageRows.count)) {
+            let id = incoming[index].hasStableID ? incoming[index].key : nil
+            let range = NSRange(location: offset, length: text.utf16.count)
+            offset += range.length + 1
+            // Ranges are sorted and disjoint. A spanning match remains at
+            // the front until its last bubble has been processed.
+            while let match = remaining.first, NSMaxRange(match) <= range.location { remaining.removeFirst() }
+            var indices = IndexSet()
+            var masks = priorMasks.matches(text, length: range.length, id: id)
+            for mask in masks {
+                indices.insert(integersIn: mask.range.location..<NSMaxRange(mask.range))
+            }
+            if clipped, index == 0, texts.count == pageRows.count, PrivacyGuard.isIsolatedCode(text) {
+                indices.insert(integersIn: 0..<range.length)
+                masks.insert(SplitMask(NSRange(location: 0, length: range.length), in: text))
+            }
+            var label: PrivacyGuard.TrailingLabel?
+            for match in remaining {
+                if match.location >= NSMaxRange(range) { break }
+                let portion = NSIntersectionRange(range, match)
+                guard portion.length > 0 else { continue }
+                let local = NSRange(location: portion.location - range.location, length: portion.length)
+                indices.insert(integersIn: local.location..<NSMaxRange(local))
+                if portion != match {
+                    masks.insert(SplitMask(local, in: text))
+                    if match.location < range.location, id != nil {
+                        let position = index + scan.count - pageRows.count
+                        if let previous = scan[..<position].last(where: { !$0.isEmpty }) {
+                            label = PrivacyGuard.trailingLabel(in: previous)
+                        }
+                    }
+                }
+            }
+            for mask in masks where !priorMasks.contains(mask, id: id) {
+                recentMasks.append(.init(id: id, mask: mask, label: label, wholeRow: mask.range.length == range.length))
+            }
+            incoming[index].masks = masks
+            if incoming[index].text.isEmpty || !indices.isEmpty {
+                if !onlyVisible, incoming[index].sentAt != nil, index < incoming.count - 1 {
+                    incoming[index].hiddenLabel = PrivacyGuard.trailingLabel(in: text)
+                }
+                incoming[index].redact(indices)
+            }
+        }
+        if recentMasks.count > Self.rowLimit * 2 {
+            recentMasks.removeFirst(recentMasks.count - Self.rowLimit * 2)
+        }
         var limited = page.reachedReadLimit || prefix.count + incoming.count > Self.rowLimit || page.messages.count > Self.rowLimit
         if !prefix.isEmpty { incoming = Array((prefix + incoming).suffix(Self.rowLimit)) }
         let clear = sensitive.isEmpty && !incoming.contains(where: { !$0.masks.isEmpty }) &&
