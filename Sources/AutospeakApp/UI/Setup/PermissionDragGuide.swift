@@ -8,8 +8,12 @@ struct PermissionPlacement: Equatable {
   let arrow: CGRect
   let curve: DragCurve
 
+  private static func isPaneSize(_ frame: CGRect) -> Bool {
+    frame.size.width >= 510 && frame.size.height >= 310 && frame.maxX.isFinite && frame.maxY.isFinite
+  }
+
   init?(settings: CGRect, visible: CGRect) {
-    guard settings.width >= 510, settings.height >= 310, visible.height >= 300 else { return nil }
+    guard Self.isPaneSize(settings), visible.height >= 300 else { return nil }
     // The first list is for screen and audio. The second is for audio only.
     // Leave the controls at the trailing edge entirely uncovered.
     let tip = CGPoint(x: settings.maxX - min(166, settings.width * 0.24), y: settings.maxY - 184)
@@ -17,9 +21,10 @@ struct PermissionPlacement: Equatable {
     guard safe.contains(CGRect(x: tip.x - 28, y: tip.y - 28, width: 56, height: 56)) else { return nil }
     let size = Self.tileSize
     // If the window fills the display, put the source over the sidebar.
-    let left = max(safe.minX, settings.minX - size.width - 16)
-    let bottom = min(safe.maxY - size.height, max(safe.minY, tip.y - 164))
-    let source = CGRect(origin: CGPoint(x: left, y: bottom), size: size).integral
+    // Round the origin inward on scaled displays without resizing the tile.
+    let left = max(ceil(safe.minX), floor(settings.minX - size.width - 16))
+    let bottom = min(floor(safe.maxY - size.height), max(ceil(safe.minY), floor(tip.y - 164)))
+    let source = CGRect(origin: CGPoint(x: left, y: bottom), size: size)
     guard safe.contains(source), source.maxX < settings.minX + 205, tip.x > source.maxX + 78 else { return nil }
     tile = source
     let start = CGPoint(x: source.midX + 38, y: source.maxY - 49)
@@ -34,22 +39,50 @@ struct PermissionPlacement: Equatable {
   /// Window bounds are available before either permission is granted. Never
   /// capture the screen or inspect the contents of the user's permissions list.
   static func settingsFrame(in windows: [NSDictionary], pid: pid_t, primaryTop: CGFloat,
-                            permission: MacPermission, english: Bool) -> CGRect? {
+                            permission: MacPermission, localizedTitles: [String] = []) -> CGRect? {
+    var pane: CGRect?
     for row in windows {
       guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
-            row[kCGWindowLayer as String] as? Int == 0,
-            let bounds = row[kCGWindowBounds as String] as? NSDictionary,
-            let frame = CGRect(dictionaryRepresentation: bounds) else { continue }
+            let layer = row[kCGWindowLayer as String] as? Int,
+            layer == 0 || layer == NSWindow.Level.modalPanel.rawValue else { continue }
+      guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+            let frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
       // macOS can report a separate status badge (66 × 20 pt) before the pane.
       if frame.width < 160 && frame.height < 64 { continue }
-      // A sheet or a file chooser in front of Settings isn't a drop target.
-      guard frame.width >= 510, frame.height >= 310 else { return nil }
-      if english, let title = row[kCGWindowName as String] as? String, !title.isEmpty,
-         !title.localizedCaseInsensitiveContains(permission.name) { return nil }
-      return CGRect(x: frame.minX, y: primaryTop - frame.maxY, width: frame.width, height: frame.height)
+      // Even a full-size, untitled window may be a file chooser over the pane.
+      // Wait for a single unambiguous Settings window before showing the guide.
+      guard layer == 0, pane == nil, isPaneSize(frame) else { return nil }
+      // Before Screen Recording is granted macOS can omit the window name.
+      // When a title is available, check it even on a non-English Mac.
+      if let name = row[kCGWindowName as String] as? String {
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titles = [permission.name] + localizedTitles
+        if !title.isEmpty && !titles.contains(where: { title.caseInsensitiveCompare($0) == .orderedSame }) {
+          return nil
+        }
+      }
+      pane = CGRect(x: frame.minX, y: primaryTop - frame.maxY, width: frame.width, height: frame.height)
     }
-    return nil
+    return pane
   }
+
+  // Use the system's translation when present. These optional resources vary
+  // by OS release, so always keep the built-in pane names as a fallback.
+  static let paneTitles: [MacPermission: [String]] = {
+    let settings = Bundle(path: "/System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex")
+    func labels(_ keys: [String]) -> [String] {
+      keys.compactMap { key in
+        guard let label = settings?.localizedString(forKey: key, value: nil, table: nil),
+              !label.isEmpty, label != key else { return nil }
+        return label
+      }
+    }
+    return [
+      .screen: ["Screen Recording", "Screen & System Audio Recording"] +
+        labels(["SCREEN_CAPTURE_HEADER", "SCREENANDAUDIOCAPTURE", "SCREEN_CAPTURE"]),
+      .accessibility: ["Accessibility", "Device Control and Data Access"] + labels(["ACCESSIBILITY"])
+    ]
+  }()
 }
 
 struct DragTile: View {
@@ -110,7 +143,9 @@ struct DragTile: View {
     return panel
   }
 
-  func show(_ permission: MacPermission, app: URL, whileWaiting: @escaping @MainActor () -> Bool) {
+  func show(_ permission: MacPermission, app: URL,
+            schedule: (Timer) -> Void = { RunLoop.main.add($0, forMode: .common) },
+            whileWaiting: @escaping @MainActor () -> Bool) {
     dismiss()
     let limit = ContinuousClock.now + .seconds(30)
     let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] timer in
@@ -121,7 +156,7 @@ struct DragTile: View {
       }
     }
     self.timer = timer
-    RunLoop.main.add(timer, forMode: .common)
+    schedule(timer)
   }
 
   static func locateSettings(_ permission: MacPermission) -> PermissionPlacement? {
@@ -131,7 +166,7 @@ struct DragTile: View {
     guard let top = screens.first?.frame.maxY,
           let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0) as? [NSDictionary],
           let frame = PermissionPlacement.settingsFrame(in: windows, pid: active.processIdentifier,
-            primaryTop: top, permission: permission, english: Locale.preferredLanguages.first?.hasPrefix("en") == true)
+            primaryTop: top, permission: permission, localizedTitles: PermissionPlacement.paneTitles[permission] ?? [])
     else { return nil }
     return screens.lazy.compactMap { PermissionPlacement(settings: frame, visible: $0.visibleFrame) }.first
   }
@@ -139,7 +174,8 @@ struct DragTile: View {
   private func refresh(_ permission: MacPermission, app: URL) {
     guard !tracking else { return }
     guard let layout = locate(permission) else {
-      if position != nil { dismiss() }
+      // A sheet or a move between displays can temporarily obscure the target.
+      if position != nil { hidePanels() }
       return
     }
     guard position != layout else { return }
@@ -169,6 +205,10 @@ struct DragTile: View {
   func dismiss() {
     timer?.invalidate()
     timer = nil
+    hidePanels()
+  }
+
+  private func hidePanels() {
     position = nil
     tracking = false
     for p in [tile, arrow] {

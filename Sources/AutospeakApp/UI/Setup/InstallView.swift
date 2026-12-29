@@ -20,7 +20,7 @@ struct InstallView: View {
     case .update: "Update Autospeak"
     case .moveOutAndBack: "Move Autospeak out of Applications"
     case .movedElsewhere: "Autospeak has moved"
-    case .installed: guide.otherCopyOpen ? "Autospeak is already open" : "Autospeak is installed"
+    case .installed: guide.installedCopyOpen ? "Autospeak is already open" : "Autospeak is installed"
     }
   }
 
@@ -40,13 +40,18 @@ struct InstallView: View {
     case .moveBack: return "Drag Autospeak back to Applications, then open it there."
     case .movedElsewhere: return "Open Autospeak from its new folder."
     case .installed:
-      return guide.otherCopyOpen ? "Open Settings from the speech bubble in the menu bar."
+      if guide.installedCopyOpen { return "Open Settings from the speech bubble in the menu bar." }
+      return guide.otherCopyOpen ? "Quit Autospeak from the menu bar, then open it from Applications."
         : "Open Autospeak from Applications."
     }
   }
 
   private var hint: String? {
-    if guide.openFailed { return "In Finder, choose Go → Applications." }
+    if guide.openFailed { return "In Finder, choose Go → Go to Folder and enter \(path(guide.finderFolder))." }
+    if guide.folderNeedsCreation, guide.status == .install {
+      let create = "Create an Applications folder in \(path(guide.folder.deletingLastPathComponent())), then drag Autospeak into it."
+      return guide.otherCopyOpen ? "Quit Autospeak from the menu bar. " + create : create
+    }
     switch guide.status {
     case .install:
       if guide.otherCopyOpen { return "Quit Autospeak from the menu bar, then drag it to Applications." }
@@ -60,8 +65,9 @@ struct InstallView: View {
   }
 
   private var actionName: String {
-    switch guide.status {
-    case .installed: guide.otherCopyOpen ? "Done" : "Show in Applications"
+    if guide.folderNeedsCreation { return "Show in Finder" }
+    return switch guide.status {
+    case .installed: guide.installedCopyOpen ? "Done" : "Show in Applications"
     case .install where guide.copy.source == nil: "Open Applications"
     case .moveBack, .movedElsewhere: "Open Applications"
     default: "Show in Finder"
@@ -85,7 +91,7 @@ struct InstallView: View {
   private var folderDetail: String {
     switch guide.status {
     case .installed: path(guide.destination)
-    case .update(let installed): "Autospeak \(installed.label)"
+    case .update(let installed): "\(path(guide.folder)) · Autospeak \(installed.label)"
     case .nameTaken: path(guide.destination)
     default: path(guide.folder)
     }
@@ -124,7 +130,7 @@ struct InstallView: View {
   }
 
   var body: some View {
-    let done = guide.status == .installed && guide.otherCopyOpen
+    let done = guide.status == .installed && guide.installedCopyOpen
     VStack(spacing: 0) {
       GeometryReader { space in
         let compact = space.size.height < 432

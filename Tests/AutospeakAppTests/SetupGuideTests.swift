@@ -198,13 +198,84 @@ import XCTest
     XCTAssertEqual(grants, 2)
   }
 
+  func testReturningFromSettingsUsesFreshGrantsWithoutRequestingTheNextPermission() {
+    for purpose in [SetupGuide.Purpose.firstRun, .repair] {
+      for screenFirst in [true, false] {
+        let config = AutospeakConfig(isEnabled: false, enabledApps: [.discord])
+        let session = makeSession(.init(accessibility: false, recording: false))
+        var checked = SystemAccess(accessibility: !screenFirst, recording: screenFirst)
+        var requests = [MacPermission]()
+        var finished = [AutospeakConfig]()
+        func openGuide() -> SetupGuide {
+          SetupGuide(config: config, session: session, purpose: purpose, skipWelcome: true,
+            asked: [.screen], openURL: { _ in XCTFail("Already granted"); return false },
+            onRequest: { requests.append($0) }, onRecheck: { session.access = checked },
+            onFinish: { finished.append($0) })
+        }
+        let guide = openGuide()
+        guide.recheck()
+        XCTAssertEqual(guide.stage, screenFirst ? .accessibility : .screen)
+        XCTAssertEqual(guide.needsRestart, !screenFirst)
+        let resumed = openGuide()
+        XCTAssertEqual(resumed.stage, guide.stage)
+        XCTAssertFalse(resumed.needsRestart)
+        checked = ready
+        resumed.advance()
+        XCTAssertEqual(resumed.stage, purpose == .repair ? .apps : .model)
+        XCTAssertTrue(requests.isEmpty && finished.isEmpty)
+        XCTAssertFalse(resumed.original.isEnabled)
+        if purpose == .repair {
+          resumed.advance()
+          XCTAssertEqual(finished, [config])
+        }
+      }
+    }
+  }
+
+  func testSettingsLinkResultAndDragGuideStayOnTheRequestingStep() {
+    for opened in [true, false] {
+      let session = makeSession(.init(accessibility: false, recording: false))
+      let guide = SetupGuide(config: .init(isEnabled: false), session: session, purpose: .repair,
+        asked: [.screen], appURL: URL(filePath: "/test/Autospeak.app"), openURL: { url in
+          XCTAssertEqual(url, MacPermission.screen.settingsURL)
+          session.access.recording = true
+          return opened
+        }, onShowDragGuide: { _, _ in XCTFail("Screen access already granted") })
+      guide.advance()
+      XCTAssertEqual(guide.stage, .accessibility)
+      XCTAssertEqual(guide.requested, [.screen])
+      XCTAssertFalse(guide.openFailed || guide.needsRestart)
+      XCTAssertTrue(guide.canContinue)
+    }
+  }
+
+  func testGrantAtRecoveryTimeCancelsResetOrManualReopen() {
+    for reset in [true, false] {
+      let session = makeSession(.init(accessibility: false, recording: false))
+      var granted = false
+      let guide = SetupGuide(config: .init(isEnabled: false), session: session, purpose: .repair,
+        asked: [.screen], appURL: URL(filePath: "/test/Autospeak.app"),
+        relaunch: { _ in XCTFail("Unnecessary relaunch"); return false },
+        resetPermission: { _ in XCTFail("Unnecessary reset"); return false },
+        onRecheck: { session.access.recording = granted })
+      guide.recheck()
+      XCTAssertTrue(guide.canReset)
+      granted = true
+      if reset { guide.resetAndRestart(.screen) } else { guide.restart() }
+      XCTAssertEqual(guide.stage, .accessibility)
+      XCTAssertFalse(guide.recovering || guide.needsRestart || guide.canReset)
+      XCTAssertTrue(guide.canContinue)
+      XCTAssertTrue(guide.requested.isEmpty)
+    }
+  }
+
   func testReopenRunsOnceOnRequestAndRecovers() async throws {
     let app = URL(filePath: "/Users/test/Tools/Autospeak.app", directoryHint: .isDirectory)
     var opened = [URL]()
     var pending: CheckedContinuation<Bool, Never>?
     let access = SystemAccess(accessibility: true, recording: false)
     let setup = SetupGuide(config: .init(isEnabled: false), session: makeSession(access), purpose: .firstRun,
-                           skipWelcome: true, appURL: app, openURL: { _ in true }, relaunch: { url in
+                           skipWelcome: true, appURL: app, openURL: { _ in false }, relaunch: { url in
       opened.append(url)
       return await withCheckedContinuation { pending = $0 }
     })
@@ -222,8 +293,12 @@ import XCTest
     for _ in 0..<100 where setup.restarting { await Task.yield() }
     XCTAssertTrue(setup.restartFailed)
     XCTAssertFalse(setup.restarting)
+    setup.advance()
+    XCTAssertTrue(setup.openFailed)
+    XCTAssertFalse(setup.restartFailed)
+    XCTAssertTrue(setup.canContinue)
     setup.updateAccess(ready)
-    XCTAssertFalse(setup.restartFailed || setup.needsRestart)
+    XCTAssertFalse(setup.openFailed || setup.restartFailed || setup.needsRestart)
     let source = SetupGuide(config: .init(isEnabled: false), session: makeSession(access), purpose: .firstRun,
                             appURL: URL(filePath: "/tmp/debug"), relaunch: { _ in true })
     XCTAssertFalse(source.canRestart)

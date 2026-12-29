@@ -273,10 +273,27 @@ struct SetupLaunch {
       stage = restore
     } else { return }
     needsRestart = false
+    clearFailures()
+    if granted { onGranted() }
+  }
+
+  private func clearFailures() {
     restartFailed = false
     resetFailed = false
     openFailed = false
-    if granted { onGranted() }
+  }
+
+  private func refreshAccess() {
+    onRecheck()
+    // A shared settings session can already have the new permissions.
+    updateAccess(session.access)
+  }
+
+  // Leaving the step clears needsRestart. Check Again cannot set it during
+  // recovery, even if we return to the same permission before the task ends.
+  private func stillNeedsRecovery(_ permission: MacPermission) -> Bool {
+    updateAccess(session.access)
+    return !completed && needsRestart && stage.permission == permission
   }
 
   func opensSettings(for permission: MacPermission) -> Bool {
@@ -290,15 +307,16 @@ struct SetupLaunch {
   /// The confirmation belongs to one step. A grant can arrive while the alert is up.
   func resetAndRestart(_ permission: MacPermission) {
     guard !completed, !recovering, canReset, stage.permission == permission, let resetPermission else { return }
-    onRecheck()
-    guard stage.permission == permission, !permission.granted(in: session.access) else { return }
+    refreshAccess()
+    guard needsRestart, stage.permission == permission else { return }
     resetting = true
-    resetFailed = false
-    restartFailed = false
+    clearFailures()
     Task {
+      guard stillNeedsRecovery(permission) else { resetting = false; return }
       let cleared = await resetPermission(permission)
+      let current = stillNeedsRecovery(permission)
       resetting = false
-      guard !completed, stage.permission == permission else { return }
+      guard current else { return }
       guard cleared else { resetFailed = true; return }
       requested.remove(permission)
       restart()
@@ -307,20 +325,24 @@ struct SetupLaunch {
 
   /// Some grants reach only a new process. Reopen this same app on request.
   func restart() {
-    guard let relaunch, let appURL, needsRestart, !recovering, !completed else { return }
+    guard let relaunch, let appURL, let permission = stage.permission,
+          needsRestart, !recovering, !completed else { return }
+    refreshAccess()
+    guard needsRestart, stage.permission == permission else { return }
     restarting = true
-    restartFailed = false
+    clearFailures()
     Task {
+      defer { restarting = false }
+      guard stillNeedsRecovery(permission) else { return }
       let opened = await relaunch(appURL)
-      restarting = false
-      restartFailed = !opened && needsRestart
+      if stillNeedsRecovery(permission) { restartFailed = !opened }
     }
   }
 
   func recheck() {
     guard !completed, !recovering else { return }
     let last = stage
-    onRecheck()
+    refreshAccess()
     if last == stage, stage.permission != nil { needsRestart = true }
   }
 
@@ -330,9 +352,7 @@ struct SetupLaunch {
     else { stage = .welcome }
     restore = .model
     needsRestart = false
-    restartFailed = false
-    resetFailed = false
-    openFailed = false
+    clearFailures()
   }
 
   func advance() {
@@ -343,7 +363,7 @@ struct SetupLaunch {
       return
     }
     let last = stage
-    onRecheck()
+    refreshAccess()
     guard last == stage else { return }
     if stage == .apps && purpose != .repair {
       if local && session.local != .ready {
@@ -358,15 +378,22 @@ struct SetupLaunch {
     }
     guard canContinue else { return }
     if let permission = stage.permission {
+      clearFailures()
       let first = requested.insert(permission).inserted
       if first {
         // Also puts Autospeak back in the list if it was removed.
         onRequest(permission)
         if permission == .screen { session.requestRecording() } else { session.requestAccessibility() }
+        updateAccess(session.access)
       }
       guard stage.permission == permission else { return }
-      if !first || asked.contains(permission) { openFailed = !openURL(permission.settingsURL) }
-      if !openFailed, let appURL { onShowDragGuide(permission, appURL) }
+      if !first || asked.contains(permission) {
+        let opened = openURL(permission.settingsURL)
+        updateAccess(session.access)
+        guard stage.permission == permission else { return }
+        if !opened { openFailed = true; return }
+      }
+      if let appURL { onShowDragGuide(permission, appURL) }
       return
     }
     if stage == .model {

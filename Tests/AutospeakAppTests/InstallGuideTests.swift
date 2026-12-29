@@ -17,7 +17,10 @@ import XCTest
   private final class Finder {
     var installed = [String: InstalledCopy]()
     var missing = Set<String>()
+    var unwritable = Set<String>()
     var copies = Set<pid_t>()
+    var locations = [pid_t: String]()
+    var fileIDs = [String: UInt64]()
     var actions = [String]()
     var opens = true
     var quits = 0
@@ -26,7 +29,13 @@ import XCTest
   private func guide(_ copy: TemporaryCopy, _ finder: Finder) -> InstallGuide {
     InstallGuide(copy: copy, version: current, folders: [shared, personal], system: .init(
       read: { finder.installed[$0.path] ?? .missing }, exists: { !finder.missing.contains($0.path) },
-      otherCopies: { finder.copies }, reveal: { finder.actions.append("reveal " + $0.path) },
+      canInstall: { !finder.unwritable.contains($0.path) }, otherCopies: { finder.copies },
+      location: { pid in
+        let path = finder.locations[pid] ?? "/Applications/Autospeak.app"
+        return path.isEmpty ? nil : path
+      },
+      executableID: { finder.fileIDs[$0.path] ?? 1 },
+      reveal: { finder.actions.append("reveal " + $0.path) },
       open: { finder.actions.append("open " + $0.path); return finder.opens }), onQuit: { finder.quits += 1 })
   }
 
@@ -137,6 +146,249 @@ import XCTest
     XCTAssertEqual(other.status, .nameTaken)
   }
 
+  func testCancelledAndPartialCopiesDoNotKeepTheInstalledState() {
+    let finder = Finder()
+    let path = shared.appendingPathComponent("Autospeak.app").path
+    let setup = guide(.diskImage(image), finder)
+    finder.installed[path] = .unrecognized
+    for _ in 0..<6 { setup.refresh() }
+    XCTAssertEqual(setup.status, .nameTaken)
+    finder.installed[path] = .missing
+    setup.refresh()
+    XCTAssertEqual(setup.status, .install)
+    finder.installed[path] = .app(current)
+    setup.refresh()
+    XCTAssertEqual(setup.status, .installed)
+
+    finder.installed[path] = .unrecognized
+    setup.refresh()
+    XCTAssertEqual(setup.status, .install)
+    for _ in 0..<5 { setup.refresh() }
+    XCTAssertEqual(setup.status, .nameTaken)
+    finder.installed[path] = .missing
+    setup.refresh()
+    XCTAssertEqual(setup.status, .install)
+    XCTAssertEqual(finder.quits, 0)
+  }
+
+  func testHandoffRequiresANewProcessAtACompleteCurrentDestination() {
+    let path = shared.appendingPathComponent("Autospeak.app").path
+    let finder = Finder()
+    finder.installed[path] = .app(older)
+    let setup = guide(.diskImage(image), finder)
+    finder.copies = [7]
+    setup.refresh()
+    XCTAssertEqual(setup.status, .update(older))
+    XCTAssertTrue(setup.otherCopyOpen)
+    XCTAssertEqual(finder.quits, 0)
+
+    // Replacing the disk files does not replace the older process in memory.
+    finder.installed[path] = .app(current)
+    setup.refresh()
+    XCTAssertEqual(setup.status, .installed)
+    XCTAssertTrue(setup.otherCopyOpen)
+    XCTAssertFalse(setup.installedCopyOpen)
+    XCTAssertEqual(finder.quits, 0)
+
+    // A process launched from a different location is not the installed app.
+    finder.copies = [7, 8]
+    finder.locations[8] = image.path
+    setup.refresh()
+    XCTAssertEqual(finder.quits, 0)
+    XCTAssertTrue(setup.otherCopyOpen)
+    XCTAssertFalse(setup.installedCopyOpen)
+    finder.copies = [8]
+    setup.refresh()
+    finder.copies = [8, 9]
+    finder.locations[9] = path
+    setup.refresh()
+    setup.refresh()
+    XCTAssertEqual(finder.quits, 1)
+  }
+
+  func testAnUnrelatedRunningCopyDoesNotMakeTheInstalledCopyOpen() {
+    let finder = Finder()
+    finder.installed[personal.appendingPathComponent("Autospeak.app").path] = .app(current)
+    finder.copies = [7]
+    finder.locations[7] = shared.appendingPathComponent("Autospeak.app").path
+    let setup = guide(.diskImage(image), finder)
+    XCTAssertEqual(setup.status, .installed)
+    XCTAssertEqual(setup.folder, personal)
+    XCTAssertTrue(setup.otherCopyOpen)
+    XCTAssertFalse(setup.installedCopyOpen)
+    XCTAssertEqual(finder.quits, 0)
+  }
+
+  func testLaunchCanReportItsLocationAfterThePIDAppears() {
+    let path = shared.appendingPathComponent("Autospeak.app").path
+    let finder = Finder()
+    finder.installed[path] = .app(current)
+    let setup = guide(.diskImage(image), finder)
+    finder.copies = [42]
+    finder.locations[42] = ""
+    setup.refresh()
+    XCTAssertEqual(finder.quits, 0)
+    finder.locations[42] = path
+    setup.refresh()
+    setup.refresh()
+    XCTAssertEqual(finder.quits, 1)
+  }
+
+  func testExistingProcessesCanResolveIndependentlyAfterLaunch() {
+    let path = personal.appendingPathComponent("Autospeak.app").path
+    let finder = Finder()
+    finder.installed[path] = .app(current)
+    finder.copies = [7, 8]
+    finder.locations = [7: "", 8: ""]
+    let setup = guide(.diskImage(image), finder)
+    XCTAssertFalse(setup.installedCopyOpen)
+    finder.locations[7] = image.path
+    setup.refresh()
+    XCTAssertFalse(setup.installedCopyOpen)
+    finder.locations[8] = path
+    setup.refresh()
+    XCTAssertTrue(setup.installedCopyOpen)
+    XCTAssertEqual(finder.quits, 0)
+    finder.copies = [7]
+    setup.refresh()
+    XCTAssertTrue(setup.otherCopyOpen)
+    XCTAssertFalse(setup.installedCopyOpen)
+    // A PID observed to exit can be reused for a new launch.
+    finder.copies.insert(8)
+    setup.refresh()
+    XCTAssertEqual(finder.quits, 1)
+  }
+
+  func testLateLocationsCannotClaimAReplacementAtTheSamePath() {
+    let path = shared.appendingPathComponent("Autospeak.app").path
+    for initial in [InstalledCopy.missing, .app(older), .app(current), .unrecognized] {
+      let finder = Finder()
+      finder.installed[path] = initial
+      finder.copies = [7]
+      finder.locations = [7: "", 8: ""]
+      let setup = guide(.diskImage(image), finder)
+      finder.copies.insert(8)
+      setup.refresh()
+      finder.installed[path] = .app(current)
+      if initial == .app(current) { finder.fileIDs[path] = 2 }
+      finder.locations = [7: path, 8: path]
+      setup.refresh()
+      XCTAssertEqual(setup.status, .installed)
+      XCTAssertFalse(setup.installedCopyOpen)
+      XCTAssertTrue(setup.otherCopyOpen)
+      XCTAssertEqual(finder.quits, 0)
+      finder.copies.insert(9)
+      setup.refresh()
+      XCTAssertEqual(finder.quits, 1)
+    }
+  }
+
+  func testReplacingOneOfTwoInstallationsPreservesTheOtherRunningCopy() {
+    let first = shared.appendingPathComponent("Autospeak.app").path
+    let second = personal.appendingPathComponent("Autospeak.app").path
+    let finder = Finder()
+    finder.installed = [first: .app(current), second: .app(current)]
+    finder.copies = [7, 8]
+    finder.locations = [7: first, 8: ""]
+    let setup = guide(.diskImage(image), finder)
+    XCTAssertTrue(setup.installedCopyOpen)
+    finder.installed[first] = .unrecognized
+    finder.locations[8] = second
+    setup.refresh()
+    XCTAssertEqual(setup.folder, personal)
+    XCTAssertTrue(setup.installedCopyOpen)
+    finder.installed[first] = .app(current)
+    setup.refresh()
+    XCTAssertEqual(setup.folder, shared)
+    XCTAssertFalse(setup.installedCopyOpen)
+    XCTAssertEqual(finder.quits, 0)
+  }
+
+  func testAnAlreadyOpenInstalledCopyCanFinishTheGuide() {
+    let finder = Finder()
+    finder.installed[shared.appendingPathComponent("Autospeak.app").path] = .app(current)
+    finder.copies = [7]
+    let setup = guide(.diskImage(image), finder)
+    XCTAssertEqual(setup.status, .installed)
+    XCTAssertTrue(setup.otherCopyOpen)
+    XCTAssertTrue(setup.installedCopyOpen)
+    XCTAssertEqual(finder.quits, 0)
+    setup.quit()
+    setup.quit()
+    XCTAssertEqual(finder.quits, 1)
+  }
+
+  func testNonAdminInstallUsesThePersonalApplicationsFolder() {
+    let path = personal.appendingPathComponent("Autospeak.app").path
+    for sharedCopy in [InstalledCopy.missing, .app(older), .unrecognized] {
+      let finder = Finder()
+      finder.unwritable = [shared.path]
+      finder.installed[shared.appendingPathComponent("Autospeak.app").path] = sharedCopy
+      let setup = guide(.diskImage(image), finder)
+      XCTAssertEqual(setup.status, .install)
+      XCTAssertEqual(setup.folder, personal)
+      setup.showInFinder()
+      XCTAssertEqual(finder.actions, ["open " + personal.path, "reveal " + image.path])
+      finder.installed[path] = .app(current)
+      setup.refresh()
+      XCTAssertEqual(setup.status, .installed)
+      finder.copies = [42]
+      finder.locations[42] = path
+      setup.refresh()
+      XCTAssertEqual(finder.quits, 1)
+    }
+  }
+
+  func testMissingPersonalApplicationsFolderOpensItsParent() {
+    let finder = Finder()
+    finder.unwritable = [shared.path]
+    finder.missing = [personal.path]
+    let setup = guide(.diskImage(image), finder)
+    XCTAssertEqual(setup.status, .install)
+    XCTAssertEqual(setup.folder, personal)
+    XCTAssertTrue(setup.folderNeedsCreation)
+    setup.showInFinder()
+    XCTAssertEqual(finder.actions, ["open " + personal.deletingLastPathComponent().path, "reveal " + image.path])
+    finder.missing = []
+    setup.refresh()
+    XCTAssertFalse(setup.folderNeedsCreation)
+    finder.actions = []
+    setup.showInFinder()
+    XCTAssertEqual(finder.actions, ["open " + personal.path, "reveal " + image.path])
+  }
+
+  func testAnExistingCurrentSharedCopyStillWinsWhenItsFolderIsNotWritable() {
+    let finder = Finder()
+    finder.unwritable = [shared.path]
+    finder.installed[shared.appendingPathComponent("Autospeak.app").path] = .app(current)
+    let setup = guide(.diskImage(image), finder)
+    XCTAssertEqual(setup.status, .installed)
+    XCTAssertEqual(setup.folder, shared)
+    XCTAssertFalse(setup.folderNeedsCreation)
+  }
+
+  func testNonAdminUpdateAndConflictingPersonalDestination() {
+    let finder = Finder()
+    let path = personal.appendingPathComponent("Autospeak.app").path
+    finder.unwritable = [shared.path]
+    finder.installed[path] = .app(older)
+    finder.copies = [7]
+    finder.locations[7] = path
+    let setup = guide(.diskImage(image), finder)
+    XCTAssertEqual(setup.folder, personal)
+    XCTAssertEqual(setup.status, .update(older))
+    XCTAssertTrue(setup.otherCopyOpen)
+    finder.installed[path] = .unrecognized
+    finder.copies = []
+    setup.refresh()
+    XCTAssertFalse(setup.otherCopyOpen)
+    for _ in 0..<5 { setup.refresh() }
+    XCTAssertEqual(setup.status, .nameTaken)
+    setup.showInFinder()
+    XCTAssertEqual(finder.actions, ["reveal " + path])
+    XCTAssertEqual(finder.quits, 0)
+  }
+
   func testTranslocatedDownloads() {
     let finder = Finder()
     let setup = guide(.translocated(original: download), finder)
@@ -219,6 +471,59 @@ import XCTest
     }
   }
 
+  // Synthetic 64-bit Mach-O with a __text section, __LINKEDIT and LC_MAIN.
+  // Fields are written independently of the reader's imported Mach-O structs.
+  private func thinExecutable(intel: Bool = false, signature: Bool = false) -> Data {
+    var data = Data()
+    func words(_ values: UInt32...) {
+      for word in values { withUnsafeBytes(of: word.littleEndian) { data.append(contentsOf: $0) } }
+    }
+    func name(_ value: String) {
+      data.append(contentsOf: value.utf8)
+      data.append(Data(count: 16 - value.utf8.count))
+    }
+    words(0xfeedfacf, intel ? 0x01000007 : 0x0100000c, intel ? 3 : 0, 2,
+          signature ? 4 : 3, signature ? 264 : 248, 0x200085, 0)
+    words(0x19, 152)
+    name("__TEXT")
+    words(0, 1, 0x4000, 0, 0, 0, 0x4000, 0, 5, 5, 1, 0)
+    name("__text")
+    name("__TEXT")
+    words(0x1000, 1, 4, 0, 0x1000, 2, 0, 0, 0x80000400, 0, 0, 0)
+    words(0x19, 72)
+    name("__LINKEDIT")
+    words(0x4000, 1, 0x4000, 0, 0x4000, 0, 0x400, 0, 1, 1, 0, 0)
+    words(0x80000028, 24, 0x1000, 0, 0, 0)
+    if signature { words(0x1d, 16, 0x4200, 0x200) }
+    data.append(Data(count: 0x1000 - data.count))
+    words(intel ? 0x909090c3 : 0xd65f03c0)
+    data.append(Data(count: 0x4400 - data.count))
+    if signature {
+      // An embedded signature container, without real credentials or signing.
+      data.replaceSubrange(0x4200..<0x4208, with: [0xfa, 0xde, 0x0c, 0xc0, 0, 0, 2, 0])
+    }
+    return data
+  }
+
+  private func universalExecutable(wide: Bool) -> Data {
+    var data = Data()
+    func words(_ values: UInt32...) {
+      for word in values { withUnsafeBytes(of: word.bigEndian) { data.append(contentsOf: $0) } }
+    }
+    words(wide ? 0xcafebabf : 0xcafebabe, 2)
+    let slices: [(UInt32, UInt32, UInt32)] = [(0x01000007, 3, 0x4000), (0x0100000c, 0, 0xc000)]
+    for (cpu, subtype, offset) in slices {
+      words(cpu, subtype)
+      if wide { words(0, offset, 0, 0x4400, 14, 0) }
+      else { words(offset, 0x4400, 14) }
+    }
+    data.append(Data(count: 0x4000 - data.count))
+    data.append(thinExecutable(intel: true))
+    data.append(Data(count: 0xc000 - data.count))
+    data.append(thinExecutable(signature: true))
+    return data
+  }
+
   func testReadsReplacedAndDamagedAppsFromDisk() throws {
     let files = FileManager.default
     let root = files.temporaryDirectory.appending(path: "install-test-" + UUID().uuidString, directoryHint: .isDirectory)
@@ -240,6 +545,46 @@ import XCTest
     XCTAssertEqual(read(), .unrecognized)
     XCTAssertTrue(files.createFile(atPath: macOS.appending(path: "AutospeakApp").path, contents: Data(),
                                    attributes: [.posixPermissions: 0o755]))
+    XCTAssertEqual(read(), .unrecognized)
+    let binary = macOS.appending(path: "AutospeakApp")
+    // Exercise the SwiftPM product as well as the compact synthetic slices
+    // below. The actual load commands change with the SDK and build mode.
+    let built = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appending(path: "AutospeakApp")
+    try Data(contentsOf: built, options: .mappedIfSafe).write(to: binary)
+    XCTAssertEqual(read(), .app(older))
+    let file = try FileHandle(forWritingTo: binary)
+    try file.truncate(atOffset: 4096)
+    try file.close()
+    XCTAssertEqual(read(), .unrecognized)
+    let arm = thinExecutable()
+    let fat = universalExecutable(wide: false)
+    let fat64 = universalExecutable(wide: true)
+    for executable in [arm, thinExecutable(signature: true), thinExecutable(intel: true), fat, fat64] {
+      try executable.write(to: binary)
+      XCTAssertEqual(read(), .app(older))
+      try executable.dropLast().write(to: binary)
+      XCTAssertEqual(read(), .unrecognized)
+    }
+    var dylib = arm
+    dylib[12] = 6
+    var brokenCommand = arm
+    brokenCommand[36] = 0
+    var invalidEntry = arm
+    invalidEntry[32 + 152 + 72 + 8 + 1] = 0x40
+    var missingSignature = thinExecutable(signature: true)
+    missingSignature[32 + 248 + 12] = 1 // One byte past the end of the file.
+    var brokenSlice = fat
+    brokenSlice[0xc000] = 0
+    var shortSlice = fat
+    shortSlice[8 + 12 + 2] = 0x40 // First slice ends before its declared __LINKEDIT.
+    var overflow = fat64
+    overflow.replaceSubrange(16..<24, with: repeatElement(UInt8.max, count: 8))
+    for damaged in [Data("fixture".utf8), Data(arm.prefix(32)), Data(arm.prefix(0x4000)),
+                    dylib, brokenCommand, invalidEntry, missingSignature, brokenSlice, shortSlice, overflow] {
+      try damaged.write(to: binary)
+      XCTAssertEqual(read(), .unrecognized)
+    }
+    try arm.write(to: binary)
     XCTAssertEqual(read(), .app(older))
     try write(InstallGuide.identifier, current)
     XCTAssertEqual(read(), .app(current))
@@ -248,6 +593,23 @@ import XCTest
     try write(InstallGuide.identifier, .init(short: "0.7.0", build: "other\ntext"))
     XCTAssertEqual(read(), .unrecognized)
     try write("com.example.other", current)
+    XCTAssertEqual(read(), .unrecognized)
+    try write(InstallGuide.identifier, current)
+
+    // Links at any structural component cannot make a different app look installed.
+    let contents = app.appending(path: "Contents", directoryHint: .isDirectory)
+    for component in [contents, macOS, contents.appending(path: "Info.plist"), macOS.appending(path: "AutospeakApp")] {
+      let saved = root.appending(path: "saved")
+      try files.moveItem(at: component, to: saved)
+      try files.createSymbolicLink(at: component, withDestinationURL: saved)
+      XCTAssertEqual(read(), .unrecognized, component.path)
+      try files.removeItem(at: component)
+      try files.moveItem(at: saved, to: component)
+      XCTAssertEqual(read(), .app(current))
+    }
+    let saved = root.appending(path: "saved.app", directoryHint: .isDirectory)
+    try files.moveItem(at: app, to: saved)
+    try files.createSymbolicLink(at: app, withDestinationURL: saved)
     XCTAssertEqual(read(), .unrecognized)
     try files.removeItem(at: app)
     try files.createSymbolicLink(at: app, withDestinationURL: root.appending(path: "gone"))

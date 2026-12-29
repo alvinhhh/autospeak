@@ -1,5 +1,7 @@
 import AppKit
 import Combine
+import Darwin
+import MachO
 
 /// A copy on an installer disk or in the temporary folder created by App Translocation.
 /// Builds outside an app bundle and apps in any writable folder run normally.
@@ -53,7 +55,7 @@ enum TemporaryCopy: Equatable {
   }
 }
 
-struct AppVersion: Equatable {
+struct AppVersion: Hashable {
   var short: String
   var build: String
   var label: String { "\(short) (\(build))" }
@@ -70,22 +72,31 @@ enum InstalledCopy: Equatable {
   static func read(_ url: URL, identifier: String) -> Self {
     let files = FileManager.default
     // A dangling link also occupies the name.
-    guard let attributes = try? files.attributesOfItem(atPath: url.path) else { return .missing }
+    let attributes: [FileAttributeKey: Any]
+    do { attributes = try files.attributesOfItem(atPath: url.path) }
+    catch {
+      let failure = error as NSError
+      return failure.domain == NSCocoaErrorDomain
+        && [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(failure.code) ? .missing : .unrecognized
+    }
     guard attributes[.type] as? FileAttributeType == .typeDirectory else { return .unrecognized }
     let contents = url.appendingPathComponent("Contents", isDirectory: true)
+    let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
     let plist = contents.appendingPathComponent("Info.plist")
-    let executable = contents.appendingPathComponent("MacOS/AutospeakApp")
-    guard let metadata = try? files.attributesOfItem(atPath: plist.path),
+    let executable = macOS.appendingPathComponent("AutospeakApp")
+    guard (try? files.attributesOfItem(atPath: contents.path)[.type]) as? FileAttributeType == .typeDirectory,
+          (try? files.attributesOfItem(atPath: macOS.path)[.type]) as? FileAttributeType == .typeDirectory,
+          let metadata = try? files.attributesOfItem(atPath: plist.path),
           metadata[.type] as? FileAttributeType == .typeRegular,
           let size = metadata[.size] as? NSNumber, size.uint64Value <= 1_048_576,
           let data = try? Data(contentsOf: plist),
           let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
           info["CFBundleIdentifier"] as? String == identifier,
           info["CFBundleExecutable"] as? String == "AutospeakApp",
-          (try? files.attributesOfItem(atPath: executable.path)[.type]) as? FileAttributeType == .typeRegular,
-          files.isExecutableFile(atPath: executable.path),
           let short = info["CFBundleShortVersionString"] as? String, validVersion(short),
-          let build = info["CFBundleVersion"] as? String, validVersion(build) else { return .unrecognized }
+          let build = info["CFBundleVersion"] as? String, validVersion(build),
+          (try? files.attributesOfItem(atPath: executable.path)[.type]) as? FileAttributeType == .typeRegular,
+          files.isExecutableFile(atPath: executable.path), MacExecutable.isComplete(executable) else { return .unrecognized }
     return .app(.init(short: short, build: build))
   }
 
@@ -95,11 +106,114 @@ enum InstalledCopy: Equatable {
   }
 }
 
+/// Finder can copy the plist and the start of the executable first. Read only
+/// headers and load commands, even for a large universal build. This checks
+/// declared file extents, not code authenticity. Development builds may be unsigned.
+private struct MacExecutable {
+  let fd: Int32
+  let size: UInt64
+
+  static func isComplete(_ url: URL) -> Bool {
+    let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { return false }
+    defer { Darwin.close(fd) }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return false }
+    return Self(fd: fd, size: UInt64(info.st_size)).check()
+  }
+
+  private func read(_ offset: UInt64, _ count: Int) -> Data? {
+    guard count > 0, offset <= size, UInt64(count) <= size - offset else { return nil }
+    var data = Data(count: count)
+    let bytes = data.withUnsafeMutableBytes { buffer -> Int in
+      guard let address = buffer.baseAddress else { return 0 }
+      return pread(fd, address, count, off_t(offset))
+    }
+    return bytes == count ? data : nil
+  }
+
+  private func check() -> Bool {
+    guard let start = read(0, MemoryLayout<mach_header_64>.size),
+          let header = start.machField(mach_header_64.self) else { return false }
+    if header.magic == MH_MAGIC_64 { return checkSlice(header, offset: 0, length: size) }
+
+    // Universal headers and architecture tables are big-endian.
+    guard let fat = start.machField(fat_header.self) else { return false }
+    let wide = fat.magic.bigEndian == FAT_MAGIC_64
+    let count = Int(fat.nfat_arch.bigEndian)
+    let stride = wide ? MemoryLayout<fat_arch_64>.size : MemoryLayout<fat_arch>.size
+    let table = MemoryLayout<fat_header>.size
+    guard wide || fat.magic.bigEndian == FAT_MAGIC, (1...8).contains(count),
+          let entries = read(UInt64(table), count * stride) else { return false }
+    var slices = [Range<UInt64>]()
+    for index in 0..<count {
+      let offset, length: UInt64
+      let cpu: cpu_type_t
+      if wide {
+        guard let arch = entries.machField(fat_arch_64.self, at: index * stride) else { return false }
+        (offset, length, cpu) = (arch.offset.bigEndian, arch.size.bigEndian, arch.cputype.bigEndian)
+      } else {
+        guard let arch = entries.machField(fat_arch.self, at: index * stride) else { return false }
+        (offset, length, cpu) = (UInt64(arch.offset.bigEndian), UInt64(arch.size.bigEndian), arch.cputype.bigEndian)
+      }
+      guard offset >= UInt64(table + entries.count), offset <= size, length <= size - offset,
+            length >= UInt64(start.count), !slices.contains(where: { $0.overlaps(offset..<(offset + length)) }),
+            let slice = read(offset, start.count)?.machField(mach_header_64.self), slice.cputype == cpu,
+            checkSlice(slice, offset: offset, length: length) else { return false }
+      slices.append(offset..<(offset + length))
+    }
+    return true
+  }
+
+  private func checkSlice(_ header: mach_header_64, offset: UInt64, length: UInt64) -> Bool {
+    let start = UInt64(MemoryLayout<mach_header_64>.size)
+    let end = start + UInt64(header.sizeofcmds)
+    guard header.magic == MH_MAGIC_64, header.filetype == MH_EXECUTE,
+          header.cputype == CPU_TYPE_ARM64 || header.cputype == CPU_TYPE_X86_64,
+          header.ncmds > 0, header.ncmds <= header.sizeofcmds / 8, header.sizeofcmds <= 256 * 1024, end <= length,
+          let commands = read(offset + start, Int(header.sizeofcmds)) else { return false }
+    var cursor = 0
+    var textEnd: UInt64 = 0
+    var entry: UInt64?
+    for _ in 0..<header.ncmds {
+      guard let command = commands.machField(load_command.self, at: cursor) else { return false }
+      let count = Int(command.cmdsize)
+      guard count >= MemoryLayout<load_command>.size, count.isMultiple(of: 8),
+            count <= commands.count - cursor else { return false }
+      if command.cmd == LC_SEGMENT_64 {
+        guard count >= MemoryLayout<segment_command_64>.size,
+              let segment = commands.machField(segment_command_64.self, at: cursor),
+              count == MemoryLayout<segment_command_64>.size + Int(segment.nsects) * MemoryLayout<section_64>.size,
+              segment.fileoff <= length, segment.filesize <= length - segment.fileoff else { return false }
+        if segment.fileoff == 0, segment.initprot & VM_PROT_EXECUTE != 0 { textEnd = segment.filesize }
+      } else if command.cmd == LC_MAIN {
+        guard count >= MemoryLayout<entry_point_command>.size,
+              let main = commands.machField(entry_point_command.self, at: cursor) else { return false }
+        entry = main.entryoff
+      } else if command.cmd == LC_CODE_SIGNATURE {
+        guard count >= MemoryLayout<linkedit_data_command>.size,
+              let signature = commands.machField(linkedit_data_command.self, at: cursor),
+              UInt64(signature.dataoff) + UInt64(signature.datasize) <= length else { return false }
+      }
+      cursor += count
+    }
+    guard cursor == commands.count, let entry else { return false }
+    return entry >= end && entry < textEnd
+  }
+}
+
+private extension Data {
+  func machField<T: BitwiseCopyable>(_ type: T.Type, at offset: Int = 0) -> T? {
+    guard MemoryLayout<T>.size <= count - offset else { return nil }
+    return withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: type) }
+  }
+}
+
 /// Finder makes every change. This only shows both locations and follows along.
 @MainActor final class InstallGuide: ObservableObject {
   nonisolated static let identifier = "com.alvin.autospeak"
-  static let folders = [URL(filePath: "/Applications", directoryHint: .isDirectory),
-                        URL.homeDirectory.appending(path: "Applications", directoryHint: .isDirectory)]
+  private static let sharedFolder = URL(filePath: "/Applications", directoryHint: .isDirectory)
+  static let folders = [sharedFolder, URL.homeDirectory.appending(path: "Applications", directoryHint: .isDirectory)]
 
   enum Status: Equatable {
     case install
@@ -115,9 +229,18 @@ enum InstalledCopy: Equatable {
   @MainActor struct System {
     var read: (URL) -> InstalledCopy = { InstalledCopy.read($0, identifier: InstallGuide.identifier) }
     var exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
+    var canInstall: (URL) -> Bool = InstallGuide.canInstall
     var otherCopies: () -> Set<pid_t> = {
       Set(NSRunningApplication.runningApplications(withBundleIdentifier: InstallGuide.identifier)
         .map(\.processIdentifier)).subtracting([getpid()])
+    }
+    var location: (pid_t) -> String? = {
+      NSRunningApplication(processIdentifier: $0)?.bundleURL?.standardizedFileURL.path
+    }
+    var executableID: (URL) -> UInt64? = { app in
+      let path = app.appendingPathComponent("Contents/MacOS/AutospeakApp").path
+      let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+      return (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
     }
     var reveal: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
     var open: (URL) -> Bool = { NSWorkspace.shared.open($0) }
@@ -129,11 +252,19 @@ enum InstalledCopy: Equatable {
   /// The Applications folder in use, for everyone or for this account only.
   @Published private(set) var folder: URL
   @Published private(set) var otherCopyOpen = false
+  @Published private(set) var installedCopyOpen = false
   @Published private(set) var openFailed = false
+  @Published private(set) var folderNeedsCreation = false
   private let candidates: [URL]
   private let system: System
   private let onQuit: () -> Void
-  private let openAtLaunch: Set<pid_t>
+  private struct Installation: Hashable {
+    let path: String
+    let version: AppVersion
+    let executableID: UInt64
+  }
+  private var openAtLaunch = Set<pid_t>()
+  private var possibleInstallations = [pid_t: Set<Installation>]()
   private var isolatedFolder: URL?
   private var leftFolder = false
   private var unreadable = 0
@@ -147,35 +278,100 @@ enum InstalledCopy: Equatable {
     self.system = system
     self.onQuit = onQuit
     candidates = folders
-    folder = folders[0]
-    openAtLaunch = system.otherCopies()
+    folder = folders.first ?? Self.sharedFolder
     refresh()
   }
 
   var destination: URL { Self.app(in: folder) }
   private static func app(in folder: URL) -> URL { folder.appendingPathComponent("Autospeak.app", isDirectory: true) }
 
+  /// A personal Applications folder may not exist yet. Finder creates it.
+  nonisolated private static func canInstall(in folder: URL) -> Bool {
+    let files = FileManager.default
+    var parent = folder
+    while true {
+      do {
+        let attributes = try files.attributesOfItem(atPath: parent.path)
+        return attributes[.type] as? FileAttributeType == .typeDirectory && files.isWritableFile(atPath: parent.path)
+      } catch {
+        let failure = error as NSError
+        guard failure.domain == NSCocoaErrorDomain,
+              [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(failure.code) else { return false }
+        let next = parent.deletingLastPathComponent()
+        guard next != parent else { return false }
+        parent = next
+      }
+    }
+  }
+
+  var finderFolder: URL {
+    var result = folder
+    while !system.exists(result) {
+      let parent = result.deletingLastPathComponent()
+      guard parent != result else { break }
+      result = parent
+    }
+    return result
+  }
+
   func refresh() {
     guard !finished else { return }
     let open = system.otherCopies()
-    // The user opened another copy, normally the one just installed.
-    // Leave so it has the only setup window and the disk image can eject.
-    guard open.isSubset(of: openAtLaunch) else { quit(); return }
-    let next = locate()
+    if !checked { openAtLaunch = open }
+    openAtLaunch.formIntersection(open)
+    let found = candidates.map { ($0, system.read(Self.app(in: $0))) }
+    let next = locate(found)
+    let running = runningCopies(open, found: found, destination: Self.app(in: next.folder))
+    if next.status == .installed, !running.isSubset(of: openAtLaunch) { quit(); return }
+    let installedOpen = next.status == .installed && !running.isEmpty
+    if installedCopyOpen != installedOpen { installedCopyOpen = installedOpen }
+    if otherCopyOpen != !open.isEmpty { otherCopyOpen = !open.isEmpty }
+    let needsCreation = !system.exists(next.folder)
+    if folderNeedsCreation != needsCreation { folderNeedsCreation = needsCreation }
     // Finder fills in the new app over a moment. Don't call it damaged meanwhile.
     unreadable = next.status == .nameTaken ? unreadable + 1 : 0
-    if next.status == .nameTaken, status != .nameTaken, checked, unreadable < 6 { return }
+    if next.status == .nameTaken, status != .nameTaken, checked, folder == next.folder, unreadable < 6 {
+      // A formerly complete app may have been removed or replaced by a partial copy.
+      if status == .installed { status = .install }
+      return
+    }
     checked = true
     // Avoid redrawing on every check.
     if folder != next.folder { folder = next.folder }
     if status != next.status { status = next.status }
-    if otherCopyOpen != !open.isEmpty { otherCopyOpen = !open.isEmpty }
   }
 
-  private func locate() -> (folder: URL, status: Status) {
+  /// Workspace may publish a PID before its URL. A process can only belong to
+  /// a copy that stayed current and intact since we first saw that PID.
+  private func runningCopies(_ open: Set<pid_t>, found: [(URL, InstalledCopy)], destination: URL) -> Set<pid_t> {
+    possibleInstallations = possibleInstallations.filter { open.contains($0.key) }
+    guard !open.isEmpty else { return [] }
+    var current = Set<Installation>()
+    for case (let folder, .app(let installed)) in found where !installed.isOlder(than: version) {
+      let app = Self.app(in: folder)
+      if let id = system.executableID(app) {
+        current.insert(.init(path: app.standardizedFileURL.path, version: installed, executableID: id))
+      }
+    }
+    var running = Set<pid_t>()
+    for pid in open {
+      var matches = possibleInstallations[pid]?.intersection(current) ?? current
+      if let path = system.location(pid) {
+        matches = matches.filter { $0.path == path }
+        if !matches.isEmpty, path == destination.standardizedFileURL.path { running.insert(pid) }
+      }
+      // Keep an empty set until exit. Replacing an old app on disk cannot
+      // upgrade the process already running from that path.
+      possibleInstallations[pid] = matches
+    }
+    return running
+  }
+
+  private func locate(_ found: [(URL, InstalledCopy)]) -> (folder: URL, status: Status) {
     let source = copy.source
     let sourceExists = source.map(system.exists) ?? true
-    let found = candidates.map { ($0, system.read(Self.app(in: $0))) }
+    guard let (preferred, item) = found.first(where: { system.canInstall($0.0) }) ?? found.first
+    else { return (folder, .nameTaken) }
     if !checked {
       isolatedFolder = candidates.first { Self.app(in: $0).standardizedFileURL.path == source?.standardizedFileURL.path }
       // macOS may not report the original path. Only an identical build
@@ -197,9 +393,10 @@ enum InstalledCopy: Equatable {
       guard case .app(let installed) = item, !installed.isOlder(than: version) else { return (home, .nameTaken) }
       return (home, leftFolder || installed != version ? .installed : .moveOutAndBack)
     }
-    if !sourceExists { return (candidates[0], .movedElsewhere) }
-    for case (let folder, .app(let installed)) in found { return (folder, .update(installed)) }
-    return (candidates[0], found[0].1 == .missing ? .install : .nameTaken)
+    if !sourceExists { return (preferred, .movedElsewhere) }
+    for case (let folder, .app(let installed)) in found where system.canInstall(folder) { return (folder, .update(installed)) }
+    if case .app(let installed) = item { return (preferred, .update(installed)) }
+    return (preferred, item == .missing ? .install : .nameTaken)
   }
 
   /// Applications opens first so the app to drag stays in front.
@@ -207,11 +404,12 @@ enum InstalledCopy: Equatable {
     refresh()
     guard !finished else { return }
     switch status {
-    case .installed: system.reveal(destination)
-    case .nameTaken, .moveOutAndBack: system.reveal(destination)
-    case .moveBack, .movedElsewhere: openFailed = !system.open(folder)
+    case .installed, .nameTaken, .moveOutAndBack:
+      openFailed = false
+      system.reveal(destination)
+    case .moveBack, .movedElsewhere: openFailed = !system.open(finderFolder)
     case .install, .update:
-      openFailed = !system.open(folder)
+      openFailed = !system.open(finderFolder)
       if let source = copy.source { system.reveal(source) }
     }
   }

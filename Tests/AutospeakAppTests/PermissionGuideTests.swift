@@ -157,14 +157,80 @@ import XCTest
     }
   }
 
+  func testResetDoesNotRunIfAccessChangesBeforeTheTaskStarts() async {
+    var resets = 0
+    let guide = SetupGuide(config: .init(), session: session(neither), purpose: .repair,
+      appURL: url, relaunch: { _ in XCTFail("Access already restored"); return false },
+      resetPermission: { _ in resets += 1; return true })
+    guide.recheck()
+    guide.resetAndRestart(.screen)
+    guide.updateAccess(both)
+    for _ in 0..<200 where guide.recovering { await Task.yield() }
+    XCTAssertEqual(resets, 0)
+    XCTAssertEqual(guide.stage, .apps)
+    XCTAssertFalse(guide.recovering || guide.resetFailed)
+  }
+
+  func testResetResultCannotAffectANewVisitToTheSamePermission() async throws {
+    for succeeded in [true, false] {
+      var pending: CheckedContinuation<Bool, Never>?
+      let guide = SetupGuide(config: .init(), session: session(neither), purpose: .repair,
+        appURL: url, relaunch: { _ in XCTFail("This is a different permission visit"); return false },
+        resetPermission: { _ in await withCheckedContinuation { pending = $0 } })
+      guide.recheck()
+      guide.resetAndRestart(.screen)
+      for _ in 0..<200 where pending == nil { await Task.yield() }
+      guide.updateAccess(.init(accessibility: false, recording: true))
+      guide.updateAccess(neither)
+      try XCTUnwrap(pending).resume(returning: succeeded)
+      for _ in 0..<200 where guide.recovering { await Task.yield() }
+      XCTAssertEqual(guide.stage, .screen)
+      XCTAssertFalse(guide.recovering || guide.resetFailed || guide.restartFailed || guide.needsRestart)
+    }
+  }
+
+  func testRelaunchFailureCannotAffectANewVisitToTheSamePermission() async throws {
+    var pending: CheckedContinuation<Bool, Never>?
+    let guide = SetupGuide(config: .init(), session: session(neither), purpose: .repair,
+      appURL: url, relaunch: { _ in await withCheckedContinuation { pending = $0 } })
+    guide.recheck()
+    guide.restart()
+    for _ in 0..<200 where pending == nil { await Task.yield() }
+    guide.updateAccess(.init(accessibility: false, recording: true))
+    guide.updateAccess(neither)
+    guide.recheck()
+    try XCTUnwrap(pending).resume(returning: false)
+    for _ in 0..<200 where guide.recovering { await Task.yield() }
+    XCTAssertFalse(guide.recovering || guide.restartFailed)
+  }
+
+  private func window(_ bounds: CGRect, title: String? = nil, pid: pid_t = 45, layer: Int = 0) -> NSDictionary {
+    let row: NSMutableDictionary = [
+      kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: layer,
+      kCGWindowBounds as String: bounds.dictionaryRepresentation
+    ]
+    if let title { row[kCGWindowName as String] = title }
+    return row
+  }
+
+  private func locate(_ windows: [NSDictionary], permission: MacPermission = .screen, translated: [String] = []) -> CGRect? {
+    PermissionPlacement.settingsFrame(in: windows, pid: 45, primaryTop: 900, permission: permission,
+      localizedTitles: translated + (PermissionPlacement.paneTitles[permission] ?? []))
+  }
+
   func testSettingsGeometryUsesTheUpperListOnEachDisplay() throws {
     for screen in [CGRect(x: 0, y: 50, width: 1440, height: 850),
                    CGRect(x: -1680, y: 240, width: 1680, height: 990),
-                   CGRect(x: 100, y: -720, width: 1024, height: 680)] {
+                   CGRect(x: 100, y: -720, width: 1024, height: 680),
+                   CGRect(x: 40.5, y: 900.5, width: 1280, height: 799)] {
       for offset in [0, (screen.width - 740) / 2, screen.width - 740] {
         let settings = CGRect(x: screen.minX + offset, y: screen.minY + 20, width: 740, height: screen.height - 40)
-        let layout = try XCTUnwrap(PermissionPlacement(settings: settings, visible: screen))
-        XCTAssertTrue(screen.contains(layout.tile))
+        let bounds = CGRect(x: settings.minX, y: 900 - settings.maxY, width: settings.width, height: settings.height)
+        let frame = try XCTUnwrap(locate([window(bounds)]))
+        XCTAssertEqual(frame, settings)
+        let layout = try XCTUnwrap(PermissionPlacement(settings: frame, visible: screen))
+        XCTAssertEqual(layout.tile.size, PermissionPlacement.tileSize)
+        XCTAssertTrue(screen.insetBy(dx: 10, dy: 10).contains(layout.tile))
         XCTAssertTrue(screen.contains(layout.arrow))
         XCTAssertLessThan(layout.tile.maxX, settings.minX + 210)
         let tip = CGPoint(x: layout.arrow.minX + layout.curve.end.x, y: layout.arrow.maxY - layout.curve.end.y)
@@ -185,28 +251,57 @@ import XCTest
     XCTAssertNil(PermissionPlacement(settings: CGRect(x: 40, y: 40, width: 481, height: 246), visible: display))
   }
 
-  func testGuideDoesNotPointAtAnotherPaneOrThroughAnAlert() throws {
-    func row(_ pid: Int, _ name: String?, _ width: Int = 740, _ height: Int = 640) -> NSDictionary {
-      let row: NSMutableDictionary = [
-        kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: 0,
-        kCGWindowBounds as String: CGRect(x: -850, y: 200, width: width, height: height).dictionaryRepresentation
-      ]
-      if let name { row[kCGWindowName as String] = name }
-      return row
+  func testGuideRequiresRoomForBothPanelsOnOneDisplay() throws {
+    let left = CGRect(x: -1280, y: 0, width: 1280, height: 800)
+    let right = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let split = CGRect(x: -350, y: 50, width: 740, height: 680)
+    XCTAssertNil(PermissionPlacement(settings: split, visible: left))
+    XCTAssertNil(PermissionPlacement(settings: split, visible: right))
+
+    let edge = CGRect(x: -20.5, y: 0, width: 510, height: 310)
+    let layout = try XCTUnwrap(PermissionPlacement(settings: edge, visible: right))
+    XCTAssertTrue(right.contains(layout.arrow))
+    XCTAssertEqual(layout.tile.origin, CGPoint(x: 10, y: 10))
+    XCTAssertLessThan(layout.tile.maxX, edge.minX + 205)
+    XCTAssertNil(PermissionPlacement(settings: edge.offsetBy(dx: 0, dy: -100), visible: right))
+    XCTAssertNil(PermissionPlacement(settings: edge.offsetBy(dx: 1060, dy: 0), visible: right))
+  }
+
+  func testGuideDoesNotPointAtAnotherPaneOrThroughAnAlert() {
+    let bounds = CGRect(x: -850, y: 200, width: 740, height: 640)
+    let target = CGRect(x: -850, y: 60, width: 740, height: 640)
+    let settings = window(bounds, title: MacPermission.screen.name)
+    let badge = CGRect(x: -280, y: 205, width: 66, height: 20)
+    XCTAssertEqual(locate([window(bounds, title: "Other window", pid: 93), settings]), target)
+    XCTAssertEqual(locate([window(bounds)]), target)
+    XCTAssertEqual(locate([window(badge, title: "Status"), settings]), target)
+    XCTAssertEqual(locate([window(badge), window(bounds)]), target)
+    let french = ["Enregistrement de l’écran"]
+    XCTAssertEqual(locate([window(bounds, title: "  Enregistrement de l’écran ")], translated: french), target)
+    XCTAssertEqual(locate([window(bounds, title: "Screen Recording")]), target)
+    XCTAssertEqual(locate([window(bounds, title: "Accessibility")], permission: .accessibility), target)
+    XCTAssertNil(locate([window(bounds, title: "Général")], translated: french))
+    XCTAssertNil(locate([window(bounds, title: "General")], translated: french))
+    XCTAssertNil(locate([window(bounds, title: MacPermission.accessibility.name)], translated: french))
+    XCTAssertEqual(locate([window(bounds, title: " ")], translated: french), target)
+    for permission in MacPermission.allCases {
+      XCTAssertEqual(locate([window(bounds, title: permission.name.lowercased())], permission: permission), target)
+      XCTAssertNil(locate([window(bounds, title: permission.name + " Shortcuts")], permission: permission))
     }
-    func locate(_ windows: [NSDictionary]) -> CGRect? {
-      PermissionPlacement.settingsFrame(in: windows, pid: 45, primaryTop: 900, permission: .screen, english: true)
+    XCTAssertNil(locate([window(bounds, title: "General"), settings]))
+    XCTAssertNil(locate([window(bounds, title: MacPermission.accessibility.name)]))
+    XCTAssertNil(locate([window(bounds, title: MacPermission.screen.name, pid: 23)]))
+    XCTAssertNil(locate([window(bounds, layer: NSWindow.Level.modalPanel.rawValue), settings]))
+    for size in [CGSize(width: 420, height: 165), CGSize(width: 320, height: 640),
+                 CGSize(width: 640, height: 450)] {
+      let sheet = window(CGRect(origin: CGPoint(x: -800, y: 240), size: size))
+      XCTAssertNil(locate([sheet, settings]))
+      XCTAssertNil(locate([sheet, window(bounds)], translated: french))
     }
-    let settings = row(45, MacPermission.screen.name)
-    XCTAssertEqual(locate([row(93, "Other window"), settings]), CGRect(x: -850, y: 60, width: 740, height: 640))
-    XCTAssertEqual(locate([row(45, nil)]), locate([settings]))
-    XCTAssertEqual(locate([row(45, "Status", 66, 20), settings]), locate([settings]))
-    XCTAssertEqual(locate([row(45, nil, 66, 20), row(45, nil)]), locate([settings]))
-    XCTAssertNil(locate([row(45, nil, 420, 165), settings]))
-    XCTAssertNil(locate([row(45, nil, 320), settings]))
-    XCTAssertNil(locate([row(45, "General")]))
-    XCTAssertNil(locate([row(45, MacPermission.accessibility.name)]))
-    XCTAssertNil(locate([row(23, MacPermission.screen.name)]))
+  }
+
+  func testOnlyTheDragTileAcceptsMouseEvents() {
+    _ = NSApplication.shared
     let arrow = PermissionDragGuide.panel(interactive: false)
     let tile = PermissionDragGuide.panel(interactive: true)
     defer { arrow.close(); tile.close() }
@@ -216,33 +311,34 @@ import XCTest
     XCTAssertTrue(tile.styleMask.contains(.nonactivatingPanel))
   }
 
-  func testNativePanelsFollowSettingsAndDisappearOnExitOrGrant() async throws {
+  func testNativePanelsFollowSettingsAndDisappearOnExitOrGrant() throws {
     _ = NSApplication.shared
     let x = (NSScreen.screens.map(\.frame.maxX).max() ?? 0) + 3000
     let display = CGRect(x: x, y: 0, width: 1512, height: 945)
     @MainActor final class Fixture {
-      var window: CGRect?
+      var windows: [NSDictionary] = []
       var waiting = true
     }
     let fixture = Fixture()
     let overlay = PermissionDragGuide { permission in
       XCTAssertEqual(permission, .screen)
-      return fixture.window.flatMap { PermissionPlacement(settings: $0, visible: display) }
+      return self.locate(fixture.windows, permission: permission).flatMap {
+        PermissionPlacement(settings: $0, visible: display)
+      }
     }
     defer { overlay.dismiss() }
-    func expect(_ condition: () -> Bool) async throws {
-      for _ in 0..<90 {
-        if condition() { return }
-        try await Task.sleep(for: .milliseconds(20))
-      }
-      XCTAssertTrue(condition())
-    }
-    let frame = CGRect(x: x + 320, y: 85, width: 740, height: 730)
+    let bounds = CGRect(x: x + 320, y: 85, width: 740, height: 730)
+    let settings = window(bounds)
+    let frame = try XCTUnwrap(locate([settings]))
     let layout = try XCTUnwrap(PermissionPlacement(settings: frame, visible: display))
-    overlay.show(.screen, app: url) { fixture.waiting }
+    var scheduled: Timer?
+    overlay.show(.screen, app: url, schedule: { scheduled = $0 }) { fixture.waiting }
+    let timer = try XCTUnwrap(scheduled)
+    timer.fire()
     XCTAssertFalse(overlay.tile.isVisible || overlay.arrow.isVisible)
-    fixture.window = frame
-    try await expect { overlay.tile.isVisible && overlay.arrow.isVisible }
+    fixture.windows = [settings]
+    timer.fire()
+    XCTAssertTrue(overlay.tile.isVisible && overlay.arrow.isVisible)
     XCTAssertEqual(overlay.tile.frame, layout.tile)
     XCTAssertEqual(overlay.arrow.frame, layout.arrow)
     for panel in [overlay.tile, overlay.arrow] {
@@ -251,17 +347,36 @@ import XCTest
       let content = try XCTUnwrap(panel.contentView?.subviews.first)
       XCTAssertEqual(content.frame.size, panel.frame.size)
     }
-    fixture.window = frame.offsetBy(dx: 74, dy: 35)
-    try await expect { overlay.tile.frame == layout.tile.offsetBy(dx: 74, dy: 35) }
+    fixture.windows = [window(bounds.offsetBy(dx: 74, dy: -35))]
+    timer.fire()
+    XCTAssertEqual(overlay.tile.frame, layout.tile.offsetBy(dx: 74, dy: 35))
     XCTAssertEqual(overlay.arrow.frame, layout.arrow.offsetBy(dx: 74, dy: 35))
-    fixture.window = nil
-    try await expect { !overlay.tile.isVisible && !overlay.arrow.isVisible }
-    fixture.window = frame
-    overlay.show(.screen, app: url) { fixture.waiting }
-    try await expect { overlay.tile.isVisible && overlay.arrow.isVisible }
+
+    let sheet = window(bounds.insetBy(dx: 50, dy: 80))
+    fixture.windows = [sheet, settings]
+    timer.fire()
+    XCTAssertFalse(overlay.tile.isVisible || overlay.arrow.isVisible)
+    XCTAssertTrue(timer.isValid)
+    fixture.windows = [settings]
+    timer.fire()
+    XCTAssertTrue(overlay.tile.isVisible && overlay.arrow.isVisible)
+    XCTAssertEqual(overlay.tile.frame, layout.tile)
+    XCTAssertEqual(overlay.arrow.frame, layout.arrow)
+
     fixture.waiting = false
-    try await expect { !overlay.tile.isVisible && !overlay.arrow.isVisible }
+    timer.fire()
+    XCTAssertFalse(timer.isValid)
+    XCTAssertFalse(overlay.tile.isVisible || overlay.arrow.isVisible)
     XCTAssertNil(overlay.tile.contentView)
     XCTAssertNil(overlay.arrow.contentView)
+
+    fixture.waiting = true
+    overlay.show(.screen, app: url, schedule: { scheduled = $0 }) { fixture.waiting }
+    let next = try XCTUnwrap(scheduled)
+    next.fire()
+    XCTAssertTrue(overlay.tile.isVisible && overlay.arrow.isVisible)
+    overlay.dismiss()
+    XCTAssertFalse(next.isValid)
+    XCTAssertFalse(overlay.tile.isVisible || overlay.arrow.isVisible)
   }
 }
