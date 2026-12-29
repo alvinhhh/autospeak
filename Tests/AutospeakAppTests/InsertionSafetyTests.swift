@@ -1,9 +1,190 @@
 import AutospeakCore
+import ApplicationServices
 import CoreGraphics
 import XCTest
 @testable import AutospeakApp
 
 final class InsertionSafetyTests: XCTestCase {
+  @MainActor func testNativeBatchRejectsCompositionOrLostFocusBeforeEdit() throws {
+    var range = CFRange(location: 4, length: 0)
+    let caret = try XCTUnwrap(AXValueCreate(.cfRange, &range))
+    range = CFRange(location: 0, length: 4)
+    let marked = try XCTUnwrap(AXValueCreate(.cfRange, &range))
+    var unsupported = AXError.attributeUnsupported
+    let missing = try XCTUnwrap(AXValueCreate(.axError, &unsupported))
+    var error = AXError.cannotComplete
+    let failed = try XCTUnwrap(AXValueCreate(.axError, &error))
+    let role = "AXTextField"
+    let original: [Any] = ["café", caret, 4, role, missing, missing, true, true]
+    let state = try XCTUnwrap(TextInsertionService.nativeInsertionState(original, role: role))
+    XCTAssertEqual(state.value, "café")
+    XCTAssertEqual(state.selection?.location, 4)
+    XCTAssertEqual(state.characterCount, 4)
+    for (index, value): (Int, Any) in [(0, failed), (1, missing), (2, failed), (3, "AXButton"),
+                                          (4, "AXSecureTextField"), (5, marked), (5, failed), (6, false), (7, false)] {
+      var changed = original
+      changed[index] = value
+      XCTAssertNil(TextInsertionService.nativeInsertionState(changed, role: role), "attribute \(index)")
+    }
+    XCTAssertNil(TextInsertionService.nativeInsertionState([], role: role))
+    XCTAssertNotNil(TextInsertionService.nativeInsertionState(["café", caret, NSNull(), role, NSNull(),
+                                                               caret, missing, missing], role: role))
+  }
+
+  @MainActor func testNativeInsertionRejectsSelectionMovedDuringFinalFocusRead() {
+    let draft = "hello"
+    for changed in [CFRange(location: 0, length: 0), CFRange(location: 3, length: 2)] {
+      var state = TextInsertionService.NativeInsertionState(
+        value: draft, selection: CFRange(location: draft.utf16.count, length: 0))
+      XCTAssertFalse(TextInsertionService.canInsertNative(draft: draft, stillFocused: {
+        state = .init(value: draft, selection: changed)
+        return true
+      }, read: { state }, canEdit: { true }))
+    }
+  }
+
+  @MainActor func testNativeInsertionRejectsContentChangedDuringFinalFocusRead() {
+    let draft = "hello"
+    // Even unchanged length and caret cannot authorize a different value.
+    var state = TextInsertionService.NativeInsertionState(
+      value: draft, selection: CFRange(location: draft.utf16.count, length: 0))
+    XCTAssertFalse(TextInsertionService.canInsertNative(draft: draft, stillFocused: {
+      state = .init(value: "world", selection: CFRange(location: draft.utf16.count, length: 0))
+      return true
+    }, read: { state }, canEdit: { true }))
+  }
+
+  @MainActor func testNativeInsertionRejectsTypingInInitiallyEmptyFieldDuringFinalFocusRead() {
+    for changedSelection in [CFRange(location: 0, length: 0), CFRange(location: 1, length: 0)] {
+      var state = TextInsertionService.NativeInsertionState(
+        value: "", selection: CFRange(location: 0, length: 0), characterCount: 0)
+      XCTAssertFalse(TextInsertionService.canInsertNative(draft: nil, stillFocused: {
+        state = .init(value: "x", selection: changedSelection, characterCount: 1)
+        return true
+      }, read: { state }, canEdit: { true }))
+    }
+  }
+
+  @MainActor func testNativeEmptyInsertionRequiresPositiveEmptyValueAndAnInsertionPoint() {
+    func allowed(_ value: String?, _ selection: CFRange?, count: Int? = nil) -> Bool {
+      TextInsertionService.canInsertNative(draft: nil, stillFocused: { true }, read: {
+        .init(value: value, selection: selection, characterCount: count)
+      }, canEdit: { true })
+    }
+    let start = CFRange(location: 0, length: 0)
+    XCTAssertTrue(allowed("", start))
+    XCTAssertTrue(allowed("", start, count: 0))
+    XCTAssertTrue(allowed(nil, start, count: 0))
+    XCTAssertFalse(allowed(nil, start))
+    XCTAssertFalse(allowed("", nil, count: 0))
+    XCTAssertFalse(allowed(nil, nil, count: 0))
+    XCTAssertFalse(allowed("", CFRange(location: 1, length: 0), count: 0))
+    XCTAssertFalse(allowed("", CFRange(location: 0, length: 1), count: 0))
+    XCTAssertFalse(allowed("", start, count: 1))
+    XCTAssertFalse(allowed("", start, count: -1))
+    // Placeholder labels and web-only structural whitespace are not native emptiness.
+    for value in ["iMessage", "Text Message", " ", "\n", "\u{feff}\n", "draft"] {
+      XCTAssertFalse(allowed(value, start, count: 0))
+    }
+  }
+
+  @MainActor func testNativeDraftInsertionRequiresExactUTF16ValueAndEndCaret() {
+    let draft = "👋 café"
+    func allowed(_ value: String?, _ selection: CFRange?) -> Bool {
+      TextInsertionService.canInsertNative(draft: draft, stillFocused: { true }, read: {
+        .init(value: value, selection: selection)
+      }, canEdit: { true })
+    }
+    let end = CFRange(location: draft.utf16.count, length: 0)
+    XCTAssertTrue(allowed(draft, end))
+    XCTAssertFalse(allowed(nil, end))
+    XCTAssertFalse(allowed(draft, nil))
+    XCTAssertFalse(allowed("👋 cafe\u{301}", end))
+    XCTAssertFalse(allowed(draft + "\n", end))
+    XCTAssertFalse(allowed(draft, CFRange(location: draft.count, length: 0)))
+  }
+
+  @MainActor func testNativeInsertionDoesNotReadAfterFocusLossOrAuthorizeFailedRead() {
+    XCTAssertFalse(TextInsertionService.canInsertNative(draft: nil, stillFocused: { false }, read: {
+      XCTFail("A field without focus must not be read for insertion")
+      return nil
+    }, canEdit: { true }))
+    XCTAssertFalse(TextInsertionService.canInsertNative(
+      draft: nil, stillFocused: { true }, read: { nil }, canEdit: { true }))
+  }
+
+  @MainActor func testNativeInsertionRechecksSafetyAfterBlockingFocusAndStateReads() {
+    var safe = true
+    XCTAssertFalse(TextInsertionService.canInsertNative(draft: nil, stillFocused: {
+      safe = false
+      return true
+    }, read: {
+      XCTFail("A cancelled or secure field must not be read for insertion")
+      return nil
+    }, canEdit: { safe }))
+
+    safe = true
+    XCTAssertFalse(TextInsertionService.canInsertNative(draft: nil, stillFocused: { true }, read: {
+      safe = false
+      return .init(value: "", selection: CFRange(location: 0, length: 0), characterCount: 0)
+    }, canEdit: { safe }))
+  }
+
+  @MainActor func testNativeInsertionRejectsCancellationDuringStateRead() async {
+    let task = Task { @MainActor in
+      TextInsertionService.canInsertNative(draft: nil, stillFocused: { true }, read: {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return .init(value: "", selection: CFRange(location: 0, length: 0), characterCount: 0)
+      }, canEdit: { !Task.isCancelled })
+    }
+    let allowed = await task.value
+    XCTAssertFalse(allowed)
+  }
+
+  @MainActor func testUnchangedNativeDraftAndEmptyFieldCanBeVerified() async {
+    let drafts: [String?] = [nil, "👋 café"]
+    for draft in drafts {
+      var focusReads = 0
+      let value = draft ?? ""
+      let allowed = TextInsertionService.canInsertNative(draft: draft, stillFocused: {
+        focusReads += 1
+        return true
+      }, read: {
+        .init(value: value, selection: CFRange(location: value.utf16.count, length: 0),
+              characterCount: value.utf16.count)
+      }, canEdit: { true })
+      XCTAssertTrue(allowed)
+      XCTAssertEqual(focusReads, 1)
+      let expected = value + " tomorrow"
+      let result = await TextInsertionService.checkEdit(
+        expected: expected, draft: draft, key: nil, allowNewline: false, delays: [.zero], read: { expected })
+      XCTAssertEqual(result, .verified)
+    }
+  }
+
+  @MainActor func testCaretRepairRejectsChangesDuringItsFinalFocusRead() {
+    let draft = "hello"
+    let expected = draft + " there"
+    let oldEnd = CFRange(location: draft.utf16.count, length: 0)
+    let original = TextInsertionService.NativeInsertionState(value: expected, selection: oldEnd)
+    let changes: [TextInsertionService.NativeInsertionState] = [
+      .init(value: expected + "!", selection: oldEnd),
+      .init(value: expected, selection: CFRange(location: 0, length: 0)),
+      .init(value: expected, selection: CFRange(location: 0, length: 2)),
+      .init(value: expected, selection: nil)
+    ]
+    for changed in changes {
+      var state = original
+      XCTAssertFalse(TextInsertionService.shouldAdvanceCaret(
+        draft: draft, expected: expected, stillFocused: {
+          state = changed
+          return true
+        }, read: { state }, canEdit: { true }))
+    }
+    XCTAssertTrue(TextInsertionService.shouldAdvanceCaret(
+      draft: draft, expected: expected, stillFocused: { true }, read: { original }, canEdit: { true }))
+  }
+
   @MainActor func testDelayedEmojiReplacementAfterContinuingADraftDoesNotRetryTheKey() async throws {
     let draft = "I saw it"
     let suffix = " 😭"

@@ -37,6 +37,7 @@ final class TextInsertionService: TextInserting {
     // Direct AXValue changes can leave a web editor's document out of sync with
     // its internal model. Prefer the accepting key's original input path.
     let expected = (snapshot.draft ?? "") + clean
+    let nativeAXEdit = acceptedKey == nil && snapshot.browserURL == nil
     let strategies: [String] = snapshot.axRole == "AXTextArea" || snapshot.browserURL != nil
       ? [kAXSelectedTextAttribute]
       : [kAXValueAttribute, kAXSelectedTextAttribute]
@@ -50,28 +51,35 @@ final class TextInsertionService: TextInserting {
         }
         // AX calls can take long enough for focus to move. Verify the field
         // after the query, before reading its contents and writing.
-        guard !IsSecureEventInputEnabled(),
+        guard !Task.isCancelled, !IsSecureEventInputEnabled(),
               let verified = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: true),
               CFEqual(verified, field) else { return .failed }
       }
-      let selection = AccessibilityTracker.selection(field)
-      if let draft = snapshot.draft {
-        guard let selection, let live = AccessibilityTracker.attr(field, "AXValue") as? String,
-              let current = AccessibilityTracker.draftText(live, selection: selection, web: snapshot.axRole == "AXTextArea"),
-              current.utf16.elementsEqual(draft.utf16)
-        else { return .failed }
-      } else if let selection, selection.length != 0 {
-        return .failed
+      let selection = nativeAXEdit ? nil : AccessibilityTracker.selection(field)
+      if !nativeAXEdit {
+        if let draft = snapshot.draft {
+          guard let selection, let live = AccessibilityTracker.attr(field, "AXValue") as? String,
+                let current = AccessibilityTracker.draftText(live, selection: selection, web: snapshot.axRole == "AXTextArea"),
+                current.utf16.elementsEqual(draft.utf16)
+          else { return .failed }
+        } else if let selection, selection.length != 0 {
+          return .failed
+        }
+        // Selection and value reads can block while focus moves within the
+        // same process. A PID check on the keyboard thread can't catch that.
+        guard Self.stillFocused(field) else { return .failed }
       }
-      // Selection and value reads can block while focus moves within the
-      // same process. A PID check on the keyboard thread can't catch that.
-      guard Self.stillFocused(field) else { return .failed }
       if let acceptedKey {
         guard snapshot.axRole == "AXTextArea", key == kAXSelectedTextAttribute,
               let selection, selection.length == 0,
               acceptedKey.authorize(clean, processID: snapshot.processID) else { return .failed }
       } else {
         let insertion = key == kAXSelectedTextAttribute ? clean : expected
+        if nativeAXEdit {
+          guard Self.canInsertNative(draft: snapshot.draft, stillFocused: { Self.stillFocused(field) }, read: {
+            Self.readNativeInsertionState(field, role: snapshot.axRole)
+          }, canEdit: { !Task.isCancelled && !IsSecureEventInputEnabled() }) else { return .failed }
+        }
         let status = AXUIElementSetAttributeValue(field, key as CFString, insertion as CFString)
         // A timed-out write can still reach the editor. Only an explicit
         // rejection of the attribute permits trying the other strategy.
@@ -89,9 +97,12 @@ final class TextInsertionService: TextInserting {
       switch result {
       case .verified:
         if key == kAXValueAttribute, let draft = snapshot.draft,
-           Self.shouldAdvanceCaret(draft: draft, expected: expected, read: readFocusedValue,
-                                   selection: { AccessibilityTracker.selection(field) }),
-           Self.stillFocused(field) {
+           let live = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: false),
+           CFEqual(live, field),
+           Self.shouldAdvanceCaret(draft: draft, expected: expected,
+                                   stillFocused: { Self.stillFocused(field) },
+                                   read: { Self.readNativeInsertionState(field, role: snapshot.axRole) },
+                                   canEdit: { !Task.isCancelled && !IsSecureEventInputEnabled() }) {
           var end = CFRange(location: expected.utf16.count, length: 0)
           if let range = AXValueCreate(.cfRange, &end) {
             AXUIElementSetAttributeValue(field, "AXSelectedTextRange" as CFString, range)
@@ -122,6 +133,101 @@ final class TextInsertionService: TextInserting {
             AccessibilityTracker.attr(AXUIElementCreateSystemWide(), "AXFocusedUIElement"))
     else { return false }
     return CFEqual(focused, field) && !Task.isCancelled && !IsSecureEventInputEnabled()
+  }
+
+  struct NativeInsertionState {
+    let value: String?
+    let selection: CFRange?
+    let characterCount: Int?
+
+    init(value: String?, selection: CFRange?, characterCount: Int? = nil) {
+      self.value = value
+      self.selection = selection
+      self.characterCount = characterCount
+    }
+  }
+
+  /// Finish the blocking focus check before reading the value and insertion
+  /// point together. No further AX query belongs between this check and the edit.
+  /// AX has no conditional write: a host can still change after the batch read,
+  /// and the host need not return the batch's attributes atomically.
+  static func canInsertNative(
+    draft: String?, stillFocused: () -> Bool, read: () -> NativeInsertionState?, canEdit: () -> Bool
+  ) -> Bool {
+    guard !Task.isCancelled, canEdit(), stillFocused(), !Task.isCancelled, canEdit(),
+          let state = read(), let selection = state.selection, selection.length == 0
+    else { return false }
+    if let draft {
+      guard let value = state.value, value.utf16.elementsEqual(draft.utf16),
+            selection.location == draft.utf16.count,
+            state.characterCount == nil || state.characterCount == draft.utf16.count
+      else { return false }
+    } else {
+      // Match native empty-editor rules. A placeholder is never an empty value;
+      // an unavailable value requires a positive zero count and a known caret.
+      guard selection.location == 0,
+            state.characterCount == nil || state.characterCount == 0,
+            state.value == "" || (state.value == nil && state.characterCount == 0)
+      else { return false }
+    }
+    return !Task.isCancelled && canEdit()
+  }
+
+  private static func readNativeInsertionState(_ field: AXUIElement, role: String) -> NativeInsertionState? {
+    let names = ["AXValue", "AXSelectedTextRange", "AXNumberOfCharacters", "AXRole", "AXSubrole",
+                 "AXMarkedTextRange", "AXFocused", "AXEnabled"]
+    var result: CFArray?
+    guard AXUIElementCopyMultipleAttributeValues(field, names as CFArray, [], &result) == .success,
+          let values = result as? [Any] else { return nil }
+    return nativeInsertionState(values, role: role)
+  }
+
+  static func nativeInsertionState(_ values: [Any], role: String) -> NativeInsertionState? {
+    guard values.count == 8, values[3] as? String == role, role == "AXTextField" || role == "AXTextArea",
+          values[4] as? String != "AXSecureTextField",
+          values[4] is String || unavailableNativeAttribute(values[4]),
+          values[6] as? Bool == true || unavailableNativeAttribute(values[6]),
+          values[7] as? Bool == true || unavailableNativeAttribute(values[7])
+    else { return nil }
+    if !unavailableNativeAttribute(values[5]) {
+      let marked = values[5] as CFTypeRef
+      var range = CFRange()
+      guard CFGetTypeID(marked) == AXValueGetTypeID(),
+            AXValueGetValue(marked as! AXValue, .cfRange, &range), range.length == 0 else { return nil }
+    }
+    let value = values[0] as? String
+    let count = values[2] as? Int
+    guard value != nil || unavailableNativeAttribute(values[0]),
+          count != nil || unavailableNativeAttribute(values[2])
+    else { return nil }
+    let rawRange = values[1] as CFTypeRef
+    var selection = CFRange()
+    guard CFGetTypeID(rawRange) == AXValueGetTypeID(),
+          AXValueGetValue(rawRange as! AXValue, .cfRange, &selection)
+    else { return nil }
+    return NativeInsertionState(value: value, selection: selection, characterCount: count)
+  }
+
+  private static func unavailableNativeAttribute(_ attribute: Any) -> Bool {
+    let value = attribute as CFTypeRef
+    if CFGetTypeID(value) == CFNullGetTypeID() { return true }
+    var error = AXError.success
+    guard CFGetTypeID(value) == AXValueGetTypeID(),
+          AXValueGetValue(value as! AXValue, .axError, &error)
+    else { return false }
+    return error == .attributeUnsupported || error == .noValue
+  }
+
+  static func shouldAdvanceCaret(
+    draft: String, expected: String, stillFocused: () -> Bool,
+    read: () -> NativeInsertionState?, canEdit: () -> Bool
+  ) -> Bool {
+    guard !Task.isCancelled, canEdit(), stillFocused(), !Task.isCancelled, canEdit(),
+          let state = read(),
+          state.characterCount == nil || state.characterCount == expected.utf16.count,
+          shouldAdvanceCaret(draft: draft, expected: expected, read: { state.value }, selection: { state.selection })
+    else { return false }
+    return !Task.isCancelled && canEdit()
   }
 
   /// AXValue can leave the insertion point at the old end. Readback awaited
