@@ -151,6 +151,11 @@ public final class CLIBackend: SuggestionBackend, Sendable {
     public func updateConfig(_ value: AutospeakConfig) { config.withLock { $0 = value } }
 
     public func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
+        try await generateSuggestions(for: request, now: { .now }, runner: { FoundationCodexProcessRunner(textOutput: $0) })
+    }
+
+    func generateSuggestions(for request: SuggestionRequest, now: @Sendable () -> ContinuousClock.Instant,
+                             runner: @Sendable (CLIOutput) -> any CodexProcessRunning) async throws -> SuggestionBundle {
         try Task.checkCancellation()
         let cfg = config.withLock { $0 }
         guard cfg.isEnabled else { throw CancellationError() }
@@ -159,7 +164,7 @@ public final class CLIBackend: SuggestionBackend, Sendable {
 
         // Share the runner's one-day cap across the entire request, including Ollama's model check.
         guard cfg.codexTimeoutSeconds.isFinite, cfg.codexTimeoutSeconds > 0 else { throw CLIError.timedOut }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(min(cfg.codexTimeoutSeconds, 86_400)))
+        let deadline = now().advanced(by: .seconds(min(cfg.codexTimeoutSeconds, 86_400)))
         guard let executable = cfg.provider.executable(custom: cfg.providerExecutable) else {
             try Task.checkCancellation()
             throw CLIError.unavailable(cfg.provider)
@@ -168,7 +173,7 @@ public final class CLIBackend: SuggestionBackend, Sendable {
             @discardableResult
             func remainingTime() throws -> TimeInterval {
                 try Task.checkCancellation()
-                let remaining = ContinuousClock.now.duration(to: deadline)
+                let remaining = now().duration(to: deadline)
                 guard remaining > .zero else { throw CLIError.timedOut }
                 return remaining / .seconds(1)
             }
@@ -179,7 +184,7 @@ public final class CLIBackend: SuggestionBackend, Sendable {
                 let timeout = try remainingTime()
                 let status: Int32
                 do {
-                    status = try await FoundationCodexProcessRunner(textOutput: output).run(
+                    status = try await runner(output).run(
                         executable: executable, arguments: arguments, stdin: input, directory: directory,
                         timeout: timeout).status
                 } catch {

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import AutospeakCore
 
@@ -284,29 +285,48 @@ import XCTest
         catch { XCTFail("Canceled request reported \(error)") }
     }
 
+    private struct TimedOllama: CodexProcessRunning {
+        struct State {
+            var now = ContinuousClock.now
+            var commands = [String]()
+            var timeouts = [TimeInterval]()
+        }
+        let state: OSAllocatedUnfairLock<State>
+        let preflight: Duration
+        let output: CLIOutput
+
+        func run(executable: URL, arguments: [String], stdin: Data, directory: URL,
+                 timeout: TimeInterval) async throws -> (status: Int32, stderr: String) {
+            let command = try XCTUnwrap(arguments.first)
+            state.withLock {
+                $0.commands.append(command)
+                $0.timeouts.append(timeout)
+                $0.now += command == "show" ? preflight : .milliseconds(700)
+            }
+            // A process can report success even if draining the final bytes took too long.
+            if command == "run" { output.append(Array(#"{"suggestions":["too late"]}"#.utf8)[...]) }
+            return (0, "")
+        }
+    }
+
     func testOllamaPreflightAndGenerationShareRequestTimeout() async throws {
-        let cli = try fixture(#"""
-        if [ "$1" = show ]; then
-          sleep 0.6
-          exit 0
-        fi
-        test "$1" = run
-        : > "$0.started"
-        sleep 0.7
-        : > "$0.finished"
-        printf '%s\n' '{"suggestions":["too late"]}'
-        """#)
         var config = AutospeakConfig()
         config.provider = .ollama
         config.providerModel = "offline-model"
-        config.providerExecutable = cli.path
+        config.providerExecutable = try fixture("exit 1").path
         config.codexTimeoutSeconds = 1
-        do {
-            _ = try await CLIBackend(config: config).generateSuggestions(for: request())
-            XCTFail("Preflight and generation exceeded the request timeout")
-        } catch CLIError.timedOut {}
-        XCTAssertTrue(FileManager.default.fileExists(atPath: cli.path + ".started"), "Preflight must succeed")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: cli.path + ".finished"), "Generation got a fresh timeout")
+        let backend = CLIBackend(config: config)
+        for preflight in [Duration.milliseconds(600), .seconds(1)] {
+            let state = OSAllocatedUnfairLock(initialState: TimedOllama.State())
+            do {
+                _ = try await backend.generateSuggestions(for: request(), now: { state.withLock { $0.now } },
+                    runner: { TimedOllama(state: state, preflight: preflight, output: $0) })
+                XCTFail("Preflight and generation exceeded the request timeout")
+            } catch CLIError.timedOut {}
+            let result = state.withLock { $0 }
+            XCTAssertEqual(result.commands, preflight < .seconds(1) ? ["show", "run"] : ["show"])
+            XCTAssertEqual(result.timeouts, preflight < .seconds(1) ? [1, 0.4] : [1])
+        }
     }
 
     func testInvalidTimeoutDoesNotLaunchPreflight() async throws {
