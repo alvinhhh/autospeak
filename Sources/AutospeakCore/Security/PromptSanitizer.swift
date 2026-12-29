@@ -19,6 +19,10 @@ public struct PromptSanitizer: Sendable {
         String(value.unicodeScalars.filter { isAllowedScalar($0, allowNewlines: true) })
     }
 
+    static func endsInSpace(_ draft: String) -> Bool {
+        draft.unicodeScalars.last { isAllowedScalar($0, allowNewlines: false) }?.properties.isWhitespace == true
+    }
+
     public static func sanitizeSingleLinePreserveEmoji(_ value: String) -> String {
         var source = value
         let ascii = source.withUTF8 { bytes -> String? in
@@ -125,12 +129,20 @@ public struct PromptSanitizer: Sendable {
     }
 
     public static func sanitizeGhostSuggestion(_ raw: String, maxCharacters: Int) -> String {
-        var value = sanitizeSingleLinePreserveEmoji(raw)
+        let value = suggestionLine(raw, draft: nil)
+        return String(value.prefix(max(0, maxCharacters))).trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func suggestionLine(_ raw: String, draft: DraftCompletion.Prefix?) -> String {
+        let value = sanitizeSingleLinePreserveEmoji(raw)
+        // Unwrap a quoted response only when the quotes aren't part of
+        // the draft. The writer may have typed the opening quote.
+        if let draft, value.starts(with: draft.text) { return value }
         let pairs: [Character: Character] = ["\"": "\"", "'": "'", "“": "”", "‘": "’"]
         if value.count >= 2, let first = value.first, pairs[first] == value.last {
-            value = String(value.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+            return String(value.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
         }
-        return String(value.prefix(max(0, maxCharacters))).trimmingCharacters(in: .whitespaces)
+        return value
     }
 
     public static func sanitizeBundle(_ bundle: SuggestionBundle, maxGhostCharacters: Int,
@@ -145,17 +157,17 @@ public struct PromptSanitizer: Sendable {
             return sanitizeGhostSuggestion(safe, maxCharacters: limit)
         }
         let filter = request.map(ReplyFilter.init(request:))
+        let draft = request?.draftPrefix.flatMap { $0.isEmpty ? nil : DraftCompletion.Prefix($0) }
         var seen = filter?.incomingCopies ?? []
         let sanitizedSuggestions: [ReplySuggestion] = bundle.suggestions.prefix(maxSuggestions).compactMap { item in
-            let full = sanitizeGhostSuggestion(item.text, maxCharacters: .max)
+            let full = suggestionLine(item.text, draft: draft)
             guard !full.isEmpty else { return nil }
             let text = String(full.prefix(max(0, maxGhostCharacters))).trimmingCharacters(in: .whitespaces)
             guard !text.isEmpty, text == full || !privacy.containsSensitivePatterns(in: text) else { return nil }
             if let filter {
                 guard filter.accepts(item.text, as: full),
                       text == full || !filter.incomingCopies.contains(ReplyFilter.identity(full)) else { return nil }
-                if let draft = request?.draftPrefix, !draft.isEmpty,
-                   DraftCompletion.suffix(of: text, after: draft) == nil { return nil }
+                if let draft, draft.suffix(of: text) == nil { return nil }
                 let key = ReplyFilter.identity(text)
                 guard !key.isEmpty, seen.insert(key).inserted else { return nil }
             } else if privacy.containsSensitivePatterns(in: item.text) || privacy.containsSensitivePatterns(in: full) {

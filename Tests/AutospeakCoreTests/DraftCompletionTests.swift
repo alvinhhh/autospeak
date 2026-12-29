@@ -53,6 +53,16 @@ final class DraftCompletionTests: XCTestCase {
         }
     }
 
+    func testEndingFitsWhatWillActuallyBeAppendedToTheEditor() {
+        for hidden in ["\u{200B}", "\u{FEFF}", "\u{202C}"] {
+            let draft = "tomorr " + hidden
+            XCTAssertNil(DraftCompletion.suffix(of: "tomorrow", after: draft))
+            XCTAssertEqual(DraftCompletion.suffix(of: "okay then", after: "okay " + hidden), "then")
+            XCTAssertEqual(DraftCompletion.suffix(of: "tomorrow", after: "tomorr" + hidden), "ow")
+        }
+        XCTAssertNil(DraftCompletion.suffix(of: "ok now", after: "ok\n"))
+    }
+
     func testInsertionPreservesNormalizedLeadingWhitespaceOnlyWhenContinuing() {
         for whitespace in [" ", "  ", "\t", "\u{a0}", "\u{2003}"] {
             XCTAssertEqual(DraftCompletion.cleanInsertion(whitespace + "friend", continuing: true), " friend")

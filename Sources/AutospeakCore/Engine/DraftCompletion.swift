@@ -17,15 +17,17 @@ public enum DraftCompletion {
         Prefix(draft).suffix(of: completion)
     }
 
-    private struct Prefix {
+    struct Prefix {
+        let original: String
         let text: String
         let length: Int
         let endsInWhitespace: Bool
 
         init(_ draft: String) {
+            original = draft
             text = PromptSanitizer.sanitizeSingleLinePreserveEmoji(draft)
             length = text.count
-            endsInWhitespace = draft.last?.isWhitespace == true
+            endsInWhitespace = PromptSanitizer.endsInSpace(draft)
         }
 
         func suffix(of completion: String) -> String? {
@@ -37,7 +39,16 @@ public enum DraftCompletion {
                 guard tail.first?.isWhitespace == true else { return nil }
                 tail = tail.drop(while: \.isWhitespace)
             }
-            return tail.isEmpty ? nil : String(tail)
+            guard !tail.isEmpty else { return nil }
+            // Providers check the whole suggestion. If the editor kept any
+            // extra spaces or hidden characters, check that exact join too.
+            if !full[..<tail.startIndex].utf8.elementsEqual(original.utf8) {
+                let inserted = original + tail
+                guard !original.contains(where: \.isNewline),
+                      PromptSanitizer.sanitizeSingleLinePreserveEmoji(inserted) == full,
+                      !PrivacyGuard().containsSensitivePatterns(in: inserted) else { return nil }
+            }
+            return String(tail)
         }
     }
 

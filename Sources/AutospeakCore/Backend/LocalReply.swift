@@ -242,7 +242,10 @@ struct LocalReply {
             } else {
                 candidate = fields[3] + answer
             }
-            var text = PromptSanitizer.sanitizeGhostSuggestion(candidate, maxCharacters: .max)
+            // Quotes in a draft suffix can complete a contraction or quoted text.
+            var text = draft.isEmpty
+                ? PromptSanitizer.sanitizeGhostSuggestion(candidate, maxCharacters: .max)
+                : PromptSanitizer.sanitizeSingleLinePreserveEmoji(candidate)
             guard text.count <= limit else { return nil }
             if draft.isEmpty, text.lowercased().hasPrefix("hey, ") { text.removeFirst(5) }
             guard !text.isEmpty else { return nil }
