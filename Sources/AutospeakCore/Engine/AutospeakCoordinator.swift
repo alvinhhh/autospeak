@@ -638,30 +638,39 @@ import Foundation
     }
 
     /// Some editors briefly detach the list of messages during layout without
-    /// moving focus. A single empty read would otherwise permanently remove a
-    /// manually requested reply. Read the list once more only for the same
-    /// verified editor. A changed post, including a sent reply, never waits.
-    private func recheckInlineText(for snapshot: FocusedComposerSnapshot, generation: UInt64) async throws -> CapturedWindowContext {
+    /// moving focus. Retry once for a visible reply or a completed reply
+    /// awaiting verification. A changed post, including a sent reply, never waits.
+    private func recheckInlineText(for snapshot: FocusedComposerSnapshot, generation: UInt64,
+                                   finishing fingerprint: String? = nil,
+                                   needsPatch: Bool = false) async throws -> CapturedWindowContext {
         let check = pageCheck
+        func read() async throws -> CapturedWindowContext {
+            if needsPatch { return try await capturer.captureContext(for: snapshot, includePNGData: false) }
+            return try await capturer.recheckText(for: snapshot)
+        }
+        func canRetry() -> Bool {
+            guard !Task.isCancelled, pageCheck == check, generation == detector.generationID, !isDetailsOpen,
+                  snapshot.matchesComposer(activeSnapshot) else { return false }
+            if let fingerprint {
+                guard isGenerating, isCapturing, self.fingerprint(snapshot) == fingerprint else { return false }
+            } else if bundleGenerationID != generation || !isGhostVisible {
+                return false
+            }
+            return matchesLiveFocus(snapshot, requireInlineTarget: true)
+        }
         let missing: Result<CapturedWindowContext, AutospeakError>
         do {
-            let fresh = try await capturer.recheckText(for: snapshot)
-            guard fresh.page?.messages.isEmpty == true else { return fresh }
+            let fresh = try await read()
+            guard fresh.page?.messages.isEmpty ?? fresh.transcript.isEmpty else { return fresh }
             missing = .success(fresh)
         } catch let error as AutospeakError {
             guard case .captureUnavailable = error else { throw error }
             missing = .failure(error)
         }
-        guard !Task.isCancelled, pageCheck == check, snapshot.matchesComposer(activeSnapshot),
-              generation == detector.generationID, bundleGenerationID == generation,
-              isGhostVisible, !isDetailsOpen, let ticket = ticket(for: snapshot, restoringEditor: true),
-              matchesLiveFocus(snapshot, requireInlineTarget: true) else { return try missing.get() }
+        guard canRetry(), let ticket = ticket(for: snapshot, restoringEditor: true) else { return try missing.get() }
         try await Task.sleep(for: .milliseconds(45))
-        guard pageCheck == check, snapshot.matchesComposer(activeSnapshot),
-              generation == detector.generationID, bundleGenerationID == generation, isGhostVisible,
-              !isDetailsOpen, clock() < ticket.expires, matchesLiveFocus(snapshot, requireInlineTarget: true)
-        else { return try missing.get() }
-        return try await capturer.recheckText(for: snapshot)
+        guard canRetry(), clock() < ticket.expires else { return try missing.get() }
+        return try await read()
     }
 
     /// AX change notifications are hints. Only a verified change to the in-window
@@ -809,7 +818,7 @@ import Foundation
         if preparationEnabled {
             prepared.observe(chat: chat, revision: history.latestIsOutgoing || history.checkedPage == nil ? nil : history.textFingerprint)
         }
-        if dismissedFingerprint != hash { dismissedFingerprint = nil }
+        if !transcript.isEmpty, dismissedFingerprint != hash { dismissedFingerprint = nil }
         if unavailablePreviewHash != hash { unavailablePreviewHash = nil }
         if (transcript.isEmpty && snapshot.draft == nil) || (bundleTranscriptFingerprint != nil && bundleTranscriptFingerprint != hash) {
             detector.restartDebounce()
@@ -1159,9 +1168,11 @@ import Foundation
             // row and content check as Tab when the field already has a patch.
             isCapturing = true
             var fresh: CapturedWindowContext?
+            let finishing = requireInlineTarget ? normalizedFingerprint : nil
             do {
                 if latestComposerPatch == nil {
-                    fresh = try await capturer.captureContext(for: snapshot, includePNGData: false)
+                    fresh = try await recheckInlineText(for: snapshot, generation: generation,
+                                                        finishing: finishing, needsPatch: true)
                 } else if await samePage(as: generation) {
                     fresh = nil
                 } else {
@@ -1173,7 +1184,7 @@ import Foundation
                         clearMemory()
                         return
                     }
-                    fresh = try await recheckInlineText(for: snapshot, generation: generation)
+                    fresh = try await recheckInlineText(for: snapshot, generation: generation, finishing: finishing)
                 }
             } catch AutospeakError.captureUnavailable where requireInlineTarget && activeSnapshot?.focusesPreview(snapshot) == true {
                 // Gaining focus can detach the old message list during the read.
@@ -1190,9 +1201,8 @@ import Foundation
                 }
                 changedBeforeFocus = recordBeforeFocus(fresh, for: snapshot, fingerprint: normalizedFingerprint)
                 snapshot = focused
-                fresh = try await (latestComposerPatch == nil
-                    ? capturer.captureContext(for: snapshot, includePNGData: false)
-                    : recheckInlineText(for: snapshot, generation: generation))
+                fresh = try await recheckInlineText(for: snapshot, generation: generation,
+                                                    finishing: finishing, needsPatch: latestComposerPatch == nil)
             }
             guard generation == detector.generationID, !Task.isCancelled else { return }
             guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {

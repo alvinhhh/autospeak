@@ -55,30 +55,43 @@ import os
     }
     var recheck: CheckedContinuation<Void, Never>?
     var holdRecheck = false
-    enum ReadGap { case empty, unavailable, denied, sent, page([ChatMessage]) }
+    var heldRead: CheckedContinuation<Void, Never>?
+    var holdReadAt: Int?
+    enum ReadGap { case missingPage, empty, unavailable, denied, sent, page([ChatMessage]) }
     var gaps = [ReadGap]()
+    var captureGaps = [ReadGap]()
     let patch = CGContext(data: nil, width: 16, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
     func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
         reads += 1
+        await holdReadIfNeeded()
+        if !captureGaps.isEmpty { return try context(for: captureGaps.removeFirst()) }
         return .init(transcript: "", page: .init(messages: messages), composerBackgroundPatch: patch)
     }
     func recheckText(for snapshot: FocusedComposerSnapshot) async throws -> CapturedWindowContext {
         checkedEditors.append(snapshot)
+        await holdReadIfNeeded()
         if holdRecheck {
             holdRecheck = false
             await withCheckedContinuation { recheck = $0 }
         }
-        if !gaps.isEmpty {
-            switch gaps.removeFirst() {
-            case .empty: return .init(transcript: "", page: .init(messages: []))
-            case .unavailable: throw AutospeakError.captureUnavailable("Transcript still loading")
-            case .denied: throw AutospeakError.privacyBlocked("Permission denied")
-            case .sent: return .init(transcript: "", page: .init(messages: messages + [.init("Done", author: .me, id: "sent")]))
-            case .page(let rows): return .init(transcript: "", page: .init(messages: rows))
-            }
-        }
+        if !gaps.isEmpty { return try context(for: gaps.removeFirst()) }
         return .init(transcript: "", page: .init(messages: messages))
+    }
+    private func holdReadIfNeeded() async {
+        guard holdReadAt == reads + checks else { return }
+        holdReadAt = nil
+        await withCheckedContinuation { heldRead = $0 }
+    }
+    private func context(for gap: ReadGap) throws -> CapturedWindowContext {
+        switch gap {
+        case .missingPage: return .init(transcript: "", page: nil)
+        case .empty: return .init(transcript: "", page: .init(messages: []))
+        case .unavailable: throw AutospeakError.captureUnavailable("Transcript still loading")
+        case .denied: throw AutospeakError.privacyBlocked("Permission denied")
+        case .sent: return .init(transcript: "", page: .init(messages: messages + [.init("Done", author: .me, id: "sent")]))
+        case .page(let rows): return .init(transcript: "", page: .init(messages: rows))
+        }
     }
     func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
         inserted.append(text)
@@ -750,6 +763,50 @@ final class TemporaryReplyTests: XCTestCase {
         XCTAssertEqual(chat.primary.calls, 2)
     }
 
+    @MainActor func testEscapeSurvivesMissingPageAndCacheExpiryUntilTheTurnChanges() async throws {
+        for gap in [ActiveChat.ReadGap.missingPage, .empty, .unavailable] {
+            let chat = ActiveChat()
+            let c = chat.coordinator()
+            c.allowsLocalPreparation = { false }
+            await c.handleFocusUpdate(chat.current)
+            await c.pollCaptureIfNeeded()
+            let dismissed = try XCTUnwrap(c.activeDisplayedToken)
+            XCTAssertEqual(dismissed.text, "primary")
+            await c.handleKeyEvent(.escape)
+            XCTAssertNil(c.activeDisplayedToken)
+
+            let checks = chat.checks
+            chat.gaps = [gap]
+            await c.pollCaptureIfNeeded()
+            XCTAssertGreaterThan(chat.checks, checks, "\(gap)")
+            XCTAssertTrue(chat.gaps.isEmpty, "\(gap)")
+            XCTAssertNil(c.activeGhostText, "\(gap)")
+            XCTAssertNil(c.activeDisplayedToken, "\(gap)")
+            XCTAssertEqual(chat.primary.calls, 1, "\(gap)")
+
+            chat.clock.withLock { $0.addTimeInterval(620) }
+            for _ in 0..<3 {
+                await c.pollCaptureIfNeeded()
+                XCTAssertNil(c.activeGhostText, "\(gap)")
+                XCTAssertNil(c.activeDisplayedToken, "\(gap)")
+                XCTAssertEqual(chat.primary.calls, 1, "\(gap)")
+                XCTAssertEqual(c.requestCount, 1, "\(gap)")
+            }
+            await c.handleKeyEvent(.tab(modifiers: []), expectedToken: dismissed)
+            XCTAssertTrue(chat.inserted.isEmpty, "\(gap)")
+
+            chat.messages.append(.init("What about a jazz album?", author: .other, id: "2"))
+            await c.pollCaptureIfNeeded(incomingHint: true)
+            XCTAssertEqual(c.activeGhostText, "primary", "\(gap)")
+            XCTAssertNotNil(c.activeDisplayedToken, "\(gap)")
+            XCTAssertNotEqual(c.activeDisplayedToken, dismissed, "\(gap)")
+            XCTAssertEqual(chat.primary.calls, 2, "\(gap)")
+            XCTAssertEqual(c.requestCount, 2, "\(gap)")
+            XCTAssertEqual(chat.local.calls, 0, "\(gap)")
+            XCTAssertFalse(c.isBusy, "\(gap)")
+        }
+    }
+
     @MainActor func testEscapeDuringPageCheckDoesNotReopenTheSameReply() async throws {
         let chat = ActiveChat()
         let c = chat.coordinator(enabled: false)
@@ -1013,6 +1070,139 @@ final class TemporaryReplyTests: XCTestCase {
             XCTAssertEqual(chat.checks, count + 1)
             await c.handleKeyEvent(.tab(modifiers: []), expectedToken: chosen)
             XCTAssertEqual(chat.inserted, ["primary 2"])
+        }
+    }
+
+    @MainActor func testFirstPrimaryReplyRecoversOneMissingFinalReadWithoutAnotherRequest() async throws {
+        for hasPatch in [false, true] {
+            for gap in [ActiveChat.ReadGap.empty, .unavailable] {
+                let label = "\(hasPatch ? "text" : "capture") / \(gap)"
+                let chat = ActiveChat()
+                let c = chat.coordinator(enabled: hasPatch)
+                c.allowsLocalPreparation = { false }
+                let request = await chat.start(c)
+                defer { chat.primary.finish() }
+                try await chat.waitFor { chat.primary.wait != nil }
+                XCTAssertNil(c.currentBundle, label)
+                XCTAssertNil(c.activeGhostText, label)
+                XCTAssertNil(c.activeDisplayedToken, label)
+                XCTAssertFalse(c.showingTemporaryReply, label)
+                XCTAssertEqual(c.latestComposerPatch != nil, hasPatch, label)
+                let reads = chat.reads
+                let checks = chat.checks
+                if hasPatch { chat.gaps = [gap] }
+                else { chat.captureGaps = [gap] }
+
+                chat.primary.finish()
+                await request.value
+
+                XCTAssertEqual(chat.reads - reads, hasPatch ? 0 : 2, label)
+                XCTAssertEqual(chat.checks - checks, hasPatch ? 2 : 0, label)
+                XCTAssertTrue(chat.gaps.isEmpty && chat.captureGaps.isEmpty, label)
+                XCTAssertNotNil(c.latestComposerPatch, label)
+                XCTAssertEqual(c.activeGhostText, "primary", label)
+                XCTAssertEqual(c.activeDisplayedToken?.text, "primary", label)
+                XCTAssertEqual(c.keyAction(for: .tab(modifiers: [])), .consumeAndAcceptSuggestion(index: 0, text: "primary"), label)
+                XCTAssertFalse(c.showingTemporaryReply, label)
+                XCTAssertFalse(c.isBusy, label)
+                XCTAssertEqual(chat.primary.calls, 1, label)
+                XCTAssertEqual(c.requestCount, 1, label)
+                XCTAssertEqual(chat.local.calls, 0, label)
+                XCTAssertTrue(chat.inserted.isEmpty, label)
+            }
+        }
+    }
+
+    @MainActor func testFirstPrimaryReplyRetryCannotCrossEditorGenerationOrTurn() async throws {
+        enum Change: CaseIterable { case editor, changedPost, replacedPost, answered, escape }
+        for hasPatch in [false, true] {
+            for gap in [ActiveChat.ReadGap.empty, .unavailable] {
+                for change in Change.allCases {
+                    let label = "\(hasPatch ? "text" : "capture") / \(gap) / \(change)"
+                    let chat = ActiveChat()
+                    let c = chat.coordinator(enabled: hasPatch)
+                    c.allowsLocalPreparation = { false }
+                    let request = await chat.start(c)
+                    defer {
+                        chat.primary.finish()
+                        chat.heldRead?.resume()
+                        chat.heldRead = nil
+                    }
+                    try await chat.waitFor { chat.primary.wait != nil }
+                    let reads = chat.reads
+                    let checks = chat.checks
+                    chat.holdReadAt = reads + checks + 2
+                    if hasPatch { chat.gaps = [gap] }
+                    else { chat.captureGaps = [gap] }
+                    chat.primary.finish()
+                    try await chat.waitFor { chat.heldRead != nil || !c.isBusy }
+                    let retry = try XCTUnwrap(chat.heldRead, label)
+                    chat.heldRead = nil
+                    XCTAssertNil(c.activeGhostText, label)
+                    XCTAssertNil(c.activeDisplayedToken, label)
+                    XCTAssertTrue(c.currentDisplayedTokens.isEmpty, label)
+
+                    switch change {
+                    case .editor: chat.current = composerFixture(title: "Another chat")
+                    case .changedPost: chat.messages = [.init("Never mind, a different question", author: .other, id: "1")]
+                    case .replacedPost: chat.messages = [.init(chat.messages[0].text, author: .other, id: "2")]
+                    case .answered: chat.messages.append(.init("Already answered", author: .me, id: "2"))
+                    case .escape: await c.handleKeyEvent(.escape)
+                    }
+                    retry.resume()
+                    await request.value
+
+                    XCTAssertEqual(chat.reads - reads, hasPatch ? 0 : 2, label)
+                    XCTAssertEqual(chat.checks - checks, hasPatch ? 2 : 0, label)
+                    XCTAssertNil(c.activeGhostText, label)
+                    XCTAssertNil(c.activeDisplayedToken, label)
+                    XCTAssertTrue(c.currentDisplayedTokens.isEmpty, label)
+                    XCTAssertFalse(c.showingTemporaryReply, label)
+                    XCTAssertFalse(c.isBusy, label)
+                    XCTAssertEqual(chat.primary.calls, 1, label)
+                    XCTAssertEqual(c.requestCount, 1, label)
+                    XCTAssertEqual(chat.local.calls, 0, label)
+                    XCTAssertTrue(chat.inserted.isEmpty, label)
+                }
+            }
+        }
+    }
+
+    @MainActor func testFirstPrimaryReplyRetryStopsForRepeatedGapsDenialOrExpiredContext() async throws {
+        for hasPatch in [false, true] {
+            for event in ["repeated gaps", "denied", "expired context"] {
+                let label = "\(hasPatch ? "text" : "capture") / \(event)"
+                let chat = ActiveChat()
+                let c = chat.coordinator(enabled: hasPatch)
+                c.config.conversation.historyMinutes = 10
+                c.allowsLocalPreparation = { false }
+                let request = await chat.start(c)
+                defer { chat.primary.finish() }
+                try await chat.waitFor { chat.primary.wait != nil }
+                let reads = chat.reads
+                let checks = chat.checks
+                let gaps: [ActiveChat.ReadGap] = event == "repeated gaps" ? [.empty, .unavailable]
+                    : event == "denied" ? [.denied] : [.empty]
+                if hasPatch { chat.gaps = gaps }
+                else { chat.captureGaps = gaps }
+                if event == "expired context" { chat.clock.withLock { $0.addTimeInterval(620) } }
+
+                chat.primary.finish()
+                await request.value
+
+                let expected = event == "repeated gaps" ? 2 : 1
+                XCTAssertEqual(chat.reads - reads, hasPatch ? 0 : expected, label)
+                XCTAssertEqual(chat.checks - checks, hasPatch ? expected : 0, label)
+                XCTAssertTrue(chat.gaps.isEmpty && chat.captureGaps.isEmpty, label)
+                XCTAssertNil(c.activeGhostText, label)
+                XCTAssertNil(c.activeDisplayedToken, label)
+                XCTAssertTrue(c.currentDisplayedTokens.isEmpty, label)
+                XCTAssertFalse(c.isBusy, label)
+                XCTAssertEqual(chat.primary.calls, 1, label)
+                XCTAssertEqual(c.requestCount, 1, label)
+                XCTAssertEqual(chat.local.calls, 0, label)
+                XCTAssertTrue(chat.inserted.isEmpty, label)
+            }
         }
     }
 
