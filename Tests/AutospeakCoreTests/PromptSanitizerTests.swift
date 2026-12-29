@@ -2,6 +2,18 @@ import XCTest
 @testable import AutospeakCore
 
 final class PromptSanitizerTests: XCTestCase {
+    func testMediaInstructionsRequireVerifiedAttachment() {
+        for verified in [true, false] {
+            for media: ChatMessage.Media? in [nil, .gif] {
+                let request = SuggestionRequest(generationID: 1, app: .discord, windowTitle: "",
+                    ocrTranscript: "[Other] [Shared a GIF]", mode: .ambientGhost,
+                    hasSpeakerLabels: verified, targetMedia: media)
+                let prompt = PromptSanitizer.buildPrompt(for: request, customStylePrompt: "")
+                XCTAssertEqual(prompt.contains("target is a media share"), verified && media != nil)
+            }
+        }
+    }
+
     func testOnlyNewestIncomingLineIsInsideReplyTarget() throws {
         let context = "[Speaker 1] an earlier question?"
         let final = "[Speaker 2] [Shared a GIF]"

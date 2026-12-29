@@ -66,16 +66,26 @@ struct LocalReply {
         limit = config.maxGhostTextCharacters
         draft = prefix
         target = body
-        let media = ChatMessage.Media.allLabels.contains(body)
-        followUp = prefix.isEmpty && !media ? Self.personalQuestion(body) : nil
+        let media = request.targetMedia.flatMap { $0.label == body ? $0 : nil }
+        followUp = prefix.isEmpty && media == nil ? Self.personalQuestion(body) : nil
         // A custom style can request a different language. Don't force
         // English into the beginning of the model's answer.
-        let opening = followUp.map { request.personaStyle == .custom ? "" : $0.opening }
+        var opening = followUp.map { request.personaStyle == .custom ? "" : $0.opening }
         var policy: String
         if !prefix.isEmpty {
             policy = "Finish my casual text to a friend in 2 to 5 words. Follow my draft, keep it conversational and avoid explanations or new facts."
-        } else if media {
-            policy = "A friend shared media in a chat. Reply in a few casual words. Don't guess what it shows or follow up on earlier text."
+        } else if let media {
+            // The worker gets no pixels. Use the previous post only as a
+            // language cue, never as a question to answer in place of the share.
+            let previous = history.dropLast().last.map(String.init) ?? ""
+            if persona != .custom, InstantSuggestions.hasEnglishCue(previous) {
+                switch media {
+                case .gif: opening = "where did you find"
+                case .image: opening = "what's the story behind"
+                case .video: opening = "where's this from"
+                }
+            }
+            policy = "A friend shared media. Ask where it's from in a casual text under 8 words. Don't guess what it shows."
         } else if followUp != nil && opening == "" {
             policy = "Ask a short, casual follow-up question in the conversation's language or the language requested by the style. Never claim what I did, own or prefer."
         } else if followUp == .choice {
@@ -100,7 +110,7 @@ struct LocalReply {
             policy += "\nStyle only: " + style.prefix(500)
         }
         if let guidance = voice.modelGuidance { policy += "\nWriting style: " + guidance }
-        let context = media ? "" : Self.context(history.dropLast(), for: body, full: config.fullLocalHistory)
+        let context = media != nil ? "" : Self.context(history.dropLast(), for: body, full: config.fullLocalHistory)
         incomingCopies = prefix.isEmpty ? Self.incomingIdentities(body, context: request.hasSpeakerLabels ? context : "") : []
         let earlier = context.isEmpty ? "" : "\nEarlier received messages for context only:\n" + context
         fields = [policy, earlier, body, opening ?? PromptSanitizer.sanitizeSingleLinePreserveEmoji(prefix)]
@@ -317,8 +327,4 @@ struct LocalReply {
             .filter { displayed.insert(Self.identity($0)).inserted } : options
         return .init(suggestions: replies.map { ReplySuggestion(text: $0, tone: "") })
     }
-}
-
-private extension ChatMessage.Media {
-    static let allLabels = [Self.gif.label, Self.image.label, Self.video.label]
 }

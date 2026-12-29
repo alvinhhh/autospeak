@@ -376,6 +376,8 @@ public struct SuggestionRequest: Equatable, Sendable {
     public let personaStyle: ReplyPersonaStyle
     public let voice: PersonalVoice?
     public let hasSpeakerLabels: Bool
+    /// Structural media metadata for the newest verified incoming turn.
+    public let targetMedia: ChatMessage.Media?
     /// Optional PNG-encoded window screenshot (only attached for `moreDetails` / `steerOrAsk` when enabled).
     public let screenshotPNGData: Data?
 
@@ -391,6 +393,7 @@ public struct SuggestionRequest: Equatable, Sendable {
         personaStyle: ReplyPersonaStyle = .casualLowercase,
         voice: PersonalVoice? = nil,
         hasSpeakerLabels: Bool = false,
+        targetMedia: ChatMessage.Media? = nil,
         screenshotPNGData: Data? = nil
     ) {
         self.generationID = generationID
@@ -404,6 +407,7 @@ public struct SuggestionRequest: Equatable, Sendable {
         self.personaStyle = personaStyle
         self.voice = voice
         self.hasSpeakerLabels = hasSpeakerLabels
+        self.targetMedia = hasSpeakerLabels ? targetMedia : nil
         self.screenshotPNGData = screenshotPNGData
     }
 }

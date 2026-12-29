@@ -381,7 +381,7 @@ import Foundation
             generationID: currentGenerationID, app: app, windowTitle: "", ocrTranscript: transcript,
             contextCharacterLimit: config.conversation.characterLimit, draftPrefix: nil, mode: .ambientGhost,
             personaStyle: config.personaStyle, voice: config.conversation.matchMyStyle ? history.voice : nil,
-            hasSpeakerLabels: true
+            hasSpeakerLabels: true, targetMedia: history.turns.last?.media
         )
         _ = prepared.start(entry, provider: localBackend, request: request, localDelay: .seconds(delay),
                            permitsBackgroundStart: { [weak self] in self?.allowsLocalPreparation() == true }) { [weak self] in
@@ -1116,6 +1116,7 @@ import Foundation
                 personaStyle: config.personaStyle,
                 voice: config.conversation.matchMyStyle ? history.voice : nil,
                 hasSpeakerLabels: contextSummary?.isScreenText == false,
+                targetMedia: history.turns.last?.media,
                 screenshotPNGData: png ? screenshot : nil
             )
             RuntimeDiagnostics.record("Coordinator", "Generating suggestions")

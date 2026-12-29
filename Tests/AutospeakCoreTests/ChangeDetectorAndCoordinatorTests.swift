@@ -265,6 +265,146 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         }
     }
 
+    @MainActor func testTargetMediaDistinguishesVerifiedPostsFromIdenticalTypedLabelsAcrossRequestModes() async throws {
+        for media in [ChatMessage.Media.gif, .image, .video] {
+            var verifiedRequest: SuggestionRequest?
+            for verified in [true, false] {
+                let chat = ChatFixture()
+                var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+                config.conversation.instantSuggestions = false
+                config.conversation.historyMinutes = 0
+                chat.page = .init(messages: [
+                    .init("sounds good to me", author: .me, id: "a"),
+                    .init("i can do that", author: .me, id: "b"),
+                    .init("see you there", author: .me, id: "c"),
+                    .init(media.label, author: .participant("guest"), id: "target", media: verified ? media : nil)
+                ])
+                let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+                await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+                await c.pollCaptureIfNeeded()
+                await c.handleKeyEvent(.keyR(modifiers: .option))
+                await c.handleKeyEvent(.keyD(modifiers: .option))
+                await c.refreshDetails()
+                await c.submitSteeringPrompt("shorter")
+                XCTAssertEqual(chat.requests.map(\.mode), [.ambientGhost, .ambientGhost, .moreDetails, .moreDetails, .steerOrAsk])
+                for request in chat.requests {
+                    XCTAssertEqual(request.targetMedia, verified ? media : nil)
+                    XCTAssertEqual(request.ocrTranscript, "[Speaker 1] " + media.label)
+                    XCTAssertTrue(request.hasSpeakerLabels)
+                    XCTAssertEqual(request.voice?.sampleCount, 3)
+                    XCTAssertEqual(request.personaStyle, config.personaStyle)
+                }
+                let request = try XCTUnwrap(chat.requests.first)
+                if verified {
+                    verifiedRequest = request
+                } else {
+                    let original = try XCTUnwrap(verifiedRequest)
+                    XCTAssertEqual(request.ocrTranscript, original.ocrTranscript)
+                    XCTAssertEqual(request.voice, original.voice)
+                }
+            }
+        }
+    }
+
+    @MainActor func testTargetMediaRequiresTheNewestCompleteKnownIncomingTurn() async throws {
+        let media = ChatMessage("", author: .other, id: "media", media: .gif)
+        // Only the last included incoming turn is the reply target. A status
+        // row, the writer's own post, or a limit on older rows cannot change it.
+        let cases: [(page: ConversationPage?, screenText: String, expected: ChatMessage.Media?)] = [
+            (.init(messages: [media, .init("what do you think?", author: .other, id: "new")]), "screen", nil),
+            (.init(messages: [media, .init("status", author: .unknown)]), "screen", .gif),
+            (.init(messages: [media, .init("", author: .unknown, media: .image)]), "screen", .gif),
+            (.init(messages: [media, .init("already replied", author: .me)]), "screen", .gif),
+            (.init(messages: [media], reachedReadLimit: true), "screen", .gif),
+            (.init(messages: [.init(String(repeating: "earlier ", count: 100), author: .other), media]), "screen", .gif),
+            (.init(messages: [media, .init(String(repeating: "latest ", count: 100), author: .other)]), "screen", nil),
+            (.init(messages: [.init("plain message", author: .other)]), ChatMessage.Media.gif.label, nil),
+            (nil, ChatMessage.Media.gif.label, nil),
+            (nil, "plain screen text", nil)
+        ]
+        for (index, scenario) in cases.enumerated() {
+            let chat = ChatFixture()
+            var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+            config.conversation.instantSuggestions = false
+            config.conversation.contextCharacters = 500
+            chat.page = .init(messages: [media])
+            let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+            await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.first?.targetMedia, .gif)
+            chat.page = scenario.page
+            chat.transcriptToReturn = scenario.screenText
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            XCTAssertEqual(chat.requests.count, 2, "case \(index)")
+            XCTAssertEqual(try XCTUnwrap(chat.requests.last).targetMedia, scenario.expected, "case \(index)")
+        }
+    }
+
+    @MainActor func testTargetMediaDoesNotSurviveExpiredHistory() async throws {
+        let start = Date(timeIntervalSince1970: 10_000)
+        let time = OSAllocatedUnfairLock(initialState: start)
+        let chat = ChatFixture()
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.instantSuggestions = false
+        config.conversation.historyMinutes = 1
+        config.conversation.continueWhileTyping = true
+        chat.page = .init(messages: [.init("", author: .other, sentAt: start, id: "media", media: .gif)])
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat,
+                                     clock: { time.withLock { $0 } })
+        let field = UUID()
+        await c.handleFocusUpdate(draftSnapshot(nil, id: field))
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.first?.targetMedia, .gif)
+        time.withLock { $0.addTimeInterval(61) }
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(chat.requests.count, 1)
+        await c.handleFocusUpdate(draftSnapshot("I think", id: field))
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(chat.requests.count, 2)
+        let request = try XCTUnwrap(chat.requests.last)
+        XCTAssertEqual(request.ocrTranscript, "")
+        XCTAssertNil(request.targetMedia)
+    }
+
+    @MainActor func testPreparedDepartureCarriesOnlyVerifiedTargetMedia() async throws {
+        for verified in [true, false] {
+            let chat = ChatFixture(), local = ChatFixture()
+            let start = Date(timeIntervalSince1970: 10_000)
+            var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+            config.usesLocalModel = true
+            config.conversation.instantSuggestions = false
+            config.conversation.prepareRecentReplies = true
+            config.conversation.localEmptyDelay = 0.01
+            chat.page = .init(messages: [
+                .init(ChatMessage.Media.gif.label, author: .other, sentAt: start, id: "target", media: verified ? .gif : nil)
+            ])
+            let c = AutospeakCoordinator(config: config, backend: chat, localBackend: local, capturer: chat, inserter: chat,
+                                         clock: { start })
+            c.allowsLocalPreparation = { true }
+            await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+            await c.pollCaptureIfNeeded()
+            XCTAssertTrue(c.awaitingDebounce)
+            XCTAssertTrue(local.requests.isEmpty)
+            let started = expectation(description: "Prepared request started")
+            local.onRequest = {
+                local.suspended?.resume()
+                local.suspended = nil
+                started.fulfill()
+            }
+            c.leaveForAnotherApp()
+            let result = await XCTWaiter.fulfillment(of: [started], timeout: 2)
+            XCTAssertEqual(result, .completed)
+            let request = try XCTUnwrap(local.requests.first)
+            XCTAssertEqual(local.requests.count, 1)
+            XCTAssertEqual(request.targetMedia, verified ? .gif : nil)
+            XCTAssertEqual(request.ocrTranscript, "[Other] " + ChatMessage.Media.gif.label)
+            XCTAssertTrue(request.hasSpeakerLabels)
+            XCTAssertTrue(chat.requests.isEmpty)
+            c.clearMemory()
+            local.onRequest = nil
+        }
+    }
+
     @MainActor func testDetailsDoesNotReattachRedactedTextWhenItsLabelScrollsAway() async throws {
         let chat = ChatFixture()
         var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)

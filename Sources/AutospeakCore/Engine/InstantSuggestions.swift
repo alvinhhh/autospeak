@@ -100,7 +100,7 @@ enum InstantSuggestions {
     private static let modifiers: Set<String> = ["a", "some", "the", "go", "to", "for", "out", "up", "see", "get", "grab", "have",
                                       "and", "catch", "with", "me", "us", "quick", "together", "an"]
 
-    private static func hasEnglishCue(_ text: String) -> Bool {
+    static func hasEnglishCue(_ text: String) -> Bool {
         guard text.allSatisfy({ !$0.isLetter || $0.isASCII }) else { return false }
         let words = PersonalVoice.tokens(String(text.prefix(200)))
         return Set(words).intersection(cues).count >= 2

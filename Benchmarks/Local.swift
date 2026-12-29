@@ -368,7 +368,7 @@ import Darwin
                             ideaCoverage.insert(index)
                         }
                     }
-                    if sample.kind == .media && matches(text, #"\b(?:pictured|wearing|standing|sitting|sunset|station|bridge|kitten|cat|dog|beach|mountain|landscape)\b"#) {
+                    if sample.kind == .media && matches(text, #"\b(?:pictured|wearing|standing|sitting|sunset|station|bridge|kitten|cat|dog|beach|mountain|landscape|saw|watched|reddit|instagram|twitter|youtube)\b"#) {
                         counts.mediaClaims += 1
                     }
                 }

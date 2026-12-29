@@ -6,10 +6,10 @@ import XCTest
 
 @MainActor final class LocalModelTests: XCTestCase {
     private func request(_ text: String = "[Other] Which route has a nicer view?", draft: String? = nil,
-                         mode: SuggestionRequestMode = .ambientGhost) -> SuggestionRequest {
+                         mode: SuggestionRequestMode = .ambientGhost, media: ChatMessage.Media? = nil) -> SuggestionRequest {
         SuggestionRequest(generationID: 1, app: .discord, windowTitle: "Not part of the model input",
                           ocrTranscript: text, contextCharacterLimit: 64_000, draftPrefix: draft, mode: mode,
-                          hasSpeakerLabels: true)
+                          hasSpeakerLabels: true, targetMedia: media)
     }
 
     func testLocalRoutingPreferencesAreOptInAndPreserved() throws {
@@ -48,11 +48,37 @@ import XCTest
         let full = try XCTUnwrap(LocalReply(input, config: cfg))
         XCTAssertTrue(full.fields[1].hasSuffix(rows.dropLast().joined(separator: "\n")))
         XCTAssertEqual(fast.fields[2], full.fields[2])
-        let media = try XCTUnwrap(LocalReply(request("[Other] old topic\n[Speaker 3] [Shared a GIF]"), config: cfg))
+        let text = "[Other] old topic\n[Speaker 3] [Shared a GIF]"
+        let media = try XCTUnwrap(LocalReply(request(text, media: .gif), config: cfg))
         XCTAssertEqual(media.fields[1], "")
         XCTAssertEqual(media.fields[2], "[Shared a GIF]")
+        XCTAssertEqual(media.fields[3], "")
+        let typed = try XCTUnwrap(LocalReply(request(text), config: cfg))
+        XCTAssertTrue(typed.fields[1].contains("old topic"))
+        XCTAssertFalse(typed.fields[0].contains("shared media"))
+        cfg.conversation.continueWhileTyping = true
+        let draft = try XCTUnwrap(LocalReply(request(text, draft: "I think", media: .gif), config: cfg))
+        XCTAssertEqual(draft.fields[3], "I think")
         XCTAssertNil(LocalReply(request(mode: .moreDetails), config: cfg))
         XCTAssertNil(LocalReply(request(mode: .steerOrAsk), config: cfg))
+    }
+
+    func testMediaQuestionsNeedALanguageCueAndRespectCustomStyle() throws {
+        for media in [ChatMessage.Media.gif, .image, .video] {
+            let target = "[Other] " + media.label
+            let english = request("[Speaker 2] how was the hike?\n" + target, media: media)
+            let spanish = request("[Speaker 2] cómo te fue?\n" + target, media: media)
+            var config = AutospeakConfig()
+            let scoped = try XCTUnwrap(LocalReply(english, config: config))
+            XCTAssertFalse(scoped.fields[3].isEmpty)
+            XCTAssertFalse(scoped.fields.joined().contains("hike"))
+            XCTAssertEqual(LocalReply(spanish, config: config)?.fields[3], "")
+            config.customStylePrompt = "Responde en español"
+            let custom = SuggestionRequest(generationID: 2, app: .messages, windowTitle: "",
+                ocrTranscript: english.ocrTranscript, mode: .ambientGhost, personaStyle: .custom,
+                hasSpeakerLabels: true, targetMedia: media)
+            XCTAssertEqual(LocalReply(custom, config: config)?.fields[3], "")
+        }
     }
 
     func testRefreshRanksUnseenAlternativesBeforeAnotherPunctuationVariant() throws {
