@@ -1,0 +1,66 @@
+{
+  "allowedBrowserChatHosts" : [
+    "web.whatsapp.com",
+    "messenger.com",
+    "app.slack.com",
+    "www.messenger.com"
+  ],
+  "attachScreenshotForDetails" : false,
+  "codexTimeoutSeconds" : 25,
+  "conversationPreferences" : {
+    "automaticSuggestions" : false,
+    "contextCharacters" : 16000,
+    "continueWhileTyping" : true,
+    "historyMinutes" : 37,
+    "includeUndatedVisible" : true,
+    "prepareUnanswered" : false,
+    "refreshSeconds" : 1.5
+  },
+  "customStylePrompt" : "",
+  "debounceSeconds" : 0.75,
+  "enabledApps" : [
+    "messages"
+  ],
+  "enabledBrowserBundleIDs" : [
+    "com.apple.Safari",
+    "com.microsoft.edgemac",
+    "com.brave.Browser",
+    "company.thebrowser.Browser",
+    "com.google.Chrome",
+    "org.mozilla.firefox"
+  ],
+  "excludedBundleIDs" : [
+    "com.apple.Passwords",
+    "com.apple.SystemSettings",
+    "com.apple.systempreferences",
+    "com.apple.keychainaccess",
+    "com.bitwarden.desktop",
+    "com.1password.1password",
+    "com.agilebits.onepassword7"
+  ],
+  "excludedTitleKeywords" : [
+    "private browsing",
+    "incognito",
+    "inprivate",
+    "password",
+    "sign in",
+    "log in",
+    "two-factor",
+    "2fa",
+    "bank",
+    "wallet",
+    "recovery phrase",
+    "seed phrase"
+  ],
+  "interimReplies" : true,
+  "isEnabled" : false,
+  "localInline" : true,
+  "maxGhostTextCharacters" : 140,
+  "minimumRequestIntervalSeconds" : 2,
+  "personaStyle" : "casual_lowercase",
+  "providerModels" : {
+    "claude" : "sonnet"
+  },
+  "remoteRefresh" : false,
+  "selectedCLI" : "claude"
+}

@@ -96,6 +96,70 @@ import XCTest
       isSecureField: false, isEmpty: true, placeholderValue: "iMessage", processID: 1234)
   }
 
+  func testSaved071ProfileKeepsRoutingAndShortcutsThroughPermissionRecovery() async throws {
+    let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("Fixtures/Settings-0.7.1.json")
+    let bytes = try Data(contentsOf: file)
+    let name = "AutospeakUpgradeTests." + UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+    defer { defaults.removePersistentDomain(forName: name) }
+    defaults.set(bytes, forKey: ConfigStore.key)
+    let saved = ConfigStore.load(defaults)
+    let launch = SetupLaunch(saved: defaults.object(forKey: ConfigStore.key) != nil,
+                             corrupted: saved.corruptedSavedData, started: false, simulated: false)
+    XCTAssertFalse(launch.needsSetup)
+    let settings = saved.config
+    XCTAssertFalse(settings.isEnabled)
+    XCTAssertEqual(settings.enabledApps, [.messages])
+    XCTAssertEqual(settings.debounceSeconds, 0.75)
+    XCTAssertEqual(settings.provider, .claude)
+    XCTAssertEqual(settings.providerModel, "sonnet")
+    XCTAssertTrue(settings.usesLocalModel && settings.refreshesOnDevice && settings.temporaryLocalReplies)
+    XCTAssertEqual(settings.conversation.historyMinutes, 37)
+    XCTAssertFalse(settings.conversation.automaticSuggestions)
+    XCTAssertFalse(settings.conversation.prepareRecentReplies)
+    XCTAssertTrue(settings.conversation.continueWhileTyping)
+    XCTAssertFalse(settings.attachScreenshotForDetails)
+
+    let local = RecoveryServices(), cli = RecoveryServices()
+    let coordinator = AutospeakCoordinator(config: settings, backend: cli, localBackend: local,
+                                           capturer: local, inserter: local)
+    let recovery = MenuPermissionRecovery()
+    func check(_ access: SystemAccess) -> Bool {
+      recovery.apply(access, coordinator: coordinator, guide: nil, session: nil,
+                     startTracking: {}, stopTracking: {}, record: { _, _ in })
+    }
+    XCTAssertFalse(check(missing))
+    XCTAssertFalse(check(ready))
+    XCTAssertEqual(coordinator.config, settings)
+    XCTAssertEqual(local.captures, 0)
+    var enabled = settings
+    enabled.isEnabled = true
+    coordinator.config = enabled
+    XCTAssertTrue(check(ready))
+    await coordinator.handleFocusUpdate(snapshot())
+    await coordinator.pollCaptureIfNeeded()
+    XCTAssertEqual(local.requests + cli.requests, 0)
+    await coordinator.handleKeyEvent(.keyR(modifiers: .option))
+    let token = try XCTUnwrap(coordinator.activeDisplayedToken)
+    XCTAssertEqual(local.requests, 1)
+    XCTAssertEqual(cli.requests, 0)
+    XCTAssertFalse(check(missing))
+    XCTAssertTrue(check(ready))
+    await coordinator.handleFocusUpdate(snapshot())
+    let stale = await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
+    XCTAssertEqual(stale, .passThrough)
+    await coordinator.handleKeyEvent(.keyR(modifiers: .option))
+    XCTAssertNotNil(coordinator.activeDisplayedToken)
+    await coordinator.handleKeyEvent(.escape)
+    XCTAssertNil(coordinator.activeDisplayedToken)
+    await coordinator.handleKeyEvent(.keyD(modifiers: .option))
+    XCTAssertTrue(coordinator.isDetailsOpen)
+    XCTAssertEqual(cli.requests, 1)
+    XCTAssertEqual(coordinator.config, enabled)
+    XCTAssertEqual(defaults.data(forKey: ConfigStore.key), bytes)
+  }
+
   func testRevocationCancelsPendingReplyAndRestorationRejectsItsLateCompletion() async throws {
     for revoked in [SystemAccess(accessibility: false, recording: true),
                     SystemAccess(accessibility: true, recording: false), missing] {

@@ -84,9 +84,18 @@ verify_slice() {
     }' >&2 || fail "Invalid $arch load commands in $binary"
 }
 
+# Keep official upgrades on the public signing team for permission continuity.
+verify_release_team() {
+  codesign --verify --strict --all-architectures \
+    '-R=anchor apple generic and certificate leaf[subject.OU] = "4CQS5J4848" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$1"
+}
+
 verify_app() {
-  local app="$1" mode="$2" architecture="$3" binary unwanted
+  local app="$1" mode="$2" architecture="$3" binary unwanted arch signature
+  local -a slices=("$architecture")
+  if [[ "$architecture" == universal ]]; then slices=(arm64 x86_64); fi
   codesign --verify --deep --strict --all-architectures '-R=identifier "com.alvin.autospeak"' "$app"
+  if [[ "$mode" == release ]]; then verify_release_team "$app"; fi
   [[ "$(plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist")" == 14.0 ]] || fail "Expected macOS 14.0 minimum."
   unwanted="$(find "$app" \( -name .build -o -name .swiftpm -o -name '*.dSYM' -o -name '*.swiftmodule' \
     -o -name .env -o -name 'com.alvin.autospeak.plist' -o -iname '*.gguf' \) -print)"
@@ -95,19 +104,22 @@ verify_app() {
                 "$app/Contents/Frameworks/llama.framework/Versions/A/llama"; do
     if [[ "$architecture" == universal ]]; then
       xcrun lipo "$binary" -verify_arch arm64 x86_64
-      verify_slice "$binary" arm64
-      verify_slice "$binary" x86_64
     else
       [[ "$(xcrun lipo -archs "$binary")" == "$architecture" ]] || fail "Wrong architecture for $binary"
-      verify_slice "$binary" "$architecture"
     fi
     if [[ "$mode" == release ]]; then
-      local signature
-      signature="$(codesign -dvvv "$binary" 2>&1)"
-      grep -q '^Authority=Developer ID Application:' <<< "$signature" || fail "Invalid distribution signature on $binary"
-      grep -q '^Timestamp=' <<< "$signature" || fail "No secure timestamp on $binary"
-      grep -q '(runtime)' <<< "$signature" || fail "Missing hardened runtime on $binary"
+      verify_release_team "$binary"
     fi
+    for arch in "${slices[@]}"; do
+      verify_slice "$binary" "$arch"
+      if [[ "$mode" == release ]]; then
+        signature="$(codesign -dvvv --arch "$arch" "$binary" 2>&1)"
+        grep -q '^Authority=Developer ID Application:' <<< "$signature" || fail "Invalid distribution signature on $binary ($arch)"
+        grep -Fxq 'TeamIdentifier=4CQS5J4848' <<< "$signature" || fail "Unexpected signing team on $binary ($arch)"
+        grep -q '^Timestamp=' <<< "$signature" || fail "No secure timestamp on $binary ($arch)"
+        grep -q '(runtime)' <<< "$signature" || fail "Missing hardened runtime on $binary ($arch)"
+      fi
+    done
   done
   [[ "$(plutil -extract CFBundleVersion raw -o - "$app/Contents/Info.plist")" == "$build_number" ]] || fail "Unexpected build number"
   [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" == "$version" ]] || fail "Unexpected app version"
@@ -252,13 +264,16 @@ verify_image() (
   mkdir "$verification_mount"
   if [[ "$mode" == release ]]; then
     xcrun stapler validate "$image"
-    codesign --verify --strict "$image"
+    verify_release_team "$image"
     spctl --assess --type open --context context:primary-signature --verbose=2 "$image"
   fi
   hdiutil verify -quiet "$image"
   hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$verification_mount" "$image"
   verification_attached=true
   verify_image_layout "$verification_mount"
+  if [[ "$mode" == release ]]; then
+    verify_app "$verification_mount/Autospeak.app" "$mode" "$architecture"
+  fi
   [[ "$("$verification_mount/Autospeak.app/Contents/MacOS/AutospeakApp" --check-install-location)" == move ]] \
     || fail "The mounted app would skip the installation guide."
   mkdir "$verification_dir/copied"

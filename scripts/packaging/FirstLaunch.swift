@@ -6,12 +6,19 @@ import AutospeakCore
   static let bundleID = "com.alvin.autospeak"
   enum Phase: String { case installer, installed, seed, replaced }
 
-  static var fixture: AutospeakConfig {
-    var settings = AutospeakConfig(isEnabled: false, enabledApps: [.messages], debounceSeconds: 0.75)
-    settings.conversation.automaticSuggestions = false
-    settings.conversation.historyMinutes = 37
-    settings.usesLocalModel = true
-    return settings
+  // Use the bytes written by the previous release, even if the current
+  // encoder or its defaults change. The workflow runs from the project root.
+  static func previousSettings() throws -> (bytes: Data, config: AutospeakConfig) {
+    let data = try Data(contentsOf: URL(fileURLWithPath: "Tests/Fixtures/Settings-0.7.1.json"))
+    let settings = try JSONDecoder().decode(AutospeakConfig.self, from: data)
+    guard !settings.isEnabled, settings.enabledApps == [.messages], settings.usesLocalModel,
+          settings.temporaryLocalReplies, settings.refreshesOnDevice,
+          settings.provider == .claude, settings.providerModel == "sonnet",
+          !settings.conversation.automaticSuggestions, !settings.conversation.prepareRecentReplies,
+          settings.conversation.continueWhileTyping, settings.conversation.historyMinutes == 37 else {
+      throw Failure("Could not restore the 0.7.1 profile")
+    }
+    return (data, settings)
   }
 
   static func verifyProfile(_ phase: Phase) throws {
@@ -20,8 +27,9 @@ import AutospeakCore
       throw Failure("Setup advanced without input")
     }
     if phase == .replaced {
+      let original = try previousSettings().config
       guard let data = saved?["AutospeakConfig"] as? Data,
-            try JSONDecoder().decode(AutospeakConfig.self, from: data) == fixture else {
+            try JSONDecoder().decode(AutospeakConfig.self, from: data) == original else {
         throw Failure("The saved settings changed during reinstallation")
       }
     } else if saved?["AutospeakConfig"] != nil {
@@ -50,10 +58,10 @@ import AutospeakCore
     try verifyProfile(phase)
     if phase == .seed {
       guard let defaults = UserDefaults(suiteName: bundleID) else { throw Failure("Cannot open test preferences") }
-      defaults.set(try JSONEncoder().encode(fixture), forKey: "AutospeakConfig")
+      defaults.set(try previousSettings().bytes, forKey: "AutospeakConfig")
       guard defaults.synchronize() else { throw Failure("Cannot save test preferences") }
       try verifyProfile(.replaced)
-      print("Saved a paused profile with custom app, model and history settings.")
+      print("Saved the paused 0.7.1 profile.")
       return
     }
 

@@ -73,7 +73,7 @@ The [README](README.md) and [guide](docs/guide.md) use jsDelivr links pinned to 
 
 ## Build a release
 
-Update `CFBundleShortVersionString` and increment `CFBundleVersion` in [Info.plist](scripts/packaging/Info.plist). Keep the bundle identifier and signing team stable for upgrades. Commit and push the tested source revision before publishing the corresponding image.
+Update `CFBundleShortVersionString` and increment `CFBundleVersion` in [Info.plist](scripts/packaging/Info.plist). Keep the bundle identifier and signing team stable for upgrades. Official releases require the same Developer ID team as 0.7.1 (`4CQS5J4848`). The verifier checks the disk image and every architecture of the app, helper and framework before running the mounted app. Local test builds accept development and ad hoc signatures. Commit and push the tested source revision before publishing the corresponding image.
 
 ~~~sh
 export AUTOSPEAK_NOTARY_PROFILE=Autospeak
@@ -101,7 +101,7 @@ It checks the signed image and the copied app, including their notarization tick
 
 In GitHub Actions, run **Verify macOS release** from main for the matching app version. Leave the release ID and digest blank to build native test images and run the offline test suite. Supply both values to verify a signed distribution image, including a draft. GitHub requires push access to read a draft, so the manual job requests that permission. The download step uses the job token for draft files and anonymous HTTPS for published files. Checkout does not persist credentials. The application runs in a separate step without the token in its environment.
 
-Each disposable Mac opens the install guide on the disk image, installs the verified copy in Applications under a different owner and checks that Launch Services opens Setup. It then saves a paused test profile, replaces the installed app with a fresh copy of the same version and checks that the settings survive. The workflow has no Developer ID credentials and never submits or publishes an image.
+Each disposable Mac opens the install guide on the disk image, installs the verified copy in Applications under a different owner and checks that Launch Services opens Setup. It then loads a [paused profile written by 0.7.1](Tests/Fixtures/Settings-0.7.1.json), replaces the installed app with another copy of the candidate and checks the settings before launch, during setup and after quitting. Check an actual upgrade from the previous signed app separately to confirm that macOS retains its permissions. The workflow has no Developer ID credentials and never submits or publishes an image.
 
 Select **Download and test the optional model** to check the full on-device path on Intel and Apple silicon. Each disposable Mac downloads 731 MB, verifies the model and uses the installed helper to replay fictional chats. The test checks replies, draft completions, reuse of cached results and silence after sending. It fails on any attempted cloud fallback. Leave this option off to verify the installer without downloading weights.
 

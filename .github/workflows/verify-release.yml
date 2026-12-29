@@ -135,7 +135,7 @@ jobs:
           "$RUNNER_TEMP/launch" installed
           exit "$guide"
 
-      - name: Replace the installed copy and verify settings survive
+      - name: Replace the installed copy and verify 0.7.1 settings survive
         shell: bash
         run: |
           set -euo pipefail
