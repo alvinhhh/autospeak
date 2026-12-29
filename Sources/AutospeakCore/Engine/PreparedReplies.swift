@@ -33,6 +33,7 @@ import Foundation
         var away: Bool
         var started: Bool
         var rejoined = false
+        var preview: [ReplySuggestion]?
 
         var needsExpiry: Bool { away || rejoined }
     }
@@ -111,13 +112,14 @@ import Foundation
         scheduleExpiry()
     }
 
-    func ready(for ticket: Ticket) -> SuggestionBundle? {
+    func ready(for ticket: Ticket) -> (replies: SuggestionBundle, expires: Date)? {
         guard let index = recent.firstIndex(where: { $0.ticket.matches(ticket) }) else { return nil }
         let item = recent[index]
-        guard min(item.ticket.expires, ticket.expires) > clock() else { return nil }
+        let end = min(item.ticket.expires, ticket.expires)
+        guard end > clock() else { return nil }
         // Refresh eviction order only. A busy conversation must still age out.
         if index != recent.count - 1 { recent.append(recent.remove(at: index)) }
-        return item.replies
+        return (item.replies, end)
     }
 
     /// The foreground can rejoin the same work after a fresh read. It will
@@ -184,11 +186,25 @@ import Foundation
         }
     }
 
-    func leave() {
+    func leave(preview: [ReplySuggestion]? = nil, verifiedFor ticket: Ticket? = nil) {
         guard let job = pending, !job.away else { return }
         guard job.started, job.ticket.expires > clock() else { cancelPending(); return }
+        if let ticket, ticket.matches(job.ticket) {
+            pending?.ticket.expires = min(job.ticket.expires, ticket.expires)
+            pending?.preview = preview
+        }
         pending?.away = true
         scheduleExpiry()
+    }
+
+    /// A preview belongs to a running request, never to the ready cache.
+    /// Transfer it back only after rejoining that exact turn.
+    func takePreview(for ticket: Ticket) -> [ReplySuggestion]? {
+        guard let job = pending, job.rejoined, !job.away, !job.task.isCancelled,
+              job.ticket.matches(ticket), min(job.ticket.expires, ticket.expires) > clock(),
+              let preview = job.preview, !preview.isEmpty else { return nil }
+        pending?.preview = nil
+        return preview
     }
 
     func interruptForeground() {

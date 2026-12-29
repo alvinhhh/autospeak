@@ -1,4 +1,5 @@
 import AutospeakCore
+import Combine
 import CoreGraphics
 import Darwin
 import Foundation
@@ -88,8 +89,119 @@ private struct Usage {
     }
 }
 
+// These backends only consume the fictional Chat pages. A primary stays open
+// through several departures; the local delay models a small inference cost.
+@MainActor private final class RejoinGate {
+    private var waiting: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var released = false
+    private(set) var timeouts = 0
+
+    func wait() async throws {
+        try Task.checkCancellation()
+        if released { return }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                waiting[id] = continuation
+                DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                    guard let self, let pending = self.waiting.removeValue(forKey: id) else { return }
+                    self.timeouts += 1
+                    pending.resume(throwing: NSError(domain: "rejoin primary gate timed out", code: 6))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.waiting.removeValue(forKey: id)?.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    func release() {
+        released = true
+        let pending = Array(waiting.values)
+        waiting.removeAll()
+        for continuation in pending { continuation.resume() }
+    }
+}
+
+@MainActor private final class RejoinBackend: SuggestionBackend {
+    static let previewDelayMS = 3.0
+    let chat: Chat
+    let gate: RejoinGate?
+    let worker: LocalSuggestionBackend?
+    private(set) var calls = 0, bytes = 0, completions = 0
+
+    init(chat: Chat, gate: RejoinGate? = nil, worker: LocalSuggestionBackend? = nil) {
+        self.chat = chat
+        self.gate = gate
+        self.worker = worker
+    }
+
+    func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
+        precondition(request.ocrTranscript.contains(chat.samples[chat.index].2))
+        let text = gate == nil ? "preview \(chat.index)-\(chat.revision)" : chat.expected
+        calls += 1
+        if let worker {
+            let result = try await worker.generateSuggestions(for: request)
+            try Task.checkCancellation()
+            completions += 1
+            return result
+        }
+        bytes += PromptSanitizer.buildPrompt(for: request, customStylePrompt: "").utf8.count
+        if let gate {
+            try await gate.wait()
+        } else {
+            // Simulated work, never a signal that another task has finished.
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.previewDelayMS / 1_000) {
+                    continuation.resume()
+                }
+            }
+        }
+        try Task.checkCancellation()
+        completions += 1
+        return .init(suggestions: [.init(text: text, tone: "casual")])
+    }
+}
+
+// Observe after the coordinator's published changes have finished. The timeout
+// also bounds missing-state regressions without polling or scheduler sleeps.
+@MainActor private final class RejoinObservation {
+    private let ready: @MainActor () -> Bool
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var observation: AnyCancellable?
+
+    init(ready: @escaping @MainActor () -> Bool) { self.ready = ready }
+
+    func wait(on coordinator: AutospeakCoordinator) async -> Bool {
+        if ready() { return true }
+        defer { observation?.cancel() }
+        return await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            observation = coordinator.objectWillChange.sink { [weak self] in
+                Task { @MainActor [weak self] in self?.check() }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.finish(false) }
+            check()
+        }
+    }
+
+    private func check() { if ready() { finish(true) } }
+    private func finish(_ value: Bool) {
+        let pending = continuation
+        continuation = nil
+        observation?.cancel()
+        observation = nil
+        pending?.resume(returning: value)
+    }
+}
+
 @main private struct Switching {
     @MainActor static func main() async throws {
+        if CommandLine.arguments.contains("--rejoin") {
+            try await rejoin()
+            return
+        }
         let local = CommandLine.arguments.contains("--local")
         let changing = CommandLine.arguments.contains("--changing")
         let count = changing ? (local ? 18 : 270) : (local ? 12 : 300)
@@ -174,5 +286,176 @@ private struct Usage {
             let reply = try await visit(i)
             guard reply == nil else { exit(1) }
         }
+    }
+
+    @MainActor private static func rejoin() async throws {
+        let chat = Chat()
+        let rounds = 4
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.usesLocalModel = false
+        config.temporaryLocalReplies = true
+        config.conversation.instantSuggestions = false
+        config.conversation.continueWhileTyping = true
+        config.conversation.prepareRecentReplies = true
+        let local = CommandLine.arguments.contains("--local")
+        let app = local ? Bundle(path: CommandLine.arguments[1]) : nil
+        if local && app == nil { exit(2) }
+        let worker = app.map { LocalSuggestionBackend(config: config, application: $0) }
+        defer { worker?.unload() }
+        var workerID: UInt64?
+        var repeatCPU = 0.0
+        var attempts = 0, restored = 0, missing = 0, initialPreviews = 0, finals = 0
+        var heldChecks = 0, lostWhileHeld = 0, observationTimeouts = 0, gateTimeouts = 0
+        var mainCalls = 0, previewCalls = 0, mainBytes = 0, previewBytes = 0
+        var mainRequests = 0, localRequests = 0, unexpectedAwayRequests = 0, leakedReplies = 0
+        var mainCompletions = 0, previewCompletions = 0, errors = 0
+        var previewTimes: [Double] = [], rejoinTimes: [Double] = [], verifiedTimes: [Double] = [], finalTimes: [Double] = []
+        let start = Usage()
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        func milliseconds(since stamp: UInt64) -> Double {
+            Double(DispatchTime.now().uptimeNanoseconds - stamp) / 1e6
+        }
+
+        for index in chat.samples.indices {
+            chat.index = index
+            let gate = RejoinGate()
+            let primary = RejoinBackend(chat: chat, gate: gate)
+            let preview = RejoinBackend(chat: chat, worker: worker)
+            let c = AutospeakCoordinator(config: config, backend: primary, localBackend: preview,
+                                         capturer: chat, inserter: chat)
+            let expectedFinal = chat.expected
+            var operations: [Task<Void, Never>] = []
+            func startVisit() async {
+                await c.handleFocusUpdate(chat.snapshot())
+                operations.append(Task { @MainActor in await c.pollCaptureIfNeeded() })
+            }
+            func wait(_ ready: @escaping @MainActor () -> Bool) async -> Bool {
+                let result = await RejoinObservation(ready: ready).wait(on: c)
+                if !result { observationTimeouts += 1 }
+                return result
+            }
+            func checkHeldPreview(_ expectedPreview: String) async {
+                await c.checkIncomingWhileGenerating()
+                heldChecks += 1
+                if c.activeGhostText != expectedPreview || !c.showingTemporaryReply || primary.completions != 0 {
+                    lostWhileHeld += 1
+                }
+            }
+            let initialStamp = DispatchTime.now().uptimeNanoseconds
+            await startVisit()
+            if await wait({ c.activeGhostText != nil && c.showingTemporaryReply && primary.calls == 1 }) {
+                initialPreviews += 1
+                previewTimes.append(milliseconds(since: initialStamp))
+            }
+            let expectedPreview = local ? c.activeGhostText ?? "" : "preview \(index)-0"
+            await checkHeldPreview(expectedPreview)
+            let repeatStart = app.flatMap(WorkerUsage.memory)
+            if local {
+                guard let start = repeatStart, workerID == nil || workerID == start.ri_proc_start_abstime else { exit(2) }
+                workerID = start.ri_proc_start_abstime
+            }
+
+            for _ in 0..<rounds {
+                // Visit both other apps, but never poll them. Only returning to
+                // the original verified conversation may join or start work.
+                let awayCalls = primary.calls + preview.calls
+                for offset in 1..<chat.samples.count {
+                    c.leaveForAnotherApp()
+                    if c.activeGhostText != nil || !c.currentDisplayedTokens.isEmpty { leakedReplies += 1 }
+                    chat.index = (index + offset) % chat.samples.count
+                    await c.handleFocusUpdate(chat.snapshot())
+                    if c.activeGhostText != nil || !c.currentDisplayedTokens.isEmpty { leakedReplies += 1 }
+                }
+                unexpectedAwayRequests += primary.calls + preview.calls - awayCalls
+                c.leaveForAnotherApp()
+                chat.index = index
+                let reads = chat.reads
+                let stamp = DispatchTime.now().uptimeNanoseconds
+                await startVisit()
+                let verified = await wait({ chat.reads > reads && c.isGenerating && !c.isCapturing })
+                attempts += 1
+                if verified && c.activeGhostText == expectedPreview && c.showingTemporaryReply {
+                    restored += 1
+                } else {
+                    missing += 1
+                }
+                verifiedTimes.append(milliseconds(since: stamp))
+                // Include the cost of any repeated inference, even when the
+                // regenerated wording differs from the original choice.
+                _ = await wait({ c.activeGhostText != nil && c.showingTemporaryReply })
+                rejoinTimes.append(milliseconds(since: stamp))
+                await checkHeldPreview(expectedPreview)
+            }
+
+            if let repeatStart {
+                guard let end = app.flatMap(WorkerUsage.memory), end.ri_proc_start_abstime == workerID else { exit(2) }
+                repeatCPU += WorkerUsage.cpuMS(end) - WorkerUsage.cpuMS(repeatStart)
+            }
+            let finalStamp = DispatchTime.now().uptimeNanoseconds
+            gate.release()
+            if await wait({ c.activeGhostText == expectedFinal && !c.showingTemporaryReply && !c.isGenerating }) {
+                finals += 1
+                finalTimes.append(milliseconds(since: finalStamp))
+            }
+            if c.lastErrorMessage != nil { errors += 1 }
+            c.clearMemory()
+            for operation in operations { operation.cancel() }
+            for operation in operations { await operation.value }
+            mainCalls += primary.calls
+            previewCalls += preview.calls
+            mainBytes += primary.bytes
+            previewBytes += preview.bytes
+            mainRequests += c.requestCount
+            localRequests += c.localModelRequestCount
+            mainCompletions += primary.completions
+            previewCompletions += preview.completions
+            gateTimeouts += gate.timeouts
+        }
+        let end = Usage()
+        let usage = app.flatMap(WorkerUsage.memory)
+        if local && usage?.ri_proc_start_abstime != workerID { exit(2) }
+        let workerCPU = usage.map(WorkerUsage.cpuMS) ?? 0
+        func percentile(_ values: [Double], _ percent: Int) -> Double {
+            guard !values.isEmpty else { return 0 }
+            let sorted = values.sorted()
+            if percent == 50 {
+                return (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
+            }
+            return sorted[(sorted.count * percent - 1) / 100]
+        }
+        let passed = initialPreviews == chat.samples.count && attempts == chat.samples.count * rounds &&
+            restored == attempts && missing == 0 && lostWhileHeld == 0 && finals == chat.samples.count &&
+            mainCalls == chat.samples.count && previewCalls == mainCalls &&
+            mainRequests == mainCalls && localRequests == previewCalls &&
+            mainCompletions == mainCalls && previewCompletions == previewCalls &&
+            unexpectedAwayRequests == 0 && leakedReplies == 0 && observationTimeouts == 0 && gateTimeouts == 0 && errors == 0
+        let stats: [String: Any] = [
+            "scenario": local ? "rejoin/local" : "rejoin/replay", "apps": chat.samples.count, "roundsPerApp": rounds,
+            "attempts": attempts, "restored": restored, "missing": missing,
+            "initialPreviews": initialPreviews, "finalCount": finals, "missingFinal": chat.samples.count - finals,
+            "heldChecks": heldChecks, "lostWhileHeld": lostWhileHeld,
+            "mainModelRequests": mainRequests, "localModelRequests": localRequests,
+            "simulatedMainCalls": mainCalls, "simulatedPreviewCalls": local ? 0 : previewCalls,
+            "helperCalls": local ? previewCalls : 0,
+            "mainCompletions": mainCompletions, "previewCompletions": previewCompletions,
+            "unexpectedAwayRequests": unexpectedAwayRequests, "leakedReplies": leakedReplies,
+            "previewDelayMS": local ? 0 : RejoinBackend.previewDelayMS,
+            "simulatedPreviewWorkMS": local ? 0 : Double(previewCalls) * RejoinBackend.previewDelayMS,
+            "ms50": percentile(rejoinTimes, 50), "ms95": percentile(rejoinTimes, 95),
+            "verifiedMS50": percentile(verifiedTimes, 50), "verifiedMS95": percentile(verifiedTimes, 95),
+            "previewMS50": percentile(previewTimes, 50), "previewMS95": percentile(previewTimes, 95),
+            "finalMS50": percentile(finalTimes, 50), "finalMS95": percentile(finalTimes, 95),
+            "elapsedMS": milliseconds(since: startedAt), "cpuMS": end.cpu - start.cpu,
+            "totalCPUms": end.cpu - start.cpu + workerCPU, "wakeups": end.wakeups - start.wakeups,
+            "workerCPUms": workerCPU, "workerRejoinCPUms": repeatCPU,
+            "workerFootprintBytes": usage?.ri_phys_footprint ?? 0,
+            "footprintBytes": end.footprint, "logicalWrites": end.writes - start.writes,
+            "reads": chat.reads, "captures": chat.patches,
+            "mainPromptBytes": mainBytes, "previewPromptBytes": previewBytes, "promptBytes": mainBytes + previewBytes,
+            "networkRequests": 0, "gateTimeouts": gateTimeouts, "observationTimeouts": observationTimeouts,
+            "errors": errors, "passed": passed
+        ]
+        print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+        if CommandLine.arguments.contains("--check") && !passed { exit(1) }
     }
 }

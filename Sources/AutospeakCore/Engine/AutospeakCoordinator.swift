@@ -240,15 +240,20 @@ import Foundation
         !ProcessInfo.processInfo.isLowPowerModeEnabled &&
         ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
     }
-    /// Bounded in-memory cache (keyed by opaque SHA-256 conversation+transcript hash) so returning to an unanswered chat
-    /// restores suggestions immediately instead of staying silent. Wiped completely on `clearMemory()`, pause, quit, or secure/excluded focus.
+    // Keep the opaque chat and base revision separate so a changed turn
+    // evicts all its old draft variants without affecting other chats.
+    private struct CacheKey: Hashable {
+        let chat: String
+        let revision: String
+        let input: String
+    }
     private struct Cached {
         let bundle: SuggestionBundle
         let expires: Date
         let draftFocus: UUID?
     }
-    private var cachedBundles: [String: Cached] = [:]
-    private var cachedBundleOrder: [String] = []
+    private var cachedBundles: [CacheKey: Cached] = [:]
+    private var cachedBundleOrder: [CacheKey] = []
     private static let maxCachedBundles = 8
 
     public init(
@@ -367,7 +372,13 @@ import Foundation
     }
 
     private func prepareOnDeparture() {
-        prepared.leave()
+        if showingTemporaryReply, isGenerating, isGhostVisible, !isDetailsOpen,
+           bundleGenerationID == currentGenerationID, bundleTranscriptFingerprint == history.textFingerprint,
+           let snapshot = activeSnapshot, let ticket = ticket(for: snapshot) {
+            prepared.leave(preview: currentBundle?.suggestions, verifiedFor: ticket)
+        } else {
+            prepared.leave()
+        }
         // A quick glance can end before the configured delay elapses.
         // Use only the verified text already in hand, never another capture.
         // The selected cloud backend is never called by this path.
@@ -412,11 +423,12 @@ import Foundation
         memoryClearEpoch &+= 1
     }
 
-    private func storeCachedBundle(_ bundle: SuggestionBundle, for cacheKey: String, snapshot: FocusedComposerSnapshot) {
+    private func storeCachedBundle(_ bundle: SuggestionBundle, for cacheKey: CacheKey, snapshot: FocusedComposerSnapshot) {
         guard !bundle.suggestions.isEmpty else { return }
         // Draft entries contain only endings. Bind them to this exact field for a short edit burst.
         let draftFocus = snapshot.draft == nil ? nil : snapshot.focusToken
-        cachedBundles[cacheKey] = Cached(bundle: bundle, expires: clock().addingTimeInterval(draftFocus == nil ? 300 : 30),
+        cachedBundles[cacheKey] = Cached(bundle: .init(suggestions: bundle.suggestions),
+                                        expires: clock().addingTimeInterval(draftFocus == nil ? PreparedReplies.lifetime : 30),
                                         draftFocus: draftFocus)
         cachedBundleOrder.removeAll { $0 == cacheKey }
         cachedBundleOrder.append(cacheKey)
@@ -430,8 +442,20 @@ import Foundation
         detector.keyHash ?? ChangeDetector.fingerprint(key(snapshot))
     }
 
-    private func bundleCacheKey(for snapshot: FocusedComposerSnapshot, transcriptFingerprint: String) -> String {
-        conversationID(for: snapshot) + ":" + transcriptFingerprint
+    private func bundleCacheKey(for snapshot: FocusedComposerSnapshot, transcriptFingerprint: String) -> CacheKey {
+        CacheKey(chat: conversationID(for: snapshot), revision: history.textFingerprint, input: transcriptFingerprint)
+    }
+
+    private func discardSupersededReplies(in chat: String) {
+        guard !transcript.isEmpty || history.latestIsOutgoing else { return }
+        let revision = history.textFingerprint
+        if let typingCandidates, typingCandidates.transcript != revision { self.typingCandidates = nil }
+        let sent = history.latestIsOutgoing
+        cachedBundleOrder.removeAll { key in
+            guard key.chat == chat, key.revision != revision || (sent && key.input == revision) else { return false }
+            cachedBundles.removeValue(forKey: key)
+            return true
+        }
     }
 
     public func pause() { config.isEnabled = false }
@@ -743,7 +767,7 @@ import Foundation
     public var canReuseTypingCandidates: Bool {
         guard let candidates = typingCandidates, let snapshot = activeSnapshot,
               config.conversation.continueWhileTyping, candidates.focus == snapshot.focusToken,
-              candidates.expires >= clock(), let draft = snapshot.draft else { return false }
+              candidates.expires > clock(), let draft = snapshot.draft else { return false }
         return candidates.responses.suggestions.contains { DraftCompletion.suffix(of: $0.text, after: draft) != nil }
     }
 
@@ -816,6 +840,7 @@ import Foundation
         if result.summary != contextSummary { contextSummary = result.summary }
         if personalMessageCount != history.voice.sampleCount { personalMessageCount = history.voice.sampleCount }
         transcript = result.text
+        discardSupersededReplies(in: chat)
         if let patch = capture.composerBackgroundPatch {
             if latestComposerPatch !== patch { latestComposerPatch = patch }
             if capture.page != nil {
@@ -1021,7 +1046,7 @@ import Foundation
                                 ReplySuggestion(text: prefix + $0.text, tone: $0.tone)
                             })
                         } ?? cached.bundle
-                        typingCandidates = (snapshot.focusToken, baseHash, response, now.addingTimeInterval(30))
+                        typingCandidates = (snapshot.focusToken, baseHash, response, min(cached.expires, now.addingTimeInterval(30)))
                     }
                     display(cached.bundle, for: snapshot, hash: normalizedFingerprint, local: true)
                     return
@@ -1037,10 +1062,10 @@ import Foundation
                     lookup = nil
                 }
                 if let lookup, let ready = prepared.ready(for: lookup) {
-                    let suggestions = snapshot.draft.map { DraftCompletion.continuations(ready, after: $0) } ?? ready
+                    let suggestions = snapshot.draft.map { DraftCompletion.continuations(ready.replies, after: $0) } ?? ready.replies
                     if !suggestions.suggestions.isEmpty {
                         if config.conversation.continueWhileTyping {
-                            typingCandidates = (snapshot.focusToken, baseHash, ready, now.addingTimeInterval(30))
+                            typingCandidates = (snapshot.focusToken, baseHash, ready.replies, min(ready.expires, now.addingTimeInterval(30)))
                         }
                         preparedReplyCount += 1
                         display(suggestions, for: snapshot, hash: normalizedFingerprint, local: true)
@@ -1124,7 +1149,12 @@ import Foundation
             status = .generating(app)
             if !onDevice, requireInlineTarget, config.temporaryLocalReplies,
                force || unavailablePreviewHash != normalizedFingerprint {
-                startLocalPreview(request, snapshot: snapshot, fingerprint: normalizedFingerprint)
+                if resumed != nil, let ticket, !isDetailsOpen, !waitingForIncoming(snapshot),
+                   let preview = prepared.takePreview(for: ticket) {
+                    showTemporaryReply(preview, fingerprint: normalizedFingerprint, generation: generation)
+                } else {
+                    startLocalPreview(request, snapshot: snapshot, fingerprint: normalizedFingerprint)
+                }
             }
             if let providerDeadline {
                 guard previewTask != nil else { resumePolling(); return }
@@ -1259,14 +1289,18 @@ import Foundation
             }
             showingTemporaryReply = false
             if mode == .ambientGhost {
-                if let ticket { prepared.store(bundle, for: ticket) }
-                if resumed != nil { preparedReplyCount += 1 }
-                // The prepared cache already owns a rejoined result and its
-                // original deadline. A second entry would extend its life.
-                if resumed == nil { storeCachedBundle(bundle, for: cacheKey, snapshot: snapshot) }
+                // Keep one owner and one expiry, including when the original
+                // request finished without ever leaving the foreground.
+                if let ticket {
+                    prepared.store(bundle, for: ticket)
+                    if resumed != nil { preparedReplyCount += 1 }
+                } else {
+                    storeCachedBundle(bundle, for: cacheKey, snapshot: snapshot)
+                }
             }
             if config.conversation.continueWhileTyping && mode == .ambientGhost {
-                typingCandidates = (snapshot.focusToken, baseHash, response, clock().addingTimeInterval(30))
+                let expires = min(ticket?.expires ?? .distantFuture, clock().addingTimeInterval(30))
+                typingCandidates = (snapshot.focusToken, baseHash, .init(suggestions: response.suggestions), expires)
             }
             RuntimeDiagnostics.record("Coordinator", "Suggestions received")
             display(bundle, for: snapshot, hash: normalizedFingerprint, local: false)
@@ -1456,14 +1490,18 @@ import Foundation
                 return
             }
             self.previewTask = nil
-            self.currentBundle = SuggestionBundle(suggestions: bundle.suggestions)
-            self.bundleTranscriptFingerprint = hash
-            self.bundleGenerationID = generation
-            if self.selectedSuggestionIndex != 0 { self.selectedSuggestionIndex = 0 }
-            self.showingTemporaryReply = true
-            self.isGhostVisible = true
-            self.updateStatus()
+            self.showTemporaryReply(bundle.suggestions, fingerprint: hash, generation: generation)
         }
+    }
+
+    private func showTemporaryReply(_ choices: [ReplySuggestion], fingerprint: String, generation: UInt64) {
+        currentBundle = SuggestionBundle(suggestions: choices)
+        bundleTranscriptFingerprint = fingerprint
+        bundleGenerationID = generation
+        if selectedSuggestionIndex != 0 { selectedSuggestionIndex = 0 }
+        showingTemporaryReply = true
+        isGhostVisible = true
+        updateStatus()
     }
 
     private func updateStatus() {

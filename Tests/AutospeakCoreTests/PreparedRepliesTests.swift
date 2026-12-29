@@ -7,7 +7,8 @@ import XCTest
 @MainActor private final class ReturnChat: SuggestionBackend, WindowContextCapturing, TextInserting {
     var page: ConversationPage? = .init(messages: [.init("Which film should we watch?", author: .other, id: "one")])
     var requests: [SuggestionRequest] = []
-    var captures = 0, cancelled = 0
+    var captures = 0, rechecks = 0, cancelled = 0
+    var replyPrefix = "choice"
     var inserted: [String] = []
     var waiting: CheckedContinuation<Void, Never>?
     var hold = false
@@ -18,7 +19,7 @@ import XCTest
 
     func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
         requests.append(request)
-        let reply = "choice \(requests.count)"
+        let reply = "\(replyPrefix) \(requests.count)"
         if hold {
             hold = false
             await withCheckedContinuation { waiting = $0 }
@@ -41,17 +42,19 @@ import XCTest
     }
 
     func recheckText(for snapshot: FocusedComposerSnapshot) async throws -> CapturedWindowContext {
-        .init(transcript: "Screen text only", page: page)
+        rechecks += 1
+        return .init(transcript: "Screen text only", page: page)
     }
 
-    func coordinator(local: Bool = false, clock: @escaping @Sendable () -> Date = { Date() }) -> AutospeakCoordinator {
+    func coordinator(local: Bool = false, localPreview: (any SuggestionBackend)? = nil,
+                     clock: @escaping @Sendable () -> Date = { Date() }) -> AutospeakCoordinator {
         var cfg = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
         cfg.usesLocalModel = local
         cfg.conversation.instantSuggestions = false
         cfg.conversation.continueWhileTyping = true
         cfg.conversation.localTypingDelay = 0
         cfg.conversation.prepareRecentReplies = true
-        return AutospeakCoordinator(config: cfg, backend: self, localBackend: local ? self : nil,
+        return AutospeakCoordinator(config: cfg, backend: self, localBackend: local ? self : localPreview,
                                     capturer: self, inserter: self, clock: clock)
     }
 
@@ -65,14 +68,393 @@ import XCTest
     }
 
     func release() {
+        hold = false
         waiting?.resume()
         waiting = nil
+    }
+}
+
+@MainActor private final class ReturnChatCapture {
+    let finished: XCTestExpectation
+    let task: Task<Void, Never>
+
+    init(_ coordinator: AutospeakCoordinator, name: String) {
+        let finished = XCTestExpectation(description: name)
+        self.finished = finished
+        task = Task {
+            await coordinator.pollCaptureIfNeeded()
+            finished.fulfill()
+        }
     }
 }
 
 final class PreparedRepliesTests: XCTestCase {
     private static var request: SuggestionRequest {
         .init(generationID: 1, app: .messages, windowTitle: "", ocrTranscript: "Question?", mode: .ambientGhost)
+    }
+
+    @MainActor private func waitFor(_ description: String, until condition: @escaping @MainActor () -> Bool) async -> Bool {
+        let reached = XCTestExpectation(description: description)
+        let observer = Task { @MainActor in
+            while !Task.isCancelled {
+                if condition() { reached.fulfill(); return }
+                do { try await Task.sleep(for: .milliseconds(2)) } catch { return }
+            }
+        }
+        defer { observer.cancel() }
+        let result = await XCTWaiter.fulfillment(of: [reached], timeout: 2)
+        XCTAssertEqual(result, .completed, description)
+        return result == .completed
+    }
+
+    @MainActor func testSupersededRevisionCannotReturnThroughForegroundCacheWithEitherPreparationSetting() async {
+        for preparation in [false, true] {
+            let chat = ReturnChat(), c = chat.coordinator()
+            c.config.conversation.prepareRecentReplies = preparation
+            defer { c.clearMemory() }
+            let a = composerFixture(), b = composerFixture(title: "Another conversation")
+            let film = chat.page
+            await c.handleFocusUpdate(a)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, "choice 1")
+
+            // An unchanged return may reuse the foreground reply with either setting.
+            var reads = chat.captures + chat.rechecks
+            await c.handleFocusUpdate(b)
+            XCTAssertEqual(chat.captures + chat.rechecks, reads, "Focusing B must not capture it")
+            await c.handleFocusUpdate(a)
+            await c.pollCaptureIfNeeded()
+            XCTAssertGreaterThan(chat.captures + chat.rechecks, reads)
+            XCTAssertEqual(c.activeGhostText, "choice 1")
+            XCTAssertEqual(c.currentBundle?.topicSummary, "", "preparation: \(preparation)")
+            XCTAssertEqual(chat.requests.count, 1, "preparation: \(preparation)")
+
+            chat.page = .init(messages: [.init("Which restaurant should we try?", author: .other, id: "one")])
+            await c.pollCaptureIfNeeded(incomingHint: true)
+            XCTAssertEqual(c.activeGhostText, "choice 2")
+            XCTAssertEqual(chat.requests.count, 2)
+
+            reads = chat.captures + chat.rechecks
+            await c.handleFocusUpdate(b)
+            XCTAssertEqual(chat.captures + chat.rechecks, reads, "Focusing B must not capture it")
+            chat.page = film
+            await c.handleFocusUpdate(a)
+            await c.pollCaptureIfNeeded()
+            XCTAssertGreaterThan(chat.captures + chat.rechecks, reads)
+            XCTAssertEqual(chat.requests.count, 3, "A superseded revision needs a fresh reply; preparation: \(preparation)")
+            XCTAssertEqual(c.activeGhostText, "choice 3")
+        }
+    }
+
+    @MainActor func testCompletedInAppReturnRestoresSuggestionsWithoutAmbientMetadata() async {
+        let now = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 0))
+        let chat = ReturnChat(), c = chat.coordinator(clock: { now.withLock { $0 } })
+        defer { c.clearMemory() }
+        let a = composerFixture(), b = composerFixture(title: "Another conversation")
+        chat.beforeReply = { now.withLock { $0 = Date(timeIntervalSince1970: 240) } }
+        await c.handleFocusUpdate(a)
+        await c.pollCaptureIfNeeded()
+        chat.beforeReply = nil
+        XCTAssertEqual(c.activeGhostText, "choice 1")
+
+        let reads = chat.captures + chat.rechecks
+        await c.handleFocusUpdate(b)
+        XCTAssertEqual(chat.captures + chat.rechecks, reads)
+        XCTAssertNil(c.currentBundle)
+        now.withLock { $0 = Date(timeIntervalSince1970: 241) }
+        await c.handleFocusUpdate(a)
+        XCTAssertNil(c.activeDisplayedToken)
+        await c.pollCaptureIfNeeded()
+        XCTAssertGreaterThan(chat.captures + chat.rechecks, reads)
+        XCTAssertEqual(c.activeGhostText, "choice 1")
+        XCTAssertEqual(c.activeDisplayedToken?.focusToken, a.focusToken)
+        XCTAssertEqual(c.currentBundle?.topicSummary, "")
+        XCTAssertEqual(chat.requests.count, 1)
+    }
+
+    @MainActor func testCompletedInAppReturnUsesOriginalTicketDeadlineRatherThanCompletionTime() async {
+        let now = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 0))
+        let chat = ReturnChat(), c = chat.coordinator(clock: { now.withLock { $0 } })
+        defer { c.clearMemory() }
+        let a = composerFixture(), b = composerFixture(title: "Another conversation")
+        chat.beforeReply = { now.withLock { $0 = Date(timeIntervalSince1970: 240) } }
+        await c.handleFocusUpdate(a)
+        await c.pollCaptureIfNeeded()
+        chat.beforeReply = nil
+        XCTAssertEqual(c.activeGhostText, "choice 1")
+        XCTAssertEqual(chat.requests.count, 1)
+
+        let reads = chat.captures + chat.rechecks
+        await c.handleFocusUpdate(b)
+        XCTAssertEqual(chat.captures + chat.rechecks, reads)
+        now.withLock { $0 = Date(timeIntervalSince1970: 301) }
+        await c.handleFocusUpdate(a)
+        await c.pollCaptureIfNeeded()
+        XCTAssertGreaterThan(chat.captures + chat.rechecks, reads)
+        XCTAssertEqual(chat.requests.count, 2, "The ticket started at 0 and expired at 300, despite finishing at 240")
+        XCTAssertEqual(c.activeGhostText, "choice 2")
+        XCTAssertEqual(c.preparedReplyCount, 0)
+    }
+
+    @MainActor func testRepeatedInAppReturnRejoinsPrimaryWithVerifiedPreviewWithoutRenewingLifetime() async {
+        let now = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 0))
+        let chat = ReturnChat(), local = ReturnChat()
+        local.replyPrefix = "preview"
+        let c = chat.coordinator(localPreview: local, clock: { now.withLock { $0 } })
+        c.config.temporaryLocalReplies = true
+        c.allowsLocalPreparation = { true }
+        let a = composerFixture(), b = composerFixture(title: "Another conversation")
+        var operations: [ReturnChatCapture] = []
+        defer {
+            c.clearMemory()
+            chat.release()
+            local.release()
+            operations.forEach { $0.task.cancel() }
+        }
+        chat.hold = true
+        await c.handleFocusUpdate(a)
+        operations.append(ReturnChatCapture(c, name: "Original primary request finished"))
+        let started = await waitFor("Primary request held with its local preview displayed") {
+            chat.waiting != nil && c.showingTemporaryReply
+        }
+        if started {
+            XCTAssertEqual(c.activeGhostText, "preview 1")
+            XCTAssertEqual(chat.requests.count, 1)
+            XCTAssertEqual(local.requests.count, 1)
+            XCTAssertEqual(c.activeDisplayedToken?.focusToken, a.focusToken)
+
+            for second in [60, 299] {
+                let reads = chat.captures + chat.rechecks
+                await c.handleFocusUpdate(b)
+                XCTAssertEqual(chat.captures + chat.rechecks, reads, "Focusing B must not capture it")
+                XCTAssertNil(c.currentBundle)
+                XCTAssertNil(c.activeDisplayedToken)
+                now.withLock { $0 = Date(timeIntervalSince1970: TimeInterval(second)) }
+                await c.handleFocusUpdate(a)
+                XCTAssertNil(c.activeDisplayedToken, "Returning needs a fresh page check")
+                operations.append(ReturnChatCapture(c, name: "Return at \(second) finished"))
+                _ = await waitFor("Return at \(second) verified the preview while the primary was pending") {
+                    chat.captures + chat.rechecks > reads && c.showingTemporaryReply
+                }
+                XCTAssertTrue(c.isGenerating)
+                XCTAssertTrue(c.showingTemporaryReply)
+                XCTAssertEqual(c.activeGhostText, "preview 1")
+                XCTAssertEqual(c.activeDisplayedToken?.focusToken, a.focusToken)
+                XCTAssertTrue(c.latestComposerPatch === chat.patch)
+                XCTAssertEqual(c.currentBundle?.topicSummary, "")
+                XCTAssertNotNil(chat.waiting)
+                XCTAssertEqual(chat.requests.count, 1, "Returning must rejoin the same primary")
+                XCTAssertEqual(local.requests.count, 1, "Returning must reuse the verified preview")
+                XCTAssertEqual(c.requestCount, 1)
+                XCTAssertEqual(c.localModelRequestCount, 1)
+            }
+        }
+
+        now.withLock { $0 = Date(timeIntervalSince1970: 301) }
+        chat.release()
+        let finished = await XCTWaiter.fulfillment(of: operations.map(\.finished), timeout: 2)
+        XCTAssertEqual(finished, .completed, "All original and rejoined operations must finish after the primary is released")
+        XCTAssertNil(chat.waiting)
+        XCTAssertNil(c.activeGhostText, "Repeated returns must not extend the original 300-second deadline")
+        XCTAssertNil(c.currentBundle)
+        XCTAssertFalse(c.isBusy)
+        XCTAssertFalse(c.showingTemporaryReply)
+        XCTAssertNil(c.lastErrorMessage)
+
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 2)
+        XCTAssertEqual(c.activeGhostText, "choice 2")
+    }
+
+    @MainActor func testEditedTurnWithSameIDCannotRestoreHeldTemporaryPreviewOrToken() async {
+        let chat = ReturnChat(), local = ReturnChat()
+        local.replyPrefix = "preview"
+        let c = chat.coordinator(localPreview: local)
+        c.config.temporaryLocalReplies = true
+        c.allowsLocalPreparation = { true }
+        let a = composerFixture(), b = composerFixture(title: "Another conversation")
+        var operations: [ReturnChatCapture] = []
+        defer {
+            c.clearMemory()
+            chat.release()
+            local.release()
+            operations.forEach { $0.task.cancel() }
+        }
+        chat.hold = true
+        await c.handleFocusUpdate(a)
+        operations.append(ReturnChatCapture(c, name: "Original edited-turn request finished"))
+        let started = await waitFor("Original primary held with a verified temporary preview") {
+            chat.waiting != nil && c.showingTemporaryReply && c.activeDisplayedToken != nil
+        }
+        if started {
+            XCTAssertEqual(c.activeGhostText, "preview 1")
+            let oldToken = c.activeDisplayedToken
+            XCTAssertEqual(oldToken?.focusToken, a.focusToken)
+            let reads = chat.captures + chat.rechecks
+            await c.handleFocusUpdate(b)
+            XCTAssertEqual(chat.captures + chat.rechecks, reads)
+            XCTAssertNil(c.currentBundle)
+            XCTAssertNil(c.activeDisplayedToken)
+
+            var returnedTexts: [String] = []
+            let subscription = c.$currentBundle.sink { bundle in
+                returnedTexts += bundle?.suggestions.map(\.text) ?? []
+            }
+            defer { subscription.cancel() }
+            chat.page = .init(messages: [.init("Which restaurant should we try?", author: .other, id: "one")])
+            await c.handleFocusUpdate(a)
+            XCTAssertNil(c.activeGhostText)
+            XCTAssertNil(c.activeDisplayedToken)
+            operations.append(ReturnChatCapture(c, name: "Edited turn's fresh request finished"))
+            _ = await waitFor("Edited turn received a new primary reply before the old request was released") {
+                chat.requests.count == 2 && c.activeGhostText == "choice 2" && !c.isBusy
+            }
+            XCTAssertGreaterThan(chat.captures + chat.rechecks, reads)
+            XCTAssertEqual(chat.requests.count, 2)
+            XCTAssertTrue(chat.requests.last?.ocrTranscript.contains("Which restaurant should we try?") == true)
+            XCTAssertEqual(c.activeGhostText, "choice 2")
+            XCTAssertEqual(c.activeDisplayedToken?.focusToken, a.focusToken)
+            XCTAssertNotEqual(c.activeDisplayedToken, oldToken)
+            XCTAssertEqual(c.preparedReplyCount, 0)
+
+            chat.release()
+            let finished = await XCTWaiter.fulfillment(of: operations.map(\.finished), timeout: 2)
+            XCTAssertEqual(finished, .completed)
+            XCTAssertEqual(chat.cancelled, 1)
+            XCTAssertFalse(returnedTexts.contains("preview 1"), "The edited turn must never flash the old preview")
+            XCTAssertFalse(returnedTexts.contains("choice 1"))
+            XCTAssertEqual(c.activeGhostText, "choice 2", "The cancelled primary must not overwrite the new reply")
+            XCTAssertNotEqual(c.activeDisplayedToken, oldToken)
+        } else {
+            chat.release()
+            let finished = await XCTWaiter.fulfillment(of: operations.map(\.finished), timeout: 2)
+            XCTAssertEqual(finished, .completed)
+        }
+    }
+
+    @MainActor func testClearingOrDisablingPreparationWhileAwayDiscardsPendingAndCompletedReplies() async {
+        for disable in [false, true] {
+            for completeWhileAway in [false, true] {
+                let chat = ReturnChat(), local = ReturnChat()
+                local.replyPrefix = "preview"
+                let c = chat.coordinator(localPreview: local)
+                c.config.temporaryLocalReplies = true
+                c.allowsLocalPreparation = { true }
+                let a = composerFixture()
+                var operations: [ReturnChatCapture] = []
+                defer {
+                    c.clearMemory()
+                    chat.release()
+                    local.release()
+                    operations.forEach { $0.task.cancel() }
+                }
+                chat.hold = true
+                await c.handleFocusUpdate(a)
+                let original = ReturnChatCapture(c, name: "Original cleared request finished")
+                operations.append(original)
+                let started = await waitFor("Primary held with a verified temporary preview before leaving") {
+                    chat.waiting != nil && c.showingTemporaryReply && c.activeDisplayedToken != nil
+                }
+                guard started else {
+                    chat.release()
+                    let finished = await XCTWaiter.fulfillment(of: [original.finished], timeout: 2)
+                    XCTAssertEqual(finished, .completed)
+                    continue
+                }
+                let oldToken = c.activeDisplayedToken
+                let reads = chat.captures + chat.rechecks
+                c.leaveForAnotherApp()
+                XCTAssertEqual(chat.captures + chat.rechecks, reads)
+                XCTAssertNil(c.currentBundle)
+                XCTAssertNil(c.activeDisplayedToken)
+                if completeWhileAway {
+                    chat.release()
+                    let finished = await XCTWaiter.fulfillment(of: [original.finished], timeout: 2)
+                    XCTAssertEqual(finished, .completed)
+                }
+                if disable {
+                    c.config.conversation.prepareRecentReplies = false
+                } else {
+                    c.clearMemory()
+                }
+                if !completeWhileAway {
+                    chat.release()
+                    let finished = await XCTWaiter.fulfillment(of: [original.finished], timeout: 2)
+                    XCTAssertEqual(finished, .completed)
+                }
+                XCTAssertEqual(chat.cancelled, completeWhileAway ? 0 : 1)
+                XCTAssertEqual(chat.captures + chat.rechecks, reads, "Clearing while away must not read a chat")
+                XCTAssertNil(c.activeSnapshot)
+                XCTAssertNil(c.currentBundle)
+                XCTAssertNil(c.activeDisplayedToken)
+
+                var returnedTexts: [String] = []
+                let subscription = c.$currentBundle.sink { bundle in
+                    returnedTexts += bundle?.suggestions.map(\.text) ?? []
+                }
+                defer { subscription.cancel() }
+                await c.handleFocusUpdate(a)
+                XCTAssertNil(c.activeDisplayedToken)
+                let returning = ReturnChatCapture(c, name: "Fresh request after clearing finished")
+                operations.append(returning)
+                let finished = await XCTWaiter.fulfillment(of: [returning.finished], timeout: 2)
+                XCTAssertEqual(finished, .completed)
+                XCTAssertGreaterThan(chat.captures + chat.rechecks, reads)
+                XCTAssertEqual(chat.requests.count, 2, "disable: \(disable), completed: \(completeWhileAway)")
+                XCTAssertEqual(c.activeGhostText, "choice 2", "Ordinary foreground requests must remain available")
+                XCTAssertEqual(c.activeDisplayedToken?.focusToken, a.focusToken)
+                XCTAssertNotEqual(c.activeDisplayedToken, oldToken)
+                XCTAssertFalse(returnedTexts.contains("preview 1"))
+                XCTAssertFalse(returnedTexts.contains("choice 1"))
+                XCTAssertEqual(c.preparedReplyCount, 0)
+                XCTAssertNil(c.lastErrorMessage)
+            }
+        }
+    }
+
+    @MainActor func testCompletedReplyRestoredNearExpiryCannotRenewDeadlineThroughMatchingDraftSuffix() async {
+        let now = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 0))
+        let chat = ReturnChat(), c = chat.coordinator(clock: { now.withLock { $0 } })
+        defer { c.clearMemory() }
+        let a = composerFixture()
+        XCTAssertTrue(c.config.conversation.continueWhileTyping)
+        chat.beforeReply = { now.withLock { $0 = Date(timeIntervalSince1970: 240) } }
+        await c.handleFocusUpdate(a)
+        await c.pollCaptureIfNeeded()
+        chat.beforeReply = nil
+        XCTAssertEqual(c.activeGhostText, "choice 1")
+        let firstReads = chat.captures + chat.rechecks
+        c.leaveForAnotherApp()
+        XCTAssertEqual(chat.captures + chat.rechecks, firstReads)
+        now.withLock { $0 = Date(timeIntervalSince1970: 299) }
+        await c.handleFocusUpdate(a)
+        XCTAssertNil(c.activeDisplayedToken)
+        await c.pollCaptureIfNeeded()
+        XCTAssertGreaterThan(chat.captures + chat.rechecks, firstReads)
+        XCTAssertEqual(c.activeGhostText, "choice 1")
+        XCTAssertEqual(chat.requests.count, 1)
+        XCTAssertEqual(c.preparedReplyCount, 1)
+
+        let prefix = "choi"
+        XCTAssertTrue(c.currentBundle?.suggestions.first?.text.hasPrefix(prefix) == true)
+        let draft = FocusedComposerSnapshot(
+            focusToken: a.focusToken, bundleIdentifier: a.bundleIdentifier, appName: a.appName,
+            windowTitle: a.windowTitle, windowID: a.windowID, windowFrameAX: a.windowFrameAX,
+            inputFrameAX: a.inputFrameAX, contentFrameAX: a.contentFrameAX,
+            caretFrameAX: CGRect(x: 220, y: 530, width: 1, height: 12), axRole: a.axRole,
+            isSecureField: false, isEmpty: false, draft: prefix, placeholderValue: a.placeholderValue,
+            processID: a.processID)
+        let returnReads = chat.captures + chat.rechecks
+        now.withLock { $0 = Date(timeIntervalSince1970: 301) }
+        await c.handleFocusUpdate(draft)
+        XCTAssertFalse(c.canReuseTypingCandidates, "Restoring at 299 must not extend the original deadline at 300")
+        XCTAssertNil(c.activeDisplayedToken)
+        await c.pollCaptureIfNeeded()
+        XCTAssertGreaterThan(chat.captures + chat.rechecks, returnReads, "The matching draft still requires a fresh page read")
+        XCTAssertEqual(chat.requests.count, 2)
+        XCTAssertEqual(chat.requests.last?.draftPrefix, prefix)
+        XCTAssertEqual(c.activeGhostText, "choice 2")
+        XCTAssertEqual(c.preparedReplyCount, 1, "An expired prepared reply must not be restored again")
     }
 
     @MainActor func testInterruptedStartNeverReachesProvider() async {

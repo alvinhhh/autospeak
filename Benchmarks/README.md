@@ -20,6 +20,8 @@ To run individual checks, use the commands below.
 ./scripts/benchmark.sh --wait --check
 ./scripts/benchmark.sh --switching --check
 ./scripts/benchmark.sh --switching --changing --check
+./scripts/benchmark.sh --switching --rejoin --check
+./scripts/benchmark.sh --switching --rejoin --local --check
 ./scripts/benchmark.sh --switching --local --check
 ./scripts/benchmark.sh --switching --changing --local --check
 ./scripts/benchmark.sh --local --check
@@ -44,7 +46,8 @@ The idle check needs one running copy of Autospeak. Leave an unrelated app in fr
 - `--panel --preview --interval --check` adds a follow-up message immediately after a simulated first response. It times the second message from its arrival in an already drawn editor. With the typing pause disabled and a two-second minimum between provider calls, the local reply must appear before the second call. The check allows 5 ms between recording a request start and entering the mock backend. It also verifies that only the final reply can be inserted after replacement.
 - `--panel --local --check` uses the real on-device model and a fresh focus token on every visit. After one warmup per editor, it measures four returns including a simulated 50 ms composer read and AppKit drawing. Each layout must render a complete reply, pass a simulated Tab to the mock editor and avoid any new inference on return. Median presentation time must stay under 100 ms including the read. The test never touches the real editor.
 - `--switching` warms one unanswered conversation per app, with instant replies off and preparation on. It measures 300 returns across the three chats. Each visit clears the active conversation, changes the focus token and requires a fresh structured read and composer image. The check requires zero new model calls, zero prompt bytes, p95 under 10 ms and mean combined CPU time below 2 ms per visit. Supplying `--local` uses 12 returns with the real helper. Both versions exclude live host IPC, screen capture latency, drawing and the three warmup requests.
-- `--switching --changing` rotates between new posts with the same wording but different IDs, unchanged chats, and answered chats. The check expects model requests for exactly one third of visits. It runs 270 visits with a deterministic backend or 18 with `--local`. The two deterministic switching checks also run under `--check`.
+- `--switching --changing` rotates between new posts with the same wording but different IDs, unchanged chats, and answered chats. The check expects model requests for exactly one third of visits. It runs 270 visits with a deterministic backend or 18 with `--local`.
+- `--switching --rejoin` holds a simulated provider response open while switching away and back four times per app. Each return must show the same temporary reply after a fresh page read. The three conversations must use three provider calls and three previews in total. The default simulation uses a 3 ms preview delay. Add `--local` for the actual on-device worker. `workerRejoinCPUms` excludes generating the three initial previews. Prompt bytes count simulated calls only. All three simulated switching workloads run under `--check`.
 
 ## Model checks
 

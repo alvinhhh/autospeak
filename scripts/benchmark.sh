@@ -2,6 +2,12 @@
 # Replay fictional conversations. Only --codex enables real account usage.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ " $* " == *" --rejoin "* ]]; then
+  case "$*" in
+    "--switching --rejoin"|"--switching --rejoin --check"|"--switching --rejoin --local"|"--switching --rejoin --local --check") ;;
+    *) printf 'Usage: %s --switching --rejoin [--local] [--check]\n' "$0" >&2; exit 2 ;;
+  esac
+fi
 if [[ " $* " == *" --quality "* ]]; then
   case "$*" in
     "--local --quality"|"--local --quality --check") ;;
@@ -95,6 +101,7 @@ if [[ " $* " == *" --check "* && " $* " != *" --mixed "* && " $* " != *" --rende
   build_worker_test Switching
   "$scratch/Switching" --check
   "$scratch/Switching" --changing --check
+  "$scratch/Switching" --rejoin --check
 fi
 
 if [[ "$full" == true ]]; then
@@ -112,6 +119,7 @@ if [[ "$full" == true ]]; then
   "$scratch/panel" --panel --local --check "$bundle"
   "$scratch/Switching" "$bundle" --local --check
   "$scratch/Switching" "$bundle" --changing --local --check
+  "$scratch/Switching" "$bundle" --rejoin --local --check
   "$scratch/Local" "$bundle" --local --growth --check
   "$scratch/Local" "$bundle" --local --quality --check
 fi
