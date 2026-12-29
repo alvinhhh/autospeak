@@ -43,8 +43,9 @@ private struct Counts {
     var inputs = [String]()
     let verified: Bool
     let patch: CGImage
-    var onVerify: @Sendable () -> Void = {}
+    var onVerify: @Sendable () -> Bool = { true }
     var onRequest: ((SuggestionRequest, String) -> Void)?
+    var fixedResponse: SuggestionBundle?
 
     init(count: Int, verified: Bool, model: CodexBackend?) {
         self.verified = verified
@@ -73,7 +74,7 @@ private struct Counts {
     func page() -> ConversationPage {
         if verified {
             let onVerify = self.onVerify
-            return ConversationPage(messages: rows, verifyUnchanged: { onVerify(); return true })
+            return ConversationPage(messages: rows, verifyUnchanged: onVerify)
         }
         return ConversationPage(messages: rows)
     }
@@ -104,6 +105,7 @@ private struct Counts {
             replies += result.suggestions.count
             return result
         }
+        if let fixedResponse { return fixedResponse }
         let text = request.draftPrefix.map { $0 + " instead?" } ?? "what time were you thinking?"
         return .init(suggestions: [.init(text: text, tone: "casual"), .init(text: "where were you thinking?", tone: "curious")])
     }
@@ -400,7 +402,7 @@ private struct Counts {
         for editor in editors {
             let page = OSAllocatedUnfairLock(initialState: 0)
             let id = UUID()
-            func field() -> FocusedComposerSnapshot {
+            func field(_ draft: String? = nil) -> FocusedComposerSnapshot {
                 // Do not let shared string storage make equality look free.
                 func fresh(_ text: String) -> String { String(decoding: Array(text.utf8), as: UTF8.self) }
                 return FocusedComposerSnapshot(
@@ -410,13 +412,14 @@ private struct Counts {
                     inputFrameAX: CGRect(x: 300, y: 700, width: 720, height: 34),
                     contentFrameAX: CGRect(x: 260, y: 40, width: 940, height: 710),
                     caretFrameAX: CGRect(x: 305, y: 710, width: 0, height: 15), axRole: fresh(editor.role),
-                    axDescription: editor.label.map(fresh), isSecureField: false, isEmpty: true,
+                    axDescription: editor.label.map(fresh), isSecureField: false, isEmpty: draft == nil,
+                    draft: draft.map(fresh),
                     placeholderValue: editor.placeholder.map(fresh), processID: 42)
             }
             var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
             config.conversation.continueWhileTyping = true
             let data = Replay(count: 56, verified: true, model: nil)
-            data.onVerify = { page.withLock { $0 += 1 } }
+            data.onVerify = { page.withLock { $0 += 1 }; return true }
             let tally = Tally()
             let c = AutospeakCoordinator(config: config, backend: data, capturer: data, inserter: data)
             c.focusRevalidator = { tally.focus += 1; return field() }
@@ -476,7 +479,137 @@ private struct Counts {
             await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
             guard data.inputs == [token.text] else { throw NSError(domain: "unexpected insertion", code: 3) }
             c.clearMemory()
+            try await measureTypingCandidates(name: editor.name, field: { field($0) }, check: check, soak: soak)
         }
+    }
+
+    /// Replay growing drafts against the original three verified replies.
+    /// Only the last reply matches, so candidate reuse must visit all three.
+    @MainActor private static func measureTypingCandidates(
+        name: String, field: @escaping (String?) -> FocusedComposerSnapshot, check: Bool, soak: Bool
+    ) async throws {
+        func require(_ condition: Bool, _ detail: String) throws {
+            if !condition { throw NSError(domain: "editor/typing-candidates/\(name), \(detail)", code: 6) }
+        }
+        let completion = "ready 👩‍💻 café 今日も一緒に行こう 👍🏽 " +
+            String(repeating: "we can walk by the river and find somewhere for lunch. ", count: 4) +
+            "see you there ❤️"
+        let response = SuggestionBundle(suggestions: [
+            .init(text: "maybe we could try the new place tomorrow instead?", tone: "first"),
+            .init(text: "perhaps we should wait until the weekend to decide.", tone: "second"),
+            .init(text: completion, tone: "last")
+        ])
+        let characters = Array(completion)
+        let prefixes = (1..<characters.count).map {
+            (draft: String(characters.prefix($0)), suffix: String(characters.dropFirst($0)))
+        }
+        // Expected endings come from grapheme boundaries, not the function being measured.
+        for sample in prefixes {
+            try require(DraftCompletion.canComplete(sample.draft), "ineligible fixture prefix")
+            for (index, reply) in response.suggestions.enumerated() {
+                try require(DraftCompletion.suffix(of: reply.text, after: sample.draft) ==
+                            (index == 2 ? sample.suffix : nil), "incorrect fixture suffix")
+            }
+        }
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.continueWhileTyping = true
+        config.conversation.instantSuggestions = false
+        config.maxGhostTextCharacters = ReplySuggestion.maximumInsertionUTF16Count
+        let data = Replay(count: 56, verified: true, model: nil)
+        data.fixedResponse = response
+        let page = OSAllocatedUnfairLock(initialState: (checks: 0, unchanged: true))
+        data.onVerify = { page.withLock { $0.checks += 1; return $0.unchanged } }
+        // Keep candidate and history expiry outside this CPU workload.
+        let now = data.anchor
+        let c = AutospeakCoordinator(config: config, backend: data, capturer: data, inserter: data, clock: { now })
+        defer { c.clearMemory() }
+        var liveDraft: String?, focusReads = 0
+        c.focusRevalidator = { focusReads += 1; return field(liveDraft) }
+        var publications = 0
+        let observer = c.objectWillChange.sink { publications += 1 }
+        defer { observer.cancel() }
+        await c.handleFocusUpdate(field(nil))
+        await c.pollCaptureIfNeeded()
+        try require(data.calls == 1 && c.currentBundle?.suggestions == response.suggestions,
+                    "did not seed three verified candidates")
+        guard let stale = c.activeDisplayedToken else {
+            throw NSError(domain: "editor/typing-candidates/\(name) has no seed reply", code: 12)
+        }
+        func edit(_ draft: String) async {
+            liveDraft = draft
+            await c.handleFocusUpdate(field(draft))
+            await c.pollCaptureIfNeeded()
+        }
+        func verifySuffix(_ expected: String) throws {
+            try require(c.activeDisplayedToken?.text == expected && c.activeGhostText == expected &&
+                        c.currentBundle?.suggestions.count == 1 && c.currentBundle?.suggestions.first?.tone == "last",
+                        "lost the matching suffix")
+        }
+        for sample in prefixes {
+            await edit(sample.draft)
+            try require(c.canReuseTypingCandidates, "prefix is no longer reusable")
+            try verifySuffix(sample.suffix)
+        }
+        try require(data.calls == 1, "warmup did not reuse the original candidates")
+        let n = soak ? 20_000 : 2_000
+        let reads = data.reads, patches = data.patches, calls = data.calls, bytes = data.promptBytes
+        let focus = focusReads, pages = page.withLock { $0.checks }, published = publications
+        var latencies = [Double]()
+        latencies.reserveCapacity(n)
+        let before = Counts()
+        for i in 0..<n {
+            let sample = prefixes[i % prefixes.count]
+            let start = DispatchTime.now().uptimeNanoseconds
+            await edit(sample.draft)
+            latencies.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            try verifySuffix(sample.suffix)
+        }
+        let after = Counts()
+        latencies.sort()
+        if check {
+            try require(data.reads == reads && data.patches == patches, "reread a stable page during editing")
+            try require(data.calls == calls && data.promptBytes == bytes, "requested another reply during editing")
+            try require(focusReads - focus == 2 * n && page.withLock({ $0.checks }) - pages == n,
+                        "missed a live focus or page check")
+            try require(publications - published <= 15 * n, "redundant UI notifications")
+            try require(after.cpu - before.cpu < 2 * Double(n), "slow candidate reuse")
+            try require(after.footprint < before.footprint + 16_777_216, "growing memory")
+        }
+        var stats: [String: Any] = [
+            "scenario": "editor/typing-candidates/" + name, "n": n, "rows": 56,
+            "candidates": 3, "matchingCandidate": 3, "prefixes": prefixes.count, "suffixChecks": n,
+            "maxDraftUTF16": prefixes.last!.draft.utf16.count,
+            "cpuMS": after.cpu - before.cpu, "cpuUSPerEdit": (after.cpu - before.cpu) * 1000 / Double(n),
+            "ms50": latencies[(n - 1) / 2], "ms95": latencies[Int(ceil(Double(n) * 0.95)) - 1],
+            "msMean": latencies.reduce(0, +) / Double(n), "memBytes": after.footprint, "peakBytes": after.peak,
+            "writes": after.logicalWrites - before.logicalWrites, "wakeups": after.wakeups - before.wakeups,
+            "focusReads": focusReads - focus, "pageChecks": page.withLock { $0.checks } - pages,
+            "reads": data.reads - reads, "patches": data.patches - patches, "requests": data.calls - calls,
+            "promptBytes": data.promptBytes - bytes, "publications": publications - published
+        ]
+        guard let token = c.activeDisplayedToken else {
+            throw NSError(domain: "editor/typing-candidates/\(name) lost its Tab reply", code: 13)
+        }
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: stale)
+        try require(data.inputs.isEmpty, "accepted a stale Tab token")
+        let validateFocus = c.focusRevalidator
+        c.focusRevalidator = { nil }
+        let focusAccepted = await c.acceptDisplayedSuggestion(token)
+        try require(!focusAccepted && data.inputs.isEmpty, "accepted a suffix without live focus")
+        try require(data.reads == reads && data.calls == calls, "read or requested after focus rejection")
+        c.focusRevalidator = validateFocus
+        data.change("Actually, let's change our plans.")
+        page.withLock { $0.unchanged = false }
+        let pageAccepted = await c.acceptDisplayedSuggestion(token)
+        try require(!pageAccepted && data.inputs.isEmpty && !c.canReuseTypingCandidates,
+                    "accepted a suffix for an obsolete page")
+        try require(data.reads == reads + 1 && data.calls == calls && data.promptBytes == bytes,
+                    "page rejection did not use exactly one fresh read without a request")
+        stats["staleTokenRejected"] = true
+        stats["focusRejected"] = true
+        stats["changedPageRejected"] = true
+        print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+        fflush(stdout)
     }
 
     static func snapshot(_ id: UUID, _ draft: String? = nil) -> FocusedComposerSnapshot {

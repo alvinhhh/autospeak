@@ -1589,6 +1589,81 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertEqual(chat.inserts, [" movie instead?"])
     }
 
+    @MainActor func testEditorNormalizationRebindsTheSuffixBeforeTab() async throws {
+        let chat = ChatFixture()
+        chat.transcriptToReturn = "What should we do?"
+        chat.modelReply = "café by the river?"
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.continueWhileTyping = true
+        config.conversation.instantSuggestions = false
+        let id = UUID()
+        let composed = draftSnapshot("café", id: id)
+        let decomposed = draftSnapshot("cafe\u{301}", id: id)
+        XCTAssertEqual(composed.draft, decomposed.draft)
+        XCTAssertNotEqual(composed, decomposed)
+        XCTAssertFalse(composed.matchesComposer(decomposed))
+        XCTAssertFalse(composed.matchesFocusTarget(decomposed))
+        XCTAssertTrue(composed.matchesFocusTarget(decomposed, allowInputReflow: true))
+
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+        await c.handleFocusUpdate(draftSnapshot(nil, id: id))
+        await c.pollCaptureIfNeeded()
+        await c.handleFocusUpdate(composed)
+        await c.pollCaptureIfNeeded()
+        let old = try XCTUnwrap(c.activeDisplayedToken)
+        await c.handleFocusUpdate(decomposed)
+        XCTAssertNil(c.activeDisplayedToken)
+        XCTAssertEqual(c.activeSnapshot?.draft?.utf16.count, 5)
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 1)
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: old)
+        XCTAssertTrue(chat.inserts.isEmpty)
+        let current = try XCTUnwrap(c.activeDisplayedToken)
+        XCTAssertEqual(current.text, " by the river?")
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: current)
+        XCTAssertEqual(chat.inserts, [" by the river?"])
+    }
+
+    @MainActor func testTypedAlternativeExpiresBetweenTheEditAndTheNextPoll() async throws {
+        let time = OSAllocatedUnfairLock(initialState: Date())
+        let chat = ChatFixture()
+        chat.transcriptToReturn = "What should we do?"
+        chat.modelReply = "a walk in the park?"
+        chat.alternative = "café 👩‍💻 after work?"
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.continueWhileTyping = true
+        config.conversation.instantSuggestions = false
+        let id = UUID()
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat,
+                                     clock: { time.withLock { $0 } })
+        await c.handleFocusUpdate(draftSnapshot(nil, id: id))
+        await c.pollCaptureIfNeeded()
+
+        let typed = "cafe\u{301}  "
+        await c.handleFocusUpdate(draftSnapshot(typed, id: id))
+        XCTAssertTrue(c.canReuseTypingCandidates)
+        await c.pollCaptureIfNeeded()
+        let stale = try XCTUnwrap(c.activeDisplayedToken)
+        XCTAssertEqual(stale.text, "👩‍💻 after work?")
+        XCTAssertEqual(chat.requests.count, 1)
+
+        let next = typed + "👩‍💻 "
+        await c.handleFocusUpdate(draftSnapshot(next, id: id))
+        XCTAssertTrue(c.canReuseTypingCandidates)
+        time.withLock { $0.addTimeInterval(31) }
+        XCTAssertFalse(c.canReuseTypingCandidates)
+        chat.modelReply = "café 👩‍💻 by the river?"
+        chat.alternative = "a walk?"
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 2)
+        XCTAssertEqual(c.activeGhostText, "by the river?")
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: stale)
+        XCTAssertTrue(chat.inserts.isEmpty)
+        let fresh = try XCTUnwrap(c.activeDisplayedToken)
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: fresh)
+        XCTAssertEqual(chat.inserts, ["by the river?"])
+    }
+
     @MainActor func testLocalSuffixRequiresSameConversationAndLatestMessages() async {
         let chat = ChatFixture()
         var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)

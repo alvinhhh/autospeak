@@ -178,8 +178,23 @@ public struct FocusedComposerSnapshot: Equatable, Sendable {
     public let isEmpty: Bool
     /// A selected thread may expose a visible composer before it owns keyboard focus.
     public private(set) var hasKeyboardFocus: Bool
+    // Swift considers canonically equivalent strings equal. An editor can change
+    // their UTF-16 lengths without moving the caret onscreen. Match the exact
+    // draft used by insertion even when all other snapshot fields are unchanged.
+    private struct EditorText: Equatable, Sendable {
+        let value: String
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.value.utf8.elementsEqual(rhs.value.utf8)
+        }
+    }
+    private let editorText: EditorText?
     /// Only populated with consent, a collapsed selection and a verified end-of-draft caret.
-    public let draft: String?
+    public var draft: String? { editorText?.value }
+
+    func hasSameDraft(as other: Self?) -> Bool {
+        editorText == other?.editorText
+    }
+
     public var canSuggestInline: Bool {
         isEmpty || (hasKeyboardFocus && draft?.isEmpty == false && caretFrameAX != nil)
     }
@@ -195,7 +210,7 @@ public struct FocusedComposerSnapshot: Equatable, Sendable {
         processID == other.processID && windowID == other.windowID &&
         windowTitle == other.windowTitle && browserURL == other.browserURL &&
         windowFrameAX == other.windowFrameAX && contentFrameAX == other.contentFrameAX &&
-        (allowInputReflow || (inputFrameAX == other.inputFrameAX && draft == other.draft))
+        (allowInputReflow || (inputFrameAX == other.inputFrameAX && hasSameDraft(as: other)))
     }
 
     /// Caret geometry is a drawing hint. A blinking caret must not invalidate a verified action.
@@ -253,7 +268,7 @@ public struct FocusedComposerSnapshot: Equatable, Sendable {
         self.isPrivateWindow = isPrivateWindow
         self.isEmpty = isEmpty
         self.hasKeyboardFocus = hasKeyboardFocus
-        self.draft = isEmpty ? nil : draft
+        self.editorText = isEmpty ? nil : draft.map(EditorText.init)
         self.placeholderValue = placeholderValue
         self.processID = processID
     }

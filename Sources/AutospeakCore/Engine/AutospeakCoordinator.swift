@@ -652,7 +652,7 @@ import Foundation
                 confirmAnswer(incoming, chat: conversationID(for: snapshot))
             }
         }
-        let edited = old?.isEmpty != snapshot.isEmpty || old?.draft != snapshot.draft
+        let edited = old?.isEmpty != snapshot.isEmpty || !snapshot.hasSameDraft(as: old)
         if changed || edited || old?.hasKeyboardFocus != snapshot.hasKeyboardFocus {
             if newConversation || edited {
                 dismissedFingerprint = nil
@@ -871,11 +871,18 @@ import Foundation
         return false
     }
 
+    private func typingReplies(for snapshot: FocusedComposerSnapshot) -> SuggestionBundle? {
+        guard config.conversation.continueWhileTyping, let candidates = typingCandidates,
+              candidates.focus == snapshot.focusToken, candidates.transcript == history.textFingerprint,
+              candidates.expires > clock() else { return nil }
+        return candidates.responses
+    }
+
     public var canReuseTypingCandidates: Bool {
-        guard let candidates = typingCandidates, let snapshot = activeSnapshot,
-              config.conversation.continueWhileTyping, candidates.focus == snapshot.focusToken,
-              candidates.expires > clock(), let draft = snapshot.draft else { return false }
-        return candidates.responses.suggestions.contains { DraftCompletion.suffix(of: $0.text, after: draft) != nil }
+        guard let snapshot = activeSnapshot, let draft = snapshot.draft,
+              let replies = typingReplies(for: snapshot) else { return false }
+        let prefix = DraftCompletion.Prefix(draft)
+        return replies.suggestions.contains { prefix.suffix(of: $0.text) != nil }
     }
 
     private func fingerprint(_ snapshot: FocusedComposerSnapshot) -> String {
@@ -1179,11 +1186,12 @@ import Foundation
                 awaitingDebounce = false
                 hash = normalizedFingerprint
             } else {
-                if let draft = snapshot.draft, canReuseTypingCandidates,
-                   let candidates = typingCandidates, candidates.transcript == baseHash {
-                    let predictions = DraftCompletion.continuations(candidates.responses, after: draft)
-                    display(predictions, for: snapshot, hash: normalizedFingerprint, local: true)
-                    return
+                if let draft = snapshot.draft, let replies = typingReplies(for: snapshot) {
+                    let predictions = DraftCompletion.continuations(replies, after: draft)
+                    if !predictions.suggestions.isEmpty {
+                        display(predictions, for: snapshot, hash: normalizedFingerprint, local: true)
+                        return
+                    }
                 }
                 if let cached = cachedBundles[cacheKey], cached.expires > now,
                    cached.draftFocus == (snapshot.draft == nil ? nil : snapshot.focusToken) {

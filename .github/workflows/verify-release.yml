@@ -171,6 +171,11 @@ jobs:
             grep 'Executed .* tests' "$output" | tail -1
           done
 
+      - name: Check draft completion in all three simulated editors
+        if: inputs.release_id == '' && !cancelled()
+        shell: bash
+        run: ./scripts/benchmark.sh --editor --check
+
       - name: Install the optional model and replay fictional conversations
         if: inputs.check_model && !cancelled() && steps.install.outputs.verified == 'true'
         shell: bash
