@@ -480,6 +480,125 @@ final class AccessibilityTrackerTests: XCTestCase {
         }
     }
 
+    func testDiscordEditorsInsidePreviousMessagesAreNotNewComposers() {
+        for role in ["AXTextArea", "AXTextField"] {
+            for row in ["chat-messages-42-1234567890123456789", "message-content-1234567890123456789"] {
+                let old = path(role, identifiers: [nil, nil, row, "chat-messages"])
+                XCTAssertFalse(old.allowsEditor(role: role, isMessages: false), row)
+            }
+            let composer = path(role, identifiers: ["message-content-editor", nil, "chat-messages-42", "app-mount"])
+            XCTAssertTrue(composer.allowsEditor(role: role, isMessages: false))
+        }
+    }
+
+    func testConflictingDocumentAddressesSuspendEditorEligibility() throws {
+        let missing = NSNull()
+        func address(_ lhs: Any, _ rhs: Any) -> AccessibilityTracker.DocumentAddress {
+            AccessibilityTracker.documentAddress(lhs, rhs, config: .init())
+        }
+        for current in ["https://www.instagram.com/direct/t/42/", "https://discord.com/channels/@me/42"] {
+            let url = try XCTUnwrap(URL(string: current))
+            let other = current.replacingOccurrences(of: "42", with: "77")
+            let escaped = current.replacingOccurrences(of: "42", with: "%34%32")
+            XCTAssertEqual(address(current, missing), .resolved(current))
+            XCTAssertEqual(address(missing, url), .resolved(current))
+            XCTAssertEqual(address(url, current), .resolved(current))
+            XCTAssertEqual(address(current, other), .conflict)
+            XCTAssertEqual(address(other, url), .conflict)
+            XCTAssertEqual(address(current, escaped), .resolved(current))
+            var config = AutospeakConfig()
+            config.excludedTitleKeywords = ["%34%32"]
+            XCTAssertEqual(AccessibilityTracker.documentAddress(current, escaped, config: config), .conflict)
+        }
+        XCTAssertEqual(address(missing, missing), .resolved(nil))
+    }
+
+    func testEquivalentAddressesKeepCaseSensitiveConversationIdentity() {
+        let root = "https://www.instagram.com/direct/t/"
+        let route = root + "MyChat"
+        XCTAssertTrue(AccessibilityTracker.sameDocument(route, root + "My%43hat/"))
+        XCTAssertTrue(AccessibilityTracker.allowsEmbeddedDocument(route + "/", in: route, config: .init()))
+        for other in [root + "mychat", root + "MyChat//", root + "My%2FChat", root + "MyChat?label=Foo",
+                      route + "#1", root + "one/../MyChat", "https://user@www.instagram.com/direct/t/MyChat"] {
+            XCTAssertFalse(AccessibilityTracker.sameDocument(route, other), other)
+        }
+        XCTAssertFalse(AccessibilityTracker.sameDocument(route + "?q=A", route + "?q=a"))
+        XCTAssertFalse(AccessibilityTracker.sameDocument(route + "#A", route + "#a"))
+    }
+
+    func testEmbeddedEditorsCannotInheritTheOuterConversation() {
+        let direct = "https://www.instagram.com/direct/t/42/"
+        let discord = "https://discord.com/channels/@me/42"
+        for outer in [direct, discord] {
+            XCTAssertTrue(AccessibilityTracker.allowsEmbeddedDocument(outer, in: outer, config: .init()))
+            for inner in [outer.replacingOccurrences(of: "42", with: "77"), "about:blank",
+                          "https://www.instagram.com/p/post/", "https://discord.com/profile",
+                          "https://chat.example.org/", outer + "?page=other"] {
+                XCTAssertFalse(AccessibilityTracker.allowsEmbeddedDocument(inner, in: outer, config: .init()), inner)
+            }
+        }
+        let chat = "https://chat.example.org/"
+        var config = AutospeakConfig()
+        config.allowedBrowserChatHosts = ["chat.example.org"]
+        config.excludedTitleKeywords = ["hidden conversation"]
+        XCTAssertTrue(AccessibilityTracker.allowsEmbeddedDocument(chat + "messages", in: chat, config: config))
+        XCTAssertFalse(AccessibilityTracker.allowsEmbeddedDocument(chat + "hidden%20conversation", in: chat, config: config))
+        XCTAssertFalse(AccessibilityTracker.allowsEmbeddedDocument(chat + "a/%2E%2E/b", in: chat, config: config))
+        XCTAssertFalse(AccessibilityTracker.allowsEmbeddedDocument(direct, in: chat, config: config))
+    }
+
+    func testChangedWindowTitleBlocksTheDraftEvenWhenTheAddressIsUnchanged() {
+        for target in [editor(webArea: nil), editor()] {
+            var reads = 0
+            XCTAssertNil(target.readField(windowTitle: "Excluded group", checking: { _ in .resolved(route) }) { _ in
+                reads += 1
+                return "draft"
+            })
+            XCTAssertEqual(reads, 0)
+        }
+    }
+
+    func testNativeWindowAddressMustStillMatchBeforeReadingDraft() {
+        let native = editor(webArea: nil)
+        var nativeReads = 0
+        for change in [AccessibilityTracker.DocumentAddress.conflict, .resolved(nil), .resolved(route + "7")] {
+            XCTAssertNil(native.readField(windowTitle: native.windowTitle, checking: { node in
+                XCTAssertEqual(node, native.window)
+                return change
+            }) { _ in nativeReads += 1; return true })
+        }
+        XCTAssertEqual(nativeReads, 0)
+        XCTAssertEqual(native.readField(windowTitle: native.windowTitle, checking: { _ in .resolved(route) }) { $0 }, native.field)
+
+        let noURL = AccessibilityTracker.EditorIdentity(application: 1, processID: 10, window: 2, windowID: 20,
+                                                        webArea: nil, field: 5, parent: 4, role: "AXTextArea",
+                                                        windowTitle: "Messages", url: nil)
+        XCTAssertEqual(noURL.readField(windowTitle: noURL.windowTitle, checking: { _ in .resolved(nil) }) { $0 }, noURL.field)
+        XCTAssertNil(noURL.readField(windowTitle: noURL.windowTitle, checking: { _ in .conflict }) { $0 })
+        XCTAssertNil(noURL.readField(windowTitle: noURL.windowTitle, checking: { _ in .resolved(route) }) { $0 })
+    }
+
+    func testEmbeddedEditorMustKeepTheSameDocumentsThroughRevalidation() {
+        var target = editor()
+        target.embedded = [.init(element: 9, url: route), .init(element: 11, url: route)]
+        var reads = 0
+        let address = AccessibilityTracker.DocumentAddress.resolved(route)
+        for changed in [3, 9, 11] {
+            for current in [AccessibilityTracker.DocumentAddress.conflict, .resolved(nil), .resolved(route + "7")] {
+                XCTAssertNil(target.readField(windowTitle: target.windowTitle, checking: { $0 == changed ? current : address }) { field in
+                    reads += 1
+                    return field
+                })
+            }
+        }
+        XCTAssertEqual(reads, 0)
+        XCTAssertEqual(target.readField(windowTitle: target.windowTitle, checking: { _ in address }) { $0 }, target.field)
+        let previous = (editor: target, token: UUID())
+        target.embedded[0] = .init(element: 12, url: route)
+        XCTAssertNil(target.focusToken(reusing: previous, focused: target.field,
+                                       verifying: snapshot(token: previous.token, hasKeyboardFocus: true)))
+    }
+
     func testMessagesRequiresDirectEntryParentAndRejectsTranscriptControls() {
         for role in ["AXTextField", "AXTextArea"] {
             func accepts(_ identifiers: [String?]) -> Bool {

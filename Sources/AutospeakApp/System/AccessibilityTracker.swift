@@ -221,7 +221,7 @@ import Carbon
     guard let active, active.snapshot.matchesComposer(snapshot),
           case .allow(let app) = privacy.evaluate(snapshot: snapshot, config: config),
           active.anchor.app == app,
-          isCurrent(active.editor, focused: active.focused, bundleID: snapshot.bundleIdentifier)
+          isCurrent(active.editor, focused: active.focused, bundleID: snapshot.bundleIdentifier, config: config)
     else { return nil }
     return ConversationAnchor(path: active.anchor.path, app: app, settings: config.conversation)
   }
@@ -370,6 +370,8 @@ import Carbon
     return number
   }
 
+  private static let windowKeys = ["AXTitle", "AXDescription", "AXSubrole", "AXIdentifier", "AXDocument", "AXURL"]
+
   private func detectPrivateWindow(metadata: [Any], url: String?) -> Bool {
     let privateMarkers = ["private browsing", "incognito", "inprivate", "private window"]
     let candidates = metadata.compactMap { $0 as? String } + [url ?? ""]
@@ -377,15 +379,50 @@ import Carbon
     return privateMarkers.contains(where: { combined.contains($0) })
   }
 
-  private static func documentURL(_ element: AXUIElement) -> String? {
-    guard let values = attributes(element, ["AXDocument", "AXURL"]) else { return nil }
-    return documentURL(values[0], values[1])
+  enum DocumentAddress: Equatable {
+    case resolved(String?)
+    case conflict
   }
 
-  private static func documentURL(_ document: Any, _ url: Any) -> String? {
-    func string(_ value: Any) -> String? { (value as? URL)?.absoluteString ?? value as? String }
-    guard let raw = string(document) ?? string(url), !raw.isEmpty else { return nil }
-    return raw
+  private static func address(of element: AXUIElement, config: AutospeakConfig) -> DocumentAddress {
+    guard let values = attributes(element, ["AXDocument", "AXURL"]) else { return .conflict }
+    return documentAddress(values[0], values[1], config: config)
+  }
+
+  nonisolated static func documentAddress(_ document: Any, _ url: Any, config: AutospeakConfig) -> DocumentAddress {
+    func string(_ value: Any) -> String? {
+      guard let text = (value as? URL)?.absoluteString ?? value as? String, !text.isEmpty else { return nil }
+      return text
+    }
+    let primary = string(document)
+    let secondary = string(url)
+    // A native window may have no address. Conflicting addresses during
+    // navigation must never look like that legitimate case.
+    if let primary, let secondary, !primary.utf8.elementsEqual(secondary.utf8) {
+      guard sameDocument(primary, secondary),
+            PrivacyGuard().isWindowMetadataAllowed(windowTitle: "", browserURL: secondary,
+                                                    isPrivateWindow: false, config: config) else { return .conflict }
+    }
+    return .resolved(primary ?? secondary)
+  }
+
+  // Browser attributes can differ in percent escaping or the final slash
+  // of a chat route. Keep opaque IDs, the query and fragment case-sensitive.
+  nonisolated static func sameDocument(_ lhs: String, _ rhs: String) -> Bool {
+    if lhs.utf8.elementsEqual(rhs.utf8) { return true }
+    guard let a = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: lhs),
+          let b = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: rhs), a.host == b.host,
+          let left = URLComponents(string: lhs), let right = URLComponents(string: rhs),
+          left.percentEncodedQuery == right.percentEncodedQuery,
+          left.percentEncodedFragment == right.percentEncodedFragment else { return false }
+    let chatPath = a.segments.count >= 3 &&
+      ((["instagram.com", "www.instagram.com"].contains(a.host) && a.segments.prefix(2) == ["direct", "t"]) ||
+       ((a.host == "discord.com" || a.host.hasSuffix(".discord.com")) && a.segments.first == "channels"))
+    func path(_ url: URLComponents) -> Substring {
+      let path = url.path
+      return chatPath && path.hasSuffix("/") ? path.dropLast() : path[...]
+    }
+    return path(left).utf8.elementsEqual(path(right).utf8)
   }
 
   // Collect the editor's structure in the same AX batches as its parent chain.
@@ -396,6 +433,7 @@ import Carbon
     private(set) var transcriptIndex: Int?
     private(set) var inConversationList = false
     private var parentIdentifier: String?
+    private var insideMessage = false
 
     mutating func visit(depth: Int, role: String?, identifier: String?) {
       if depth == 0 {
@@ -405,12 +443,31 @@ import Carbon
       if depth == 1 { parentIdentifier = identifier }
       if identifier == "TranscriptCollectionView", transcriptIndex == nil { transcriptIndex = depth }
       if identifier == "CKConversationListCollectionView" { inConversationList = true }
+      if let identifier, !insideMessage { insideMessage = Self.isMessageRow(identifier) }
+    }
+
+    private static func isMessageRow(_ identifier: String) -> Bool {
+      func digits(_ value: Substring) -> Bool {
+        !value.isEmpty && value.utf8.allSatisfy { (48...57).contains($0) }
+      }
+      if identifier.hasPrefix("message-content-") {
+        return digits(identifier.dropFirst("message-content-".count))
+      }
+      guard identifier.hasPrefix("chat-messages-") else { return false }
+      let row = identifier.dropFirst("chat-messages-".count)
+      guard let split = row.firstIndex(of: "-") else { return false }
+      return digits(row[..<split]) && digits(row[row.index(after: split)...])
     }
 
     func allowsEditor(role: String, isMessages: Bool) -> Bool {
-      guard self.role == role, role == "AXTextField" || role == "AXTextArea" else { return false }
+      guard !insideMessage, self.role == role, role == "AXTextField" || role == "AXTextArea" else { return false }
       return !isMessages || (parentIdentifier == "MessageEntryView" && transcriptIndex == nil && !isBubble && !inConversationList)
     }
+  }
+
+  struct WebDocument<Node: Equatable>: Equatable {
+    let element: Node
+    let url: String
   }
 
   // A host can reuse a field across conversations. Keyboard focus is separate
@@ -426,6 +483,18 @@ import Carbon
     let role: String
     let windowTitle: String
     let url: String?
+    var embedded: [WebDocument<Node>] = []
+
+    func currentAddress(read: (Node) -> DocumentAddress) -> DocumentAddress {
+      guard embedded.allSatisfy({ read($0.element) == .resolved($0.url) }) else { return .conflict }
+      return read(webArea ?? window)
+    }
+
+    func readField<Value>(windowTitle: String, checking read: (Node) -> DocumentAddress,
+                          _ value: (Node) -> Value) -> Value? {
+      guard self.windowTitle == windowTitle, currentAddress(read: read) == .resolved(url) else { return nil }
+      return value(field)
+    }
 
     func matchesContext(parent: Node?, role: String?, windowTitle: String, url: String?) -> Bool {
       self.parent == parent && self.role == role && self.windowTitle == windowTitle && self.url == url
@@ -443,28 +512,54 @@ import Carbon
     }
   }
 
-  /// Resolves the OUTERMOST `AXWebArea` strictly through a COMPLETE ancestry walk to `window`.
-  /// Binds URL and viewport frame to the SAME outermost document and rejects cross-origin nested frames.
+  private struct DocumentContext {
+    let url: String?
+    let webArea: AXUIElement?
+    let contentFrame: CGRect?
+    let path: [AXUIElement]
+    let editor: EditorPath
+    var embedded: [WebDocument<AXUIElement>] = []
+  }
+
+  // A post or a different Direct thread can share the outer document's
+  // host. Only the selected conversation may supply a message field.
+  nonisolated static func allowsEmbeddedDocument(_ inner: String, in outer: String, config: AutospeakConfig) -> Bool {
+    guard let origin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: outer),
+          let frame = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: inner),
+          frame.host == origin.host,
+          PrivacyGuard().isWindowMetadataAllowed(windowTitle: "", browserURL: inner,
+                                                  isPrivateWindow: false, config: config) else { return false }
+    if origin.host == "www.instagram.com" || origin.host == "instagram.com" ||
+       origin.host == "discord.com" || origin.host.hasSuffix(".discord.com") {
+      return sameDocument(inner, outer)
+    }
+    return true
+  }
+
+  /// Bind the URL and viewport to the same outermost web area.
   private func resolveTopLevelDocument(
     from field: AXUIElement,
     window: AXUIElement,
     windowBounds: CGRect,
-    isMessages: Bool
-  ) -> (url: String?, webArea: AXUIElement?, contentFrame: CGRect?, path: [AXUIElement], editor: EditorPath)? {
-    var webAreas: [(element: AXUIElement, url: String?)] = []
+    windowAddress: (document: Any, url: Any),
+    isMessages: Bool,
+    config: AutospeakConfig
+  ) -> DocumentContext? {
+    var webAreas: [WebDocument<AXUIElement>] = []
     var path: [AXUIElement] = []
     var editor = EditorPath()
     var ancestor: AXUIElement? = field
     var reachedWindow = false
-    let keys = isMessages ? ["AXRole", "AXParent", "AXIdentifier"] : ["AXRole", "AXParent"]
+    let keys = ["AXRole", "AXParent", isMessages ? "AXIdentifier" : "AXDOMIdentifier"]
     for depth in 0..<64 {
       guard let e = ancestor else { break }
       path.append(e)
       guard let values = Self.attributes(e, keys) else { break }
       let role = values[0] as? String
-      editor.visit(depth: depth, role: role, identifier: isMessages ? values[2] as? String : nil)
+      editor.visit(depth: depth, role: role, identifier: values[2] as? String)
       if role == "AXWebArea" {
-        webAreas.append((e, Self.documentURL(e)))
+        guard case .resolved(let url?) = Self.address(of: e, config: config) else { return nil }
+        webAreas.append(.init(element: e, url: url))
       }
       if CFEqual(e, window) {
         reachedWindow = true
@@ -474,29 +569,17 @@ import Carbon
     }
     guard reachedWindow else { return nil }
 
-    // Bind URL and viewport strictly to the SAME outermost AXWebArea (never mix inner URL with outer viewport).
-    guard let outermost = webAreas.last else {
-      return (Self.documentURL(window), nil, nil, path, editor)
+    guard let outermost = webAreas.popLast() else {
+      guard case .resolved(let url) = Self.documentAddress(windowAddress.document, windowAddress.url, config: config)
+      else { return nil }
+      return .init(url: url, webArea: nil, contentFrame: nil, path: path, editor: editor)
     }
-    guard let outerURL = outermost.url,
-          let outerOrigin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: outerURL)
-    else {
-      return nil
-    }
-    // Reject if the focused element lives inside a nested iframe with a different or unverifiable origin.
-    if webAreas.count > 1 {
-      for inner in webAreas.dropLast() {
-        guard let innerURL = inner.url,
-              let innerOrigin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: innerURL),
-              innerOrigin.host == outerOrigin.host
-        else {
-          return nil
-        }
-      }
-    }
+    guard PrivacyGuard.canonicalHTTPSOriginAndSegments(from: outermost.url) != nil,
+          webAreas.allSatisfy({ Self.allowsEmbeddedDocument($0.url, in: outermost.url, config: config) }) else { return nil }
     let webFrame = frame(outermost.element)?.intersection(windowBounds)
     let validWebFrame = webFrame.flatMap { (!$0.isNull && $0.width >= 40 && $0.height >= 40) ? $0 : nil }
-    return (outerURL, outermost.element, validWebFrame, path, editor)
+    return .init(url: outermost.url, webArea: outermost.element, contentFrame: validWebFrame,
+                 path: path, editor: editor, embedded: webAreas)
   }
 
   // Discord and Instagram expose structural characters in their empty editors.
@@ -554,21 +637,32 @@ import Carbon
     return readApplication() == application
   }
 
+  // A single window read covers title exclusions, private window markers
+  // and the native address. Browser fields also need their web areas checked.
+  private func currentWindow(_ editor: EditorIdentity<AXUIElement>, config: AutospeakConfig)
+    -> (title: String, address: DocumentAddress)? {
+    guard let values = Self.attributes(editor.window, Self.windowKeys) else { return nil }
+    guard !detectPrivateWindow(metadata: values, url: editor.url) else { privacyBoundary(); return nil }
+    return (values[0] as? String ?? "", Self.documentAddress(values[4], values[5], config: config))
+  }
+
   // AX focus notifications can lag behind a window or route switch. Recheck
   // the original focus and the editor's immediate context without walking the
   // tree again or reading any text from the field.
-  private func isCurrent(_ editor: EditorIdentity<AXUIElement>, focused: AXUIElement, bundleID: String) -> Bool {
+  private func isCurrent(_ editor: EditorIdentity<AXUIElement>, focused: AXUIElement, bundleID: String,
+                         config: AutospeakConfig) -> Bool {
     guard !IsSecureEventInputEnabled() else { privacyBoundary(); return false }
     guard let field = Self.attributes(editor.field, ["AXParent", "AXRole", "AXSubrole"]),
           let parent = Self.element(field[0] as CFTypeRef),
-          let metadata = Self.attributes(editor.window, ["AXTitle", "AXDocument", "AXURL"]) else { return false }
+          let window = currentWindow(editor, config: config) else { return false }
     if field[2] as? String == "AXSecureTextField" { privacyBoundary(); return false }
     guard field[2] as? String != "AXSearchField" else { return false }
-    let url: String?
-    if let webArea = editor.webArea { url = Self.documentURL(webArea) }
-    else { url = Self.documentURL(metadata[1], metadata[2]) }
-    guard editor.matchesContext(parent: parent, role: field[1] as? String,
-                                windowTitle: metadata[0] as? String ?? "", url: url),
+    let address = editor.currentAddress { node in
+      node == editor.window ? window.address : Self.address(of: node, config: config)
+    }
+    guard case .resolved(let url) = address,
+          editor.matchesContext(parent: parent, role: field[1] as? String,
+                                windowTitle: window.title, url: url),
           Self.focusIsCurrent(application: editor.application, focused: focused, window: editor.window,
                               readFocus: { Self.focusedElements(in: $0) },
                               readApplication: { Self.element(Self.attr(AXUIElementCreateSystemWide(), "AXFocusedApplication")) }),
@@ -770,20 +864,22 @@ import Carbon
     }
 
     guard let (focused, window) = Self.focusedElements(in: root),
-          let metadata = Self.attributes(window, ["AXTitle", "AXDescription", "AXSubrole", "AXIdentifier", "AXFrame"]),
-          let bounds = Self.rect(metadata[4] as CFTypeRef) ?? frame(window)
+          let metadata = Self.attributes(window, Self.windowKeys + ["AXFrame"]),
+          let bounds = Self.rect(metadata[6] as CFTypeRef) ?? frame(window)
     else {
       RuntimeDiagnostics.record("Focus", "Waiting for a visible composer")
       return nil
     }
 
     let windowTitle = metadata[0] as? String ?? ""
+    let windowAddress = (document: metadata[4], url: metadata[5])
     let isBrowser = config.enabledBrowserBundleIDs.contains(where: { $0.lowercased() == id.lowercased() })
     var field = focused
     let isMessages = lowerID == "com.apple.mobilesms"
     // Require a completed ancestry walk binding the focused field to the focused window.
     guard var docResult = resolveTopLevelDocument(from: focused, window: window, windowBounds: bounds,
-                                                isMessages: isMessages), let focusedRole = docResult.editor.role else {
+                                                windowAddress: windowAddress, isMessages: isMessages, config: config),
+          let focusedRole = docResult.editor.role else {
       RuntimeDiagnostics.record("Focus", "Waiting for a verified chat window")
       return nil
     }
@@ -798,8 +894,9 @@ import Carbon
                                      url: url, bounds: docResult.contentFrame ?? bounds,
                                      bundleID: id, config: config) {
       guard let document = resolveTopLevelDocument(from: preview, window: window, windowBounds: bounds,
-                                                  isMessages: isMessages),
+                                                  windowAddress: windowAddress, isMessages: isMessages, config: config),
             document.webArea == docResult.webArea, document.url == url,
+            document.embedded == docResult.embedded,
             document.contentFrame == docResult.contentFrame else { return nil }
       field = preview
       docResult = document
@@ -815,7 +912,7 @@ import Carbon
     let subrole = info[1] as? String
     let rawDescription = info[2] as? String
     let fieldTitle = info[3] as? String
-    let axDescription = [rawDescription, fieldTitle].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+    let axDescription = [rawDescription, fieldTitle].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
     let placeholder = info[4] as? String
     let secure =
       IsSecureEventInputEnabled() || role == "AXSecureTextField" || subrole == "AXSecureTextField"
@@ -860,7 +957,8 @@ import Carbon
     }
 
     let editor = EditorIdentity(application: root, processID: pid, window: window, windowID: windowID, webArea: docResult.webArea,
-                                field: field, parent: parent, role: role, windowTitle: windowTitle, url: url)
+                                field: field, parent: parent, role: role, windowTitle: windowTitle, url: url,
+                                embedded: docResult.embedded)
     // A revalidation must never inspect the draft in a newly selected chat.
     guard let token = editor.focusToken(reusing: active.map { ($0.editor, $0.snapshot.focusToken) },
                                         focused: focused, verifying: expected) else { return nil }
@@ -872,16 +970,22 @@ import Carbon
                                      bundleID: id, focusedBundleID: foreground.bundleIdentifier) else { return nil }
     guard !IsSecureEventInputEnabled() else { privacyBoundary(); return nil }
 
-    // Positive-evidence empty detection ONLY AFTER full eligibility approval.
+    // Navigation can reuse the same field while its address changes.
+    // Check immediately before reading any text and again after the read.
     let readDraft = hasKeyboardFocus && config.conversation.continueWhileTyping
-    let state = editorState(field, readDraft: readDraft)
-    let empty = Self.isEmptyEditor(field, bundleID: id, url: url, role: role, count: state.count,
-                                   placeholder: placeholder, attribute: Self.attr)
-
-    let draft = !empty && readDraft ? verifiedDraft(field, state: state, app: chatApp, box: box) : nil
+    guard let fresh = currentWindow(editor, config: config),
+          let (empty, draft) = editor.readField(windowTitle: fresh.title, checking: { node in
+      node == window ? fresh.address : Self.address(of: node, config: config)
+    }, { field in
+      let state = editorState(field, readDraft: readDraft)
+      let empty = Self.isEmptyEditor(field, bundleID: id, url: url, role: role, count: state.count,
+                                     placeholder: placeholder, attribute: Self.attr)
+      let draft = !empty && readDraft ? verifiedDraft(field, state: state, app: chatApp, box: box) : nil
+      return (empty, draft)
+    }) else { return nil }
     let caret = empty ? caretBounds(field, at: 0, inside: box) : draft?.caret
 
-    guard isCurrent(editor, focused: focused, bundleID: id) else { return nil }
+    guard isCurrent(editor, focused: focused, bundleID: id, config: config) else { return nil }
 
     let snapshot = FocusedComposerSnapshot(
       focusToken: token,

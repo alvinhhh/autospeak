@@ -109,6 +109,81 @@ final class PrivacyGuardTests: XCTestCase {
         XCTAssertEqual(decision(composerFixture("com.hnc.Discord", placeholder: "Enter PIN")), .block(reason: "Non-composer input field"))
     }
 
+    func testWindowMetadataExclusionsMatchLiteralPercentEncodedKeywordsAndFullURLs() {
+        let guardrail = PrivacyGuard()
+        let prefix = "https://discord.com/channels/1/2?topic="
+        let encodedTopics = ["%63%61%66%C3%A9", "%63%61%66%c3%a9", "%63%61%66%c3%A9"]
+        for excludedTopic in encodedTopics {
+            for exclusion in [excludedTopic, prefix + excludedTopic] {
+                var config = AutospeakConfig()
+                config.excludedTitleKeywords = [exclusion]
+                for topic in encodedTopics {
+                    let url = prefix + topic
+                    XCTAssertFalse(guardrail.isWindowMetadataAllowed(
+                        windowTitle: "Friends", browserURL: url, isPrivateWindow: false, config: config
+                    ), "Exclusion: \(exclusion), URL: \(url)")
+                    XCTAssertEqual(guardrail.evaluate(snapshot: composerFixture(
+                        "com.google.Chrome", url: url, placeholder: "Message #general"
+                    ), config: config), .block(reason: "Excluded title or URL"), exclusion)
+                }
+                for url in [nil, Optional(prefix + "weekend")] {
+                    XCTAssertTrue(guardrail.isWindowMetadataAllowed(
+                        windowTitle: "Friends", browserURL: url, isPrivateWindow: false, config: config
+                    ), exclusion)
+                }
+            }
+        }
+    }
+
+    func testWindowMetadataExclusionsStillMatchDecodedKeywordsAndTitles() {
+        let guardrail = PrivacyGuard()
+        for (keyword, encodedTopic) in [
+            ("CAFÉ", "%63%61%66%C3%A9"),
+            ("PASSWORD", "%70%61%73%73%77%6f%72%64")
+        ] {
+            var config = AutospeakConfig()
+            config.excludedTitleKeywords = [keyword]
+            XCTAssertFalse(guardrail.isWindowMetadataAllowed(
+                windowTitle: "Friends", browserURL: "https://discord.com/channels/1/2?topic=" + encodedTopic,
+                isPrivateWindow: false, config: config
+            ), keyword)
+            XCTAssertFalse(guardrail.isWindowMetadataAllowed(
+                windowTitle: "Chat: " + keyword.lowercased(), browserURL: nil,
+                isPrivateWindow: false, config: config
+            ), keyword)
+            XCTAssertTrue(guardrail.isWindowMetadataAllowed(
+                windowTitle: "Friends", browserURL: "https://discord.com/channels/1/2?topic=weekend",
+                isPrivateWindow: false, config: config
+            ), keyword)
+        }
+    }
+
+    private func checkDiscordField(_ placeholder: String?, _ description: String?, _ expected: PrivacyGuard.Decision,
+                                   line: UInt = #line) {
+        let environments: [(String, String?)] = [("com.hnc.Discord", nil), ("com.google.Chrome", "https://discord.com/channels/1/2")]
+        for (bundle, url) in environments {
+            let field = composerFixture(bundle, url: url, description: description, placeholder: placeholder)
+            XCTAssertEqual(PrivacyGuard().evaluate(snapshot: field, config: .init()), expected,
+                           "\(bundle) \(placeholder ?? "") \(description ?? "")", line: line)
+        }
+    }
+
+    func testDiscordExplicitMessageEditLabelsAreBlockedInNativeAndBrowserComposers() {
+        for label in ["Edit message", "Editing message", "Edit your message", "  EDIT THIS MESSAGE"] {
+            let block = PrivacyGuard.Decision.block(reason: "Non-composer input field")
+            checkDiscordField(label, nil, block)
+            checkDiscordField("Message #general", label, block)
+            checkDiscordField(nil, "Text area\n" + label, block)
+        }
+    }
+
+    func testDiscordChannelAndRecipientNamesContainingEditMessageRemainAllowed() {
+        for label in ["Message #edit-message", "Message @Edit Message"] {
+            checkDiscordField(label, nil, .allow(.discord))
+            checkDiscordField(nil, label, .allow(.discord))
+        }
+    }
+
     func testRedactionAndMultilineSensitiveRanges() {
         let guarder = PrivacyGuard()
         let secrets = [

@@ -2,6 +2,8 @@
 
 To stop Autospeak from reading the active chat, choose **Pause Autospeak** in the menu bar. To exclude a conversation, add a keyword from its window title or URL under **Settings → Apps & Privacy → Excluded titles and URLs**. Some browsers don’t identify private windows.
 
+In builds after v0.7.1, exclusions match both the pasted URL and its decoded text. For example, `book%20club` and `book club` both match a URL containing `book%20club`. If the browser reports conflicting chat addresses, Autospeak waits for them to agree.
+
 ## Mac permissions
 
 | Permission | Purpose |

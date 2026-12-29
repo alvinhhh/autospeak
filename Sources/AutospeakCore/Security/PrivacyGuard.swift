@@ -7,7 +7,7 @@ public struct PrivacyGuard: Sendable {
     }
 
     private static let nonComposerPattern = try! NSRegularExpression(
-        pattern: #"(?i)\b(?:search|filter|find|password|passwd|passcode|pin|verification|2fa|otp|email|username|address|url)\b"#)
+        pattern: #"(?im)\b(?:search|filter|find|password|passwd|passcode|pin|verification|2fa|otp|email|username|address|url)\b|^\h*edit(?:ing)?\h+(?:(?:this|your|the)\h+)?message\b"#)
     private static let positiveComposerPattern = try! NSRegularExpression(
         pattern: #"(?i)\b(?:message|imessage|sms|reply|chat|text\s+message|dm|write\s+a\s+message|send\s+a\s+message)\b"#)
 
@@ -396,10 +396,12 @@ public struct PrivacyGuard: Sendable {
         config: AutospeakConfig
     ) -> Bool {
         guard !isPrivateWindow else { return false }
-        let title = windowTitle.lowercased()
         let rawURL = browserURL ?? ""
-        let decodedURL = (rawURL.removingPercentEncoding ?? rawURL).lowercased()
-        let metadata = title + "\n" + decodedURL
+        // Respect both a pasted URL and a keyword as it appears in the browser.
+        var metadata = windowTitle.lowercased() + "\n" + rawURL.lowercased()
+        if rawURL.contains("%"), let decoded = rawURL.removingPercentEncoding {
+            metadata += "\n" + decoded.lowercased()
+        }
         return !config.excludedTitleKeywords.contains(where: { !$0.isEmpty && metadata.contains($0.lowercased()) })
     }
 
@@ -465,7 +467,8 @@ public struct PrivacyGuard: Sendable {
         }
         let placeholder = placeholderValue ?? ""
         let description = axDescription ?? ""
-        let fieldMetadata = placeholder + " " + description
+        // Anchor edit labels separately. "Message @Edit Message" can be a real recipient.
+        let fieldMetadata = placeholder + "\n" + description
         // Match security/search labels on whole word boundaries so e.g. "Message #shopping" is never blocked by "pin".
         let labels = NSRange(location: 0, length: fieldMetadata.utf16.count)
         if Self.nonComposerPattern.firstMatch(in: fieldMetadata, range: labels) != nil {
