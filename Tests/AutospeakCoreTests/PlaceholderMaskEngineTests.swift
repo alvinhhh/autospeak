@@ -281,7 +281,7 @@ final class PlaceholderMaskEngineTests: XCTestCase {
     }
 
     func testDiscordCenteredCaretKeepsFractionalZoomAcrossManyLines() throws {
-        for zoom: CGFloat in [0.90, 1.10, 1.25] {
+        for zoom: CGFloat in [0.90, 1.10, 1.25, 1.50, 2.00] {
             let empty = try compactPlan(.discord, height: 56 * zoom)
             for lines: CGFloat in [2, 5, 9] {
                 let height = (56 + (lines - 1) * 22) * zoom
@@ -296,7 +296,7 @@ final class PlaceholderMaskEngineTests: XCTestCase {
     func testOpeningAWrappedDiscordDraftUsesTheLastLineAtTheCurrentZoom() throws {
         let screen = DisplayDescriptor(id: 1, appKitFrame: CGRect(x: 0, y: 0, width: 1280, height: 1024),
                                        scaleFactor: 2, isPrimary: true)
-        for zoom: CGFloat in [0.75, 1, 1.25] {
+        for zoom: CGFloat in [0.75, 1, 1.25, 1.50, 1.75, 2.00] {
             for lines in [1, 2, 4] {
                 let height = (56 + 22 * CGFloat(lines - 1)) * zoom
                 let box = CGRect(x: 80, y: 870 - height, width: 350, height: height)
@@ -332,12 +332,62 @@ final class PlaceholderMaskEngineTests: XCTestCase {
         }
     }
 
+    func testLargeBrowserZoomKeepsTextAndHintAlignedWhenTyping() throws {
+        for scale: CGFloat in [1, 1.25, 2] {
+            for (app, box, caret, font) in [(SupportedChatApp.discord, 56.0, 22.0, 16.0), (.instagram, 19, 17, 15)] {
+                let initial = try compactPlan(app, height: box, scale: scale, caretHeight: caret)
+                for zoom: CGFloat in [1.5, 1.75, 2] {
+                    let empty = try compactPlan(app, height: box * zoom, scale: scale, caretHeight: caret * zoom)
+                    let draft = try compactPlan(app, height: box * zoom, scale: scale, draft: "maybe",
+                                                reference: initial, caretHeight: caret * zoom)
+                    XCTAssertEqual(empty.fontSize, font * zoom)
+                    XCTAssertEqual(draft.fontSize, empty.fontSize)
+                    XCTAssertEqual(draft.baseline, empty.baseline)
+                    XCTAssertTrue(draft.maskRectLocal.isEmpty)
+                    for plan in [empty, draft] {
+                        let shown = try engine.renderOverlayImageDetailed(plan: plan, ghostText: "tomorrow")
+                        XCTAssertTrue(shown.didDrawText)
+                        XCTAssertFalse(shown.wasTruncated)
+                        let hint = try XCTUnwrap(shown.tabHintFrame)
+                        XCTAssertTrue(plan.textRectLocal.contains(hint))
+                        XCTAssertEqual(hint.midY, plan.textRectLocal.midY, accuracy: 0.51)
+                    }
+                }
+            }
+        }
+    }
+
+    func testLargeInstagramLineDoesNotLeaveTallPlaceholderPixels() throws {
+        for scale in [1, 2] {
+            let context = try XCTUnwrap(CGContext(data: nil, width: 400 * scale, height: 38 * scale,
+                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            let background = RGBA8Color(r: 12, g: 16, b: 21)
+            let placeholder = RGBA8Color(r: 177, g: 179, b: 184)
+            context.setFillColor(background.cgColor)
+            context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+            context.setFillColor(placeholder.cgColor)
+            context.fill(CGRect(x: 3 * scale, y: 2 * scale, width: 194 * scale, height: 34 * scale))
+            let patch = try XCTUnwrap(context.makeImage())
+            let plan = try compactPlan(.instagram, height: 38, scale: CGFloat(scale), image: patch, caretHeight: 34)
+            XCTAssertEqual(plan.ghostTextColor, placeholder)
+            XCTAssertTrue(plan.maskRectLocal.contains(CGRect(x: 3, y: 2, width: 194, height: 34)))
+            let overlay = try engine.renderOverlayImage(plan: plan, ghostText: "ok", composerPatchImage: patch)
+            let merged = try engine.compositeOverlay(overlay, onto: patch, at: .zero)
+            let bytes = try XCTUnwrap(merged.dataProvider?.data) as Data
+            for y in 0..<merged.height {
+                XCTAssertEqual(bytes[y * merged.bytesPerRow + 180 * scale * 4], background.r)
+            }
+        }
+    }
+
     func testWrappedDraftUsesTheFinalLineWithOrWithoutAnEarlierPlaceholder() throws {
         for scale: CGFloat in [1, 2] {
             let screen = DisplayDescriptor(id: 1, appKitFrame: CGRect(x: 0, y: 0, width: 1280, height: 1024),
                                            scaleFactor: scale, isPrimary: true)
             for (app, single, line, caretHeight) in [(SupportedChatApp.messages, 31.0, 22.0, 15.0),
-                                                     (.discord, 70, 27.5, 27.5), (.instagram, 19, 19, 17)] {
+                                                     (.discord, 70, 27.5, 27.5), (.instagram, 19, 19, 17),
+                                                     (.instagram, 28.5, 28.5, 25.5), (.instagram, 38, 38, 34)] {
                 let empty = try compactPlan(app, height: single, scale: scale)
                 let previous = try compactPlan(app, height: single * 0.8, scale: scale)
                 let moved = try compactPlan(app, height: single, scale: scale == 1 ? 2 : 1)

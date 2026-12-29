@@ -132,7 +132,7 @@ public struct PlaceholderMaskEngine: Sendable {
             }
         }
         guard samples >= 16, CGFloat(minX - x0) / sx <= 10, maxX - minX > 8,
-              CGFloat(maxY - minY + 1) / sy < 30 else { return nil }
+              CGFloat(maxY - minY + 1) / sy < max(30, lineHeight + 1) else { return nil }
         var target = samples * 9 / 10
         var index = 0
         while index < 255 && target >= counts[index] {
@@ -225,12 +225,12 @@ public struct PlaceholderMaskEngine: Sendable {
             // The earlier capture may predate a zoom or text-size change.
             if continuing, let caret = snapshot.caretFrameAX, caret.midY - box.midY > caret.height / 4 {
                 lineBox = max(caret.height, 2 * (box.maxY - caret.midY))
-            } else if app == .discord, let placeholder, let caret = snapshot.caretFrameAX {
-                // Discord sometimes centers the reported caret in the whole
+            } else if (app == .discord || app == .instagram), let placeholder, let caret = snapshot.caretFrameAX {
+                // Chromium sometimes centers the reported caret in the whole
                 // box. Use the original field height, since rounding the font
                 // before counting lines accumulates error at fractional zoom.
                 let original = placeholder.overlayFrameAppKit.height
-                let step = original * 22 / 56
+                let step = app == .discord ? original * 22 / 56 : original
                 let extra = ((box.height - original) / step).rounded()
                 let tolerance = 1 / display.scaleFactor
                 if original.isFinite, original > 0, caret.height <= step + tolerance,
@@ -243,9 +243,13 @@ public struct PlaceholderMaskEngine: Sendable {
             case .instagram:
                 // Chrome scales the 15 pt font and 19 pt line together. Ink
                 // height changes with the caret and the letters in the field.
-                fontSize = min(24, max(10, (lineBox * 15 / 19 * 4).rounded() / 4))
+                fontSize = min(30, max(10, (lineBox * 15 / 19 * 4).rounded() / 4))
+                // The web editor exposes the line itself. A fixed five-point
+                // inset cuts off tall glyphs when the browser is zoomed.
+                text.origin.y = 0
+                text.size.height = box.height
             case .discord:
-                fontSize = min(22, max(12, (lineBox * 16 / 56 * 2).rounded() / 2))
+                fontSize = min(32, max(12, (lineBox * 16 / 56 * 2).rounded() / 2))
             default: break
             }
         }
@@ -283,7 +287,7 @@ public struct PlaceholderMaskEngine: Sendable {
                 (color, strategy) = try sampleInteriorBackground(sampled, in: region)
             }
             if compact, !continuing, let ink = measureInk(sampled, box: box, left: left, background: color,
-                                                         lineHeight: uniformBackground ? fontSize * 1.8 : min(32, fontSize * 1.4),
+                                                         lineHeight: uniformBackground ? fontSize * 1.8 : fontSize * 1.4,
                                                          uniformBackground: uniformBackground) {
                 let pixel = 1 / display.scaleFactor
                 let end = min(app == .discord ? box.width : right, ink.bounds.maxX + 2)
@@ -297,7 +301,7 @@ public struct PlaceholderMaskEngine: Sendable {
         if continuing, let caret = snapshot.caretFrameAX {
             mask = .zero
             let center = box.maxY - caret.midY
-            let height = min(lineBox, max(caret.height, fontSize + 5))
+            let height = compact && app == .instagram ? lineBox : min(lineBox, max(caret.height, fontSize + 5))
             text.origin.y = max(0, min(box.height - height, center - height * 0.5))
             text.size.height = height
         } else if compact && app == .messages && text.width >= 2 {
@@ -310,7 +314,11 @@ public struct PlaceholderMaskEngine: Sendable {
         if app == .discord {
             baseline = ((text.midY - fontSize * 5.5 / 16) * display.scaleFactor).rounded() / display.scaleFactor
         } else if compact, app == .instagram {
-            baseline = ((text.midY - fontSize * 0.30) * display.scaleFactor).rounded() / display.scaleFactor
+            // A capital with an accent can reach 0.95 em above the baseline.
+            // Reserve that space before rounding the line to a backing pixel.
+            let centered = text.midY - fontSize * 0.30
+            let top = text.maxY - fontSize * 0.95
+            baseline = (min(centered, top) * display.scaleFactor).rounded() / display.scaleFactor
         } else if compact, app == .messages {
             baseline = ((text.midY - fontSize * 0.36) * display.scaleFactor).rounded() / display.scaleFactor
         }

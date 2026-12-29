@@ -46,6 +46,10 @@ final class OverlayGeometryTests: XCTestCase {
                                    changedHeight: 70, changedCaretHeight: 27.5, finalLineCenterFromBottom: 35)
             try await checkChanges(app: .instagram, scale: scale, initialHeight: 19, initialCaretHeight: 17,
                                    changedHeight: 24, changedCaretHeight: 21, finalLineCenterFromBottom: 12)
+            try await checkChanges(app: .discord, scale: scale, initialHeight: 84, initialCaretHeight: 33,
+                                   changedHeight: 112, changedCaretHeight: 44, finalLineCenterFromBottom: 56)
+            try await checkChanges(app: .instagram, scale: scale, initialHeight: 28.5, initialCaretHeight: 25.5,
+                                   changedHeight: 38, changedCaretHeight: 34, finalLineCenterFromBottom: 19)
         }
     }
 
@@ -111,7 +115,7 @@ final class OverlayGeometryTests: XCTestCase {
                 window = try XCTUnwrap(application.windows.first {
                     !existingWindows.contains(ObjectIdentifier($0)) && $0 is NSPanel
                 })
-                let view = try XCTUnwrap(window?.contentView as? NSImageView)
+                let view = try XCTUnwrap(window?.contentView?.subviews.first as? NSImageView)
                 let image = try XCTUnwrap(view.image)
                 if let previousImage { XCTAssertFalse(image === previousImage) }
                 let engine = PlaceholderMaskEngine()
@@ -169,7 +173,8 @@ final class OverlayGeometryTests: XCTestCase {
         let focus = UUID()
         func snapshot(height: CGFloat, caretHeight: CGFloat, centerFromBottom: CGFloat,
                       draft: String?) -> FocusedComposerSnapshot {
-            let box = CGRect(x: display.appKitFrame.minX + 200, y: 850 - height,
+            let offset: CGFloat = app == .instagram && initialHeight == 28.5 ? 0.5 : 0
+            let box = CGRect(x: display.appKitFrame.minX + 200 + offset, y: 850 - height - offset,
                              width: width, height: height)
             return .init(focusToken: focus,
                 bundleIdentifier: app == .discord ? "com.hnc.Discord" :
@@ -199,7 +204,7 @@ final class OverlayGeometryTests: XCTestCase {
             !existingWindows.contains(ObjectIdentifier($0)) && $0 is NSPanel
         })
         defer { window.close() }
-        let view = try XCTUnwrap(window.contentView as? NSImageView)
+        let view = try XCTUnwrap(window.contentView?.subviews.first as? NSImageView)
         let engine = PlaceholderMaskEngine()
         let states = [
             snapshot(height: initialHeight, caretHeight: initialCaretHeight,
@@ -230,7 +235,11 @@ final class OverlayGeometryTests: XCTestCase {
                                                                  composerPatchImage: patch)
             let image = try XCTUnwrap(view.image)
             let bitmap = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
-            XCTAssertEqual(window.frame, plan.overlayFrameAppKit)
+            XCTAssertEqual(window.frame, plan.overlayFrameAppKit.integral)
+            XCTAssertEqual(view.frame.offsetBy(dx: window.frame.minX, dy: window.frame.minY),
+                           plan.overlayFrameAppKit)
+            XCTAssertTrue(window.ignoresMouseEvents)
+            XCTAssertFalse(window.isKeyWindow)
             XCTAssertEqual(bitmap.width, expected.image.width)
             XCTAssertEqual(bitmap.height, expected.image.height)
             XCTAssertTrue(CFEqual(try XCTUnwrap(bitmap.dataProvider?.data),
@@ -258,6 +267,12 @@ final class OverlayGeometryTests: XCTestCase {
                 XCTAssertTrue(panel.isPresented)
                 XCTAssertFalse(window.isKeyWindow)
             }
+            // A real window move still needs exactly one repair.
+            window.setFrame(window.frame.offsetBy(dx: 1, dy: -1), display: false)
+            XCTAssertEqual(panel.show(coordinator, displays: [display]), .rendered(wasTruncated: false))
+            XCTAssertEqual(panel.frameRepairs, repairs + 1)
+            XCTAssertEqual(window.frame, plan.overlayFrameAppKit.integral)
+            XCTAssertTrue(view.image === image)
         }
         XCTAssertEqual(editor.captures, 1)
         XCTAssertEqual(editor.requests, 1)

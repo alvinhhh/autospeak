@@ -159,7 +159,7 @@ import AutospeakCore
                 window.displayIfNeeded()
                 elapsed.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
                 if i == 0 && !modelTest {
-                    guard let view = window.contentView as? NSImageView, let token = c.activeDisplayedToken else {
+                    guard let view = window.contentView?.subviews.first as? NSImageView, let token = c.activeDisplayedToken else {
                         throw AutospeakError.invalidGeometry("Missing initial preview")
                     }
                     let attemptsBefore = panel.renderAttempts

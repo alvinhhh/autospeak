@@ -42,7 +42,9 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
     panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .transient, .ignoresCycle]
     panel.hidesOnDeactivate = false
     panel.isReleasedWhenClosed = false
-    panel.contentView = view
+    let canvas = NSView()
+    canvas.addSubview(view)
+    panel.contentView = canvas
     view.imageScaling = .scaleAxesIndependently
   }
 
@@ -99,11 +101,15 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
   }
 
   private func repairFrame(_ frame: CGRect, display: Bool = false) {
-    if panel.frame != frame {
-      panel.setFrame(frame, display: false)
-      if display { panel.displayIfNeeded() }
-      frameRepairs += 1
-    }
+    // AppKit rounds window bounds. Keep the fractional position and size of
+    // a zoomed editor inside that window so a stable frame needs no repair.
+    let bounds = frame.integral
+    let target = frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+    guard panel.frame != bounds || view.frame != target else { return }
+    if panel.frame != bounds { panel.setFrame(bounds, display: false) }
+    if view.frame != target { view.frame = target }
+    if display { panel.displayIfNeeded() }
+    frameRepairs += 1
   }
 
   private func failedRender() -> GhostRenderResult {
