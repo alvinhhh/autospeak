@@ -353,6 +353,21 @@ struct MenuTickSchedule {
         }
         return
       }
+      // Layout can settle after the text event. Move an already drawn suffix
+      // in place without ordering the panel out or postponing the next poll.
+      if let rendered = self.lastRender, snapshot.draft != nil,
+         snapshot.caretFrameAX != rendered.snapshot.caretFrameAX, snapshot.draft == rendered.snapshot.draft,
+         self.latest == rendered.snapshot, self.c.activeSnapshot == rendered.snapshot,
+         self.c.activeGhostText == rendered.text, self.overlay?.isPresented == true,
+         self.quickPollTask == nil, self.deferredRender == nil, !self.c.isBusy,
+         AXIsProcessTrusted(), self.capture.hasScreenRecordingPermission(),
+         self.c.moveVisibleDraftCaret(to: snapshot) {
+        self.latest = snapshot
+        self.keyboard.update(self.c, enabled: false, ghostRendered: false, isGhostTruncated: false,
+                             transitioningTo: snapshot)
+        self.renderInline()
+        return
+      }
       let firstVisit = self.latest?.focusToken != snapshot.focusToken
       let keepPreview = self.c.canKeepPreview(whenFocusing: snapshot) &&
         self.lastRender?.snapshot == self.c.activeSnapshot && self.lastRender?.text == self.c.activeGhostText
@@ -365,6 +380,7 @@ struct MenuTickSchedule {
       self.keyboard.update(self.c, enabled: false, ghostRendered: false, isGhostTruncated: false,
                            transitioningTo: snapshot)
       if !keepPreview {
+        if self.lastRender != nil { self.c.inlineReplyWillHide() }
         self.lastRenderResult = .hidden
         self.lastRender = nil
         self.overlay?.hide()

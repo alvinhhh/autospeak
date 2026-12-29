@@ -1,3 +1,4 @@
+import Combine
 import os
 import XCTest
 @testable import AutospeakCore
@@ -1512,11 +1513,12 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.requestCount, 3)
     }
 
-    private func draftSnapshot(_ text: String?, id: UUID, focused: Bool = true) -> FocusedComposerSnapshot {
+    private func draftSnapshot(_ text: String?, id: UUID, focused: Bool = true,
+                               caretX: CGFloat = 195) -> FocusedComposerSnapshot {
         .init(focusToken: id, bundleIdentifier: "com.apple.MobileSMS", appName: "Messages", windowTitle: "Friend",
               windowID: 42, windowFrameAX: CGRect(x: 0, y: 0, width: 600, height: 400),
               inputFrameAX: CGRect(x: 90, y: 340, width: 480, height: 30),
-              caretFrameAX: CGRect(x: 195, y: 345, width: 0, height: 20), axRole: "AXTextField",
+              caretFrameAX: CGRect(x: caretX, y: 345, width: 0, height: 20), axRole: "AXTextField",
               isSecureField: false, isEmpty: text == nil, hasKeyboardFocus: focused, draft: text,
               placeholderValue: "iMessage", processID: 1234)
     }
@@ -1587,6 +1589,99 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         let token = try XCTUnwrap(coordinator.activeDisplayedToken)
         await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
         XCTAssertEqual(chat.inserts, [" movie instead?"])
+    }
+
+    @MainActor func testMovingVisibleCaretOnlyChangesItsPosition() async throws {
+        let chat = ChatFixture()
+        chat.transcriptToReturn = "What should we do?"
+        chat.modelReply = "café by the river?"
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.continueWhileTyping = true
+        config.conversation.instantSuggestions = false
+        let id = UUID()
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+        let original = draftSnapshot("café", id: id)
+        let moved = draftSnapshot("café", id: id, caretX: 236)
+        await c.handleFocusUpdate(original)
+        XCTAssertFalse(c.moveVisibleDraftCaret(to: moved))
+        await c.pollCaptureIfNeeded()
+        let before = try XCTUnwrap(c.activeDisplayedToken)
+        let reads = chat.captures.count
+        for rejected in [original, draftSnapshot(nil, id: id, caretX: 236),
+                         draftSnapshot("café", id: UUID(), caretX: 236),
+                         draftSnapshot("café", id: id, focused: false, caretX: 236),
+                         draftSnapshot("cafe\u{301}", id: id, caretX: 236),
+                         draftSnapshot("café ", id: id, caretX: 236),
+                         draftSnapshot("café", id: id, caretX: 10)] {
+            XCTAssertFalse(c.moveVisibleDraftCaret(to: rejected))
+            XCTAssertEqual(c.activeSnapshot, original)
+        }
+        XCTAssertTrue(c.moveVisibleDraftCaret(to: moved))
+        XCTAssertEqual(c.activeSnapshot, moved)
+        XCTAssertEqual(c.activeDisplayedToken, before)
+        XCTAssertEqual(chat.requests.count, 1)
+        XCTAssertEqual(chat.captures.count, reads)
+        await c.handleKeyEvent(.escape)
+        XCTAssertFalse(c.moveVisibleDraftCaret(to: original))
+    }
+
+    @MainActor func testMovedCaretPublishesOnceAfterAnOtherwiseQuietPageCheck() async throws {
+        try await checkCaretMovement(returnsToStart: false)
+        try await checkCaretMovement(returnsToStart: true)
+        try await checkCaretMovement(returnsToStart: true, coalesced: true)
+        try await checkCaretMovement(returnsToStart: true, coalesced: true, fails: true)
+    }
+
+    @MainActor private func checkCaretMovement(returnsToStart: Bool, coalesced: Bool = false,
+                                              fails: Bool = false) async throws {
+        let chat = ChatFixture()
+        chat.transcriptToReturn = "What should we do?"
+        chat.modelReply = "café by the river?"
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.continueWhileTyping = true
+        config.conversation.instantSuggestions = false
+        let id = UUID()
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+        await c.handleFocusUpdate(draftSnapshot("café", id: id))
+        await c.pollCaptureIfNeeded()
+        let before = try XCTUnwrap(c.activeDisplayedToken)
+        let moved = draftSnapshot("café", id: id, caretX: 206)
+        chat.holdCapture = true
+        let start = expectation(description: "page check suspended")
+        chat.onCapture = { start.fulfill() }
+        let check = Task { await c.pollCaptureIfNeeded() }
+        await fulfillment(of: [start], timeout: 3)
+        XCTAssertTrue(c.isCheckingPage)
+        XCTAssertNil(c.activeDisplayedToken)
+        XCTAssertFalse(c.moveVisibleDraftCaret(to: moved))
+        // The menu hides the old pixels synchronously. A later movement can
+        // cancel the queued focus update before the coordinator sees it.
+        c.inlineReplyWillHide()
+        if !coalesced { await c.handleFocusUpdate(moved) }
+        let final = returnsToStart ? draftSnapshot("café", id: id) : moved
+        if returnsToStart { await c.handleFocusUpdate(final) }
+        XCTAssertNil(c.activeGhostText)
+        var publications = 0
+        let observation = c.objectWillChange.sink { publications += 1 }
+        defer { observation.cancel() }
+        chat.holdCapture = false
+        chat.onCapture = nil
+        chat.shouldFailNextCapture = fails
+        chat.captureContinuation?.resume()
+        await check.value
+        if fails {
+            XCTAssertNil(c.activeGhostText)
+            XCTAssertNil(c.activeDisplayedToken)
+            await c.handleKeyEvent(.tab(modifiers: []), expectedToken: before)
+            XCTAssertTrue(chat.inserts.isEmpty)
+            return
+        }
+        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(c.activeSnapshot, final)
+        XCTAssertEqual(c.activeDisplayedToken, before)
+        XCTAssertEqual(chat.requests.count, 1)
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(publications, 1, "The next unchanged check should stay quiet")
     }
 
     @MainActor func testEditorNormalizationRebindsTheSuffixBeforeTab() async throws {

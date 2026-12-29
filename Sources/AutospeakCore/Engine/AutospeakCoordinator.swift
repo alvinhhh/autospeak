@@ -561,6 +561,20 @@ import Foundation
     public func pause() { config.isEnabled = false }
     public func resume() { config.isEnabled = true }
 
+    /// A normally silent check must publish its completion if the app removed
+    /// the visible reply while waiting. The next focus event may be coalesced.
+    public func inlineReplyWillHide() {
+        if pageCheck == .polling, isGhostVisible, !isCapturing { isCapturing = true }
+    }
+
+    /// Reposition the current reply without replacing it or restarting the page timer.
+    public func moveVisibleDraftCaret(to snapshot: FocusedComposerSnapshot) -> Bool {
+        guard !isBusy, !isDetailsOpen, config.isEnabled, config.conversation.continueWhileTyping,
+              activeGhostText != nil, snapshot.movedDraftCaret(from: activeSnapshot) else { return false }
+        activeSnapshot = snapshot
+        return true
+    }
+
     public func canKeepPreview(whenFocusing snapshot: FocusedComposerSnapshot) -> Bool {
         snapshot.focusesPreview(activeSnapshot) && !isDetailsOpen && activeGhostText != nil
     }

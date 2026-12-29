@@ -8,6 +8,7 @@ final class OverlayGeometryTests: XCTestCase {
         let patch: CGImage
         let page: ConversationPage
         var captures = 0
+        var rechecks = 0
         var requests = 0
         var insertions = 0
 
@@ -30,7 +31,8 @@ final class OverlayGeometryTests: XCTestCase {
         }
 
         func recheckText(for snapshot: FocusedComposerSnapshot) async throws -> CapturedWindowContext {
-            .init(transcript: "", page: page)
+            rechecks += 1
+            return .init(transcript: "", page: page)
         }
 
         func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
@@ -58,6 +60,108 @@ final class OverlayGeometryTests: XCTestCase {
             try await checkChanges(app: .messages, scale: scale, initialHeight: 31, initialCaretHeight: 15,
                                    changedHeight: 53, changedCaretHeight: 15, finalLineCenterFromBottom: 15.5)
         }
+    }
+
+    @MainActor func testVisibleDraftCaretMovesPreservePanelAndTabIdentity() async throws {
+        // Reuse the offscreen fixture with generated pixels; never inspect displays or AX.
+        let application = NSApplication.shared
+        let display = DisplayDescriptor(id: 1,
+            appKitFrame: CGRect(x: 1_000_000, y: 0, width: 2_000, height: 1_100),
+            scaleFactor: 2, isPrimary: true)
+        let box = CGRect(x: display.appKitFrame.minX + 200, y: 794, width: 640, height: 56)
+        let context = try XCTUnwrap(CGContext(data: nil, width: 1_280, height: 112,
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(srgbRed: 34 / 255, green: 35 / 255, blue: 39 / 255, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+        let patch = try XCTUnwrap(context.makeImage())
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let editor = Editor(patch: patch, now: now)
+        var config = AutospeakConfig(personaStyle: .custom, debounceSeconds: 0,
+                                     minimumRequestIntervalSeconds: 0)
+        config.usesLocalModel = false
+        config.temporaryLocalReplies = false
+        config.conversation.automaticSuggestions = true
+        config.conversation.instantSuggestions = true
+        config.conversation.continueWhileTyping = true
+        config.conversation.prepareRecentReplies = false
+        let coordinator = AutospeakCoordinator(config: config, backend: editor, capturer: editor,
+                                               inserter: editor, clock: { now })
+        defer { coordinator.clearMemory() }
+        let focus = UUID()
+        func snapshot(x: CGFloat, centerFromBottom: CGFloat = 28, draft: String? = "maybe",
+                      focusToken: UUID? = nil) -> FocusedComposerSnapshot {
+            .init(focusToken: focusToken ?? focus, bundleIdentifier: "com.apple.MobileSMS",
+                appName: "Messages", windowTitle: "Caret fixture", windowID: 21,
+                windowFrameAX: CGRect(x: display.appKitFrame.minX + 100, y: 100, width: 1_200, height: 900),
+                inputFrameAX: box,
+                caretFrameAX: CGRect(x: box.minX + x, y: box.maxY - centerFromBottom - 11, width: 0, height: 22),
+                axRole: "AXTextField", isSecureField: false, isEmpty: draft == nil,
+                draft: draft, placeholderValue: "Message", processID: 42)
+        }
+        let existingWindows = Set(application.windows.map { ObjectIdentifier($0) })
+        let panel = GhostTextOverlayPanel()
+        defer { panel.hide() }
+        await coordinator.handleFocusUpdate(snapshot(x: 5, draft: nil))
+        await coordinator.pollCaptureIfNeeded()
+        XCTAssertEqual(panel.show(coordinator, displays: [display]), .rendered(wasTruncated: false))
+        let window = try XCTUnwrap(application.windows.first {
+            !existingWindows.contains(ObjectIdentifier($0)) && $0 is NSPanel
+        })
+        defer { window.close() }
+        let view = try XCTUnwrap(window.contentView?.subviews.first as? NSImageView)
+        await coordinator.handleFocusUpdate(snapshot(x: 100))
+        await coordinator.pollCaptureIfNeeded()
+        XCTAssertEqual(panel.show(coordinator, displays: [display]), .rendered(wasTruncated: false))
+        let token = try XCTUnwrap(coordinator.activeDisplayedToken)
+        XCTAssertEqual(token.text, " tomorrow")
+        let rechecks = editor.rechecks
+        let engine = PlaceholderMaskEngine()
+        for moved in [snapshot(x: 128), snapshot(x: 160, centerFromBottom: 40), snapshot(x: 100)] {
+            let image = try XCTUnwrap(view.image)
+            let attempts = panel.renderAttempts, replacements = panel.imageReplacements
+            XCTAssertFalse(coordinator.isBusy)
+            XCTAssertTrue(coordinator.moveVisibleDraftCaret(to: moved))
+            XCTAssertFalse(coordinator.isBusy)
+            XCTAssertEqual(coordinator.activeSnapshot, moved)
+            XCTAssertEqual(coordinator.activeGhostText, " tomorrow")
+            XCTAssertEqual(coordinator.activeDisplayedToken, token)
+            XCTAssertEqual(coordinator.currentDisplayedTokens, [token])
+            XCTAssertEqual(coordinator.keyAction(for: .tab(modifiers: [])),
+                           .consumeAndAcceptSuggestion(index: 0, text: " tomorrow"))
+            XCTAssertTrue(coordinator.latestComposerPatch === patch)
+            XCTAssertTrue(panel.isPresented)
+            XCTAssertTrue(window.contentView?.subviews.first === view)
+            XCTAssertTrue(view.image === image)
+            XCTAssertEqual(panel.show(coordinator, displays: [display]), .rendered(wasTruncated: false))
+            XCTAssertTrue(panel.isPresented)
+            XCTAssertTrue(window.contentView?.subviews.first === view)
+            XCTAssertFalse(view.image === image)
+            XCTAssertEqual(panel.renderAttempts, attempts + 1)
+            XCTAssertEqual(panel.imageReplacements, replacements + 1)
+            let plan = try engine.buildRenderPlan(snapshot: moved, app: .messages,
+                profile: overlayProfile(for: .messages), displays: [display], composerPatchImage: patch)
+            let expected = try engine.renderOverlayImageDetailed(plan: plan, ghostText: " tomorrow",
+                                                                 composerPatchImage: patch)
+            let bitmap = try XCTUnwrap(view.image?.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            XCTAssertEqual(window.frame, plan.overlayFrameAppKit.integral)
+            XCTAssertTrue(CFEqual(try XCTUnwrap(bitmap.dataProvider?.data),
+                                  try XCTUnwrap(expected.image.dataProvider?.data)))
+            let rendered = try XCTUnwrap(view.image)
+            for rejected in [moved, snapshot(x: 180, draft: "mayb"), snapshot(x: 180, focusToken: UUID())] {
+                XCTAssertFalse(coordinator.moveVisibleDraftCaret(to: rejected))
+                XCTAssertEqual(coordinator.activeSnapshot, moved)
+                XCTAssertEqual(coordinator.activeDisplayedToken, token)
+                XCTAssertEqual(panel.show(coordinator, displays: [display]), .rendered(wasTruncated: false))
+                XCTAssertTrue(view.image === rendered)
+                XCTAssertEqual(panel.renderAttempts, attempts + 1)
+                XCTAssertEqual(panel.imageReplacements, replacements + 1)
+            }
+        }
+        XCTAssertEqual(editor.captures, 1)
+        XCTAssertEqual(editor.rechecks, rechecks)
+        XCTAssertEqual(editor.requests, 1)
+        XCTAssertEqual(editor.insertions, 0)
     }
 
     @MainActor func testPreviewLimitAndDisplayChangesRefreshPixelsAndTokens() async throws {

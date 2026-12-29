@@ -220,6 +220,19 @@ public struct FocusedComposerSnapshot: Equatable, Sendable {
         return self == other
     }
 
+    /// Only an end caret that moved within the exact same verified draft can
+    /// reposition an existing reply. Never treat a lost caret as a move.
+    func movedDraftCaret(from previous: Self?) -> Bool {
+        guard var previous, !isEmpty, hasKeyboardFocus, draft?.isEmpty == false,
+              !isSecureField, !isPrivateWindow,
+              let caretFrameAX, let before = previous.caretFrameAX,
+              before != caretFrameAX, caretFrameAX.height > 0,
+              inputFrameAX.insetBy(dx: -1, dy: -2).contains(CGPoint(x: caretFrameAX.maxX, y: caretFrameAX.midY))
+        else { return false }
+        previous.caretFrameAX = caretFrameAX
+        return self == previous
+    }
+
     /// Only gaining focus in the same empty, already previewed editor can
     /// keep the preview on screen. Losing focus is never equivalent.
     func focusesPreview(_ other: Self?) -> Bool {
