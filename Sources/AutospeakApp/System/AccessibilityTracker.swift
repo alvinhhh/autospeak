@@ -58,6 +58,9 @@ import Carbon
   private var activeFocusToken: UUID? { previous?.focusToken }
   private var timer: Timer?
   private lazy var refreshSchedule = RefreshSchedule { [weak self] in self?.updateFocus() }
+  private lazy var desktopWatch = DesktopWatch(
+    displays: { [weak self] in self?.currentDisplayDescriptors() ?? [] },
+    changed: { [weak self] in self?.desktopChanged() })
   private var observer: AXObserver?
   private var observedElement: AXUIElement?
   private var observedWindow: AXUIElement?
@@ -88,9 +91,30 @@ import Carbon
 
   func start() {
     stop()
+    desktopWatch.start()
     for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification] {
       NSWorkspace.shared.notificationCenter.addObserver(
         self, selector: #selector(workspaceChanged(_:)), name: name, object: nil)
+    }
+    scheduleRefresh()
+  }
+
+  // The same AX bounds can map to different pixels after a display change.
+  // On a Space switch a panel can even outlive the window it was drawn over.
+  private func desktopChanged() {
+    timer?.invalidate()
+    timer = nil
+    refreshSchedule.cancel()
+    detach()
+    let prior = active
+    clearCachedFocus()
+    if let prior {
+      if prior.snapshot.isEmpty, prior.snapshot.hasKeyboardFocus, !IsSecureEventInputEnabled() {
+        retryInterruptedEditor(prior.editor)
+      }
+      // Revoke the panel and keyboard synchronously, even during verification.
+      // Only the same editor with a newly verified page can recover the reply.
+      onSnapshotChange?(nil)
     }
     scheduleRefresh()
   }
@@ -162,6 +186,7 @@ import Carbon
   }
 
   func stop() {
+    desktopWatch.stop()
     NSWorkspace.shared.notificationCenter.removeObserver(self)
     timer?.invalidate()
     timer = nil
@@ -883,6 +908,53 @@ import Carbon
     RuntimeDiagnostics.record("Focus", empty ? "Verified empty composer" : (draft == nil ? "Composer contains a draft or has unknown length" : "Verified draft and end caret"))
     return Reading(snapshot: snapshot, editor: editor, focused: focused,
                    anchor: ConversationAnchor(path: docResult.path, app: chatApp, settings: config.conversation))
+  }
+
+  @MainActor final class DesktopWatch: NSObject {
+    private let system: NotificationCenter
+    private let workspace: NotificationCenter
+    private let displays: () -> [DisplayDescriptor]
+    private let changed: () -> Void
+    private var layout: [DisplayDescriptor]?
+
+    init(system: NotificationCenter = .default,
+         workspace: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         displays: @escaping () -> [DisplayDescriptor], changed: @escaping () -> Void) {
+      self.system = system
+      self.workspace = workspace
+      self.displays = displays
+      self.changed = changed
+    }
+
+    func start() {
+      guard layout == nil else { return }
+      layout = displays()
+      system.addObserver(self, selector: #selector(screenChanged(_:)),
+                         name: NSApplication.didChangeScreenParametersNotification, object: nil)
+      workspace.addObserver(self, selector: #selector(spaceChanged(_:)),
+                            name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+    }
+
+    func stop() {
+      guard layout != nil else { return }
+      layout = nil
+      system.removeObserver(self)
+      workspace.removeObserver(self)
+    }
+
+    @objc private func screenChanged(_ notification: Notification) {
+      guard let layout else { return }
+      let current = displays()
+      guard current != layout else { return }
+      self.layout = current
+      changed()
+    }
+
+    @objc private func spaceChanged(_ notification: Notification) {
+      guard layout != nil else { return }
+      layout = displays()
+      changed()
+    }
   }
 
   // An edit often produces simultaneous selection, value and layout notifications.

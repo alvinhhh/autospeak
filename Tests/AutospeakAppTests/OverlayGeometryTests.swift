@@ -60,7 +60,7 @@ final class OverlayGeometryTests: XCTestCase {
         }
     }
 
-    @MainActor func testCharacterLimitChangesReplaceCachedBitmapAndTruncationState() async throws {
+    @MainActor func testPreviewLimitAndDisplayChangesRefreshPixelsAndTokens() async throws {
         for app in [SupportedChatApp.discord, .messages] {
             // Fictional coordinates and generated pixels only; never inspect displays or AX.
             let application = NSApplication.shared
@@ -88,7 +88,8 @@ final class OverlayGeometryTests: XCTestCase {
             let box = CGRect(x: display.appKitFrame.minX + 200, y: 794, width: 640, height: 56)
             let snapshot = FocusedComposerSnapshot(focusToken: UUID(),
                 bundleIdentifier: app == .discord ? "com.hnc.Discord" : "com.apple.MobileSMS",
-                appName: app.displayName, windowTitle: "Limit fixture", windowID: 21,
+                appName: app.displayName, windowTitle: "Limit fixture",
+                browserURL: app == .discord ? "https://discord.com/channels/@me/123" : nil, windowID: 21,
                 windowFrameAX: CGRect(x: display.appKitFrame.minX + 100, y: 100, width: 1_200, height: 900),
                 inputFrameAX: box,
                 caretFrameAX: CGRect(x: box.minX + 5, y: box.midY - 11, width: 0, height: 22),
@@ -138,7 +139,50 @@ final class OverlayGeometryTests: XCTestCase {
                 previousImage = image
             }
             XCTAssertEqual(editor.insertions, 0)
+            try await checkDisplayChange(coordinator, editor: editor, panel: panel, window: XCTUnwrap(window),
+                                         display: display, snapshot: snapshot)
         }
+    }
+
+    @MainActor private func checkDisplayChange(_ coordinator: AutospeakCoordinator, editor: Editor,
+                                               panel: GhostTextOverlayPanel, window: NSWindow,
+                                               display: DisplayDescriptor, snapshot: FocusedComposerSnapshot) async throws {
+        let old = try XCTUnwrap(coordinator.activeDisplayedToken)
+        let original = window.frame
+        let captures = editor.captures, requests = editor.requests
+        let screen = NotificationCenter()
+        var layout = display
+        let watch = AccessibilityTracker.DesktopWatch(system: screen, workspace: NotificationCenter(),
+            displays: { [layout] }, changed: {
+                panel.hide()
+                coordinator.interruptVisibleEditor()
+            })
+        watch.start()
+        defer { watch.stop() }
+        var frame = display.appKitFrame
+        frame.size.height += 100
+        layout = DisplayDescriptor(id: display.id, appKitFrame: frame, scaleFactor: 1, isPrimary: true)
+        screen.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        XCTAssertFalse(panel.isPresented)
+        XCTAssertNil(coordinator.activeDisplayedToken)
+        XCTAssertNil(coordinator.latestComposerPatch)
+
+        await coordinator.handleFocusUpdate(snapshot)
+        XCTAssertNil(coordinator.activeDisplayedToken)
+        await coordinator.pollCaptureIfNeeded()
+        XCTAssertEqual(editor.captures, captures + 1)
+        XCTAssertEqual(editor.requests, requests)
+        let current = try XCTUnwrap(coordinator.activeDisplayedToken)
+        XCTAssertNotEqual(old, current)
+        XCTAssertEqual(current.text, old.text)
+        XCTAssertEqual(panel.show(coordinator, displays: [layout]), .rendered(wasTruncated: false))
+        XCTAssertEqual(window.frame, original.offsetBy(dx: 0, dy: 100))
+        let view = try XCTUnwrap(window.contentView?.subviews.first as? NSImageView)
+        let bitmap = try XCTUnwrap(view.image?.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        XCTAssertEqual(bitmap.width, Int(snapshot.inputFrameAX.width))
+        await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: old)
+        XCTAssertEqual(editor.insertions, 0)
+        XCTAssertEqual(coordinator.activeDisplayedToken, current)
     }
 
     @MainActor private func checkChanges(app: SupportedChatApp, scale: CGFloat,

@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 import AutospeakCore
 @testable import AutospeakApp
@@ -39,6 +40,50 @@ final class AccessibilityTrackerTests: XCTestCase {
             let action = entries[index].action
             action()
         }
+    }
+
+    @MainActor func testDesktopWatchInvalidatesChangedPixelsAndEverySpaceSwitchWhileTracking() {
+        let system = NotificationCenter(), workspace = NotificationCenter()
+        func display(_ scale: CGFloat, height: CGFloat = 900) -> DisplayDescriptor {
+            .init(id: 3, appKitFrame: CGRect(x: 0, y: 0, width: 1400, height: height),
+                  scaleFactor: scale, isPrimary: true)
+        }
+        var layout = [display(1)]
+        var changes = [[DisplayDescriptor]]()
+        let watch = AccessibilityTracker.DesktopWatch(system: system, workspace: workspace,
+                                                       displays: { layout }, changed: { changes.append(layout) })
+        func screensChanged() {
+            system.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        }
+        func spaceChanged() {
+            workspace.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        }
+        watch.start()
+        watch.start()
+        screensChanged()
+        XCTAssertTrue(changes.isEmpty)
+        layout = [display(2)]
+        screensChanged()
+        screensChanged()
+        XCTAssertEqual(changes, [layout])
+        layout = [display(2, height: 1100)]
+        screensChanged()
+        XCTAssertEqual(changes.last, layout)
+        XCTAssertEqual(changes.count, 2)
+        spaceChanged()
+        spaceChanged()
+        XCTAssertEqual(changes.count, 4)
+        watch.stop()
+        layout = [display(1)]
+        screensChanged()
+        spaceChanged()
+        XCTAssertEqual(changes.count, 4)
+        watch.start()
+        screensChanged()
+        XCTAssertEqual(changes.count, 4)
+        spaceChanged()
+        XCTAssertEqual(changes.count, 5)
+        watch.stop()
     }
 
     @MainActor private func transcriptReads(hints: [Int], through end: Int, legacy: Bool = false) -> [Duration] {
