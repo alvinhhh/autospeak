@@ -43,7 +43,9 @@ Open **Settings → Suggestions**.
 
 Choose **Settings → Models → Inline replies** to switch between the local model and the configured tool.
 
-**On this Mac** uses [LiquidAI LFM2.5 1.2B Instruct](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF) (731 MB). The first reply can take several seconds while the model loads. It unloads after 90 seconds of inactivity. Autospeak won’t forward a failed local request to a cloud service.
+**On this Mac** uses [LiquidAI LFM2.5 1.2B Instruct](https://huggingface.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF) (731 MB). The first reply can take several seconds while the model loads. It normally unloads after 90 seconds of inactivity. Autospeak won’t forward a failed local request to a cloud service.
+
+In builds after v0.7.1, when macOS reports low memory, Autospeak finishes pending replies, unloads the model sooner and pauses new previews and background preparation. You can still request a reply.
 
 Under **Local context**, **Recent messages** includes up to six earlier messages alongside the latest incoming one. **Selected history** uses more of the [history window](privacy.md#message-history) and can take over a minute for long chats.
 

@@ -816,6 +816,27 @@ final class PreparedRepliesTests: XCTestCase {
         XCTAssertEqual(chat.requests.count, 1)
     }
 
+    @MainActor func testMemoryPressureSuspendsSetupAndForegroundPrewarmingUntilRelief() async {
+        let chat = ReturnChat(), c = chat.coordinator(local: true)
+        c.allowsLocalPreparation = { true }
+        defer { c.clearMemory() }
+        let config = c.config
+        XCTAssertTrue(c.shouldLoadLocalModelAfterSetup)
+        await c.handleFocusUpdate(composerFixture())
+        XCTAssertTrue(c.shouldPrewarmLocalModel)
+
+        c.setMemoryPressure(true)
+        c.setMemoryPressure(true)
+        XCTAssertFalse(c.shouldLoadLocalModelAfterSetup)
+        XCTAssertFalse(c.shouldPrewarmLocalModel)
+        c.setMemoryPressure(false)
+        XCTAssertTrue(c.shouldLoadLocalModelAfterSetup)
+        XCTAssertTrue(c.shouldPrewarmLocalModel)
+        XCTAssertEqual(c.config, config)
+        XCTAssertEqual(chat.captures, 0)
+        XCTAssertTrue(chat.requests.isEmpty)
+    }
+
     @MainActor func testReleaseDuringModelCallFinishesSilentlyAndRebindsTabOnlyAfterCheckingPage() async throws {
         for local in [true, false] {
             let chat = ReturnChat(), c = chat.coordinator(local: local)
@@ -1168,6 +1189,178 @@ final class PreparedRepliesTests: XCTestCase {
         c.leaveForAnotherApp()
         await c.handleFocusUpdate(composerFixture())
         await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "choice 2")
+    }
+
+    @MainActor func testElevatedMemoryPressureKeepsDisplayedReplyUsableAndDropsInactiveResults() async throws {
+        let chat = ReturnChat(), c = chat.coordinator()
+        c.allowsLocalPreparation = { true }
+        defer { c.clearMemory() }
+        let a = composerFixture(), b = composerFixture(title: "Another conversation")
+        await c.handleFocusUpdate(a)
+        await c.pollCaptureIfNeeded()
+        await c.handleFocusUpdate(b)
+        await c.pollCaptureIfNeeded()
+        let token = try XCTUnwrap(c.activeDisplayedToken)
+        let bundle = c.currentBundle, epoch = c.memoryClearEpoch
+
+        c.setMemoryPressure(true)
+        XCTAssertEqual(c.activeGhostText, "choice 2")
+        XCTAssertEqual(c.activeDisplayedToken, token)
+        XCTAssertEqual(c.currentBundle, bundle)
+        XCTAssertEqual(c.activeSnapshot, b)
+        XCTAssertTrue(c.latestComposerPatch === chat.patch)
+        XCTAssertEqual(c.memoryClearEpoch, epoch)
+        let accepted = await c.acceptDisplayedSuggestion(token)
+        XCTAssertTrue(accepted)
+        XCTAssertEqual(chat.inserted, ["choice 2"])
+
+        await c.handleFocusUpdate(a)
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(c.activeGhostText, "choice 3")
+        XCTAssertEqual(chat.requests.count, 3)
+    }
+
+    @MainActor func testElevatedMemoryPressurePreservesForegroundRequestsAndManualRefresh() async throws {
+        for local in [false, true] {
+            let chat = ReturnChat(), c = chat.coordinator(local: local)
+            c.allowsLocalPreparation = { true }
+            defer { c.clearMemory(); chat.release() }
+            let request = try await chat.startSlowRequest(c)
+            let epoch = c.memoryClearEpoch
+            c.setMemoryPressure(true)
+            XCTAssertTrue(c.isGenerating)
+            XCTAssertEqual(c.memoryClearEpoch, epoch)
+            chat.release()
+            await request.value
+            XCTAssertEqual(chat.cancelled, 0)
+            XCTAssertEqual(c.activeGhostText, "choice 1")
+            XCTAssertNil(c.lastErrorMessage)
+
+            await c.handleKeyEvent(.keyR(modifiers: .option))
+            XCTAssertEqual(chat.requests.count, 2)
+            XCTAssertEqual(chat.requests.map(\.isLocalPreview), [false, false])
+            XCTAssertEqual(c.activeGhostText, "choice 2")
+            XCTAssertEqual(chat.cancelled, 0)
+        }
+    }
+
+    @MainActor func testMemoryPressurePreservesAnsweredTurnSuppressionThroughRelief() async throws {
+        for pressureBeforeAnswer in [false, true] {
+            let chat = ReturnChat(), c = chat.coordinator()
+            c.allowsLocalPreparation = { true }
+            defer { c.clearMemory() }
+            let original = try XCTUnwrap(chat.page)
+            await c.handleFocusUpdate(composerFixture())
+            await c.pollCaptureIfNeeded()
+            if pressureBeforeAnswer { c.setMemoryPressure(true) }
+            chat.page = .init(messages: original.messages + [.init("already replied", author: .me, id: "mine")])
+            await c.pollCaptureIfNeeded(incomingHint: true)
+            if !pressureBeforeAnswer { c.setMemoryPressure(true) }
+            chat.page = original
+            await c.pollCaptureIfNeeded(incomingHint: true)
+            XCTAssertNil(c.activeGhostText)
+            XCTAssertEqual(chat.requests.count, 1)
+
+            for elevated in [true, false] {
+                c.setMemoryPressure(elevated)
+                c.leaveForAnotherApp()
+                await c.handleFocusUpdate(composerFixture())
+                await c.pollCaptureIfNeeded()
+                XCTAssertNil(c.activeGhostText)
+                XCTAssertEqual(chat.requests.count, 1)
+            }
+            chat.page = .init(messages: [.init("Which film should we watch?", author: .other, id: "two")])
+            await c.pollCaptureIfNeeded(incomingHint: true)
+            XCTAssertEqual(c.activeGhostText, "choice 2")
+        }
+    }
+
+    @MainActor func testMemoryPressureBlocksDeparturePreparationAndAllowsItAgainAfterRelief() async throws {
+        for pressureBeforeDeparture in [false, true] {
+            let now = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 0))
+            let chat = ReturnChat(), c = chat.coordinator(local: true, clock: { now.withLock { $0 } })
+            c.allowsLocalPreparation = { true }
+            c.config.conversation.localEmptyDelay = 0.5
+            defer { c.clearMemory() }
+            await c.handleFocusUpdate(composerFixture())
+            await c.pollCaptureIfNeeded()
+            XCTAssertTrue(c.awaitingDebounce)
+            now.withLock { $0.addTimeInterval(0.6) }
+            let blocked = XCTestExpectation(description: "Pressure prevents optional local preparation")
+            blocked.isInverted = true
+            chat.didBeginRequest = { blocked.fulfill() }
+            if pressureBeforeDeparture { c.setMemoryPressure(true) }
+            c.leaveForAnotherApp()
+            if !pressureBeforeDeparture { c.setMemoryPressure(true) }
+            let reads = chat.captures + chat.rechecks
+            let quiet = await XCTWaiter.fulfillment(of: [blocked], timeout: 0.1)
+            XCTAssertEqual(quiet, .completed)
+            XCTAssertTrue(chat.requests.isEmpty)
+            XCTAssertEqual(c.localModelRequestCount, 0)
+            XCTAssertEqual(chat.captures + chat.rechecks, reads)
+
+            chat.didBeginRequest = nil
+            c.setMemoryPressure(false)
+            XCTAssertTrue(c.config.conversation.prepareRecentReplies)
+            await c.handleFocusUpdate(composerFixture())
+            await c.pollCaptureIfNeeded()
+            XCTAssertTrue(c.awaitingDebounce)
+            now.withLock { $0.addTimeInterval(0.6) }
+            c.leaveForAnotherApp()
+            let prepared = await waitFor("Local preparation resumes after pressure relief") { chat.requests.count == 1 }
+            guard prepared else { return }
+            XCTAssertNil(c.activeSnapshot)
+            XCTAssertNil(c.currentBundle)
+            XCTAssertEqual(c.localModelRequestCount, 1)
+            await c.handleFocusUpdate(composerFixture())
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, "choice 1")
+            XCTAssertEqual(c.preparedReplyCount, 1)
+            XCTAssertEqual(chat.requests.count, 1)
+        }
+    }
+
+    @MainActor func testMemoryPressureBlocksOptionalPreviewButPreservesItOnceDisplayed() async throws {
+        let chat = ReturnChat(), local = ReturnChat()
+        local.replyPrefix = "preview"
+        let c = chat.coordinator(localPreview: local)
+        c.config.temporaryLocalReplies = true
+        c.allowsLocalPreparation = { true }
+        defer { c.clearMemory(); chat.release(); local.release() }
+        c.setMemoryPressure(true)
+        let blocked = XCTestExpectation(description: "Pressure prevents optional preview generation")
+        blocked.isInverted = true
+        local.didBeginRequest = { blocked.fulfill() }
+        let first = try await chat.startSlowRequest(c)
+        let quiet = await XCTWaiter.fulfillment(of: [blocked], timeout: 0.1)
+        XCTAssertEqual(quiet, .completed)
+        XCTAssertTrue(local.requests.isEmpty)
+        XCTAssertFalse(c.showingTemporaryReply)
+        chat.release()
+        await first.value
+        XCTAssertEqual(c.activeGhostText, "choice 1")
+
+        local.didBeginRequest = nil
+        c.setMemoryPressure(false)
+        chat.page = .init(messages: [.init("Which restaurant should we try?", author: .other, id: "two")])
+        let next = try await chat.startSlowRequest(c)
+        let previewed = await waitFor("Optional preview resumes after pressure relief") { c.showingTemporaryReply }
+        if previewed {
+            let token = try XCTUnwrap(c.activeDisplayedToken)
+            XCTAssertEqual(c.activeGhostText, "preview 1")
+            c.setMemoryPressure(true)
+            XCTAssertTrue(c.showingTemporaryReply)
+            XCTAssertEqual(c.activeGhostText, "preview 1")
+            XCTAssertEqual(c.activeDisplayedToken, token)
+            XCTAssertTrue(c.isGenerating)
+        }
+        chat.release()
+        await next.value
+        XCTAssertEqual(chat.requests.count, 2)
+        XCTAssertEqual(local.requests.count, 1)
+        XCTAssertEqual(local.requests.first?.isLocalPreview, true)
+        XCTAssertEqual(chat.cancelled, 0)
         XCTAssertEqual(c.activeGhostText, "choice 2")
     }
 

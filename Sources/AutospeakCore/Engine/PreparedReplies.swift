@@ -168,6 +168,8 @@ import Foundation
             self?.pending?.started = true
             let result: SuggestionBundle
             do {
+                // The foreground can join or leave after submission. trim()
+                // cancels the task based on who needs the reply at that time.
                 result = try await provider.generateSuggestions(for: request)
             } catch {
                 // A rejoined job has a foreground caller to handle its error.

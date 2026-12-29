@@ -14,6 +14,9 @@ if [[ " $* " == *" --rejoin "* ]]; then
     *) printf 'Usage: %s --switching --rejoin [--local] [--check]\n' "$0" >&2; exit 2 ;;
   esac
 fi
+if [[ " $* " == *" --pressure "* && "$*" != "--local --pressure" && "$*" != "--local --pressure --check" ]]; then
+  printf 'Usage: %s --local --pressure [--check]\n' "$0" >&2; exit 2
+fi
 if [[ " $* " == *" --quality "* ]]; then
   case "$*" in
     "--local --quality"|"--local --quality --check") ;;
@@ -76,6 +79,12 @@ if [[ "${1:-}" == "--switching" ]]; then
   "$scratch/Switching" "$bundle" "$@"
   exit 0
 fi
+if [[ "$*" == "--local --pressure" || "$*" == "--local --pressure --check" ]]; then
+  codesign --verify --deep --strict "$bundle"
+  build_worker_test Pressure
+  "$scratch/Pressure" "$bundle"
+  exit 0
+fi
 if [[ "$*" == "--local" || "$*" == "--local --check" || "$*" == "--local --growth" || "$*" == "--local --growth --check" ||
       "$*" == "--local --quality" || "$*" == "--local --quality --check" ]]; then
   codesign --verify --deep --strict "$bundle"
@@ -135,5 +144,7 @@ if [[ "$full" == true ]]; then
   "$scratch/Switching" "$bundle" --changing --local --check
   "$scratch/Switching" "$bundle" --rejoin --local --check
   "$scratch/Local" "$bundle" --local --growth --check
+  build_worker_test Pressure
+  "$scratch/Pressure" "$bundle"
   "$scratch/Local" "$bundle" --local --quality --check
 fi

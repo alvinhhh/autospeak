@@ -396,6 +396,8 @@ public enum SuggestionRequestMode: String, Codable, Sendable {
 }
 
 public struct SuggestionRequest: Equatable, Sendable {
+    // Scheduling hint for the on-device queue only. Never sent to a provider.
+    var isLocalPreview = false
     public let generationID: UInt64
     public let app: SupportedChatApp
     public let windowTitle: String

@@ -242,7 +242,7 @@ import Foundation
                   now >= retryLocalAt {
             let deadline = detector.nextProviderStart(config)
             if deadline > now, deadline.timeIntervalSince(now) <= min(120, config.minimumRequestIntervalSeconds),
-               allowsLocalPreparation() {
+               canStartOptionalLocalWork {
                 timing.minimumRequestIntervalSeconds = 0
                 return (timing, deadline)
             }
@@ -272,6 +272,8 @@ import Foundation
         !ProcessInfo.processInfo.isLowPowerModeEnabled &&
         ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
     }
+    private var underMemoryPressure = false
+    private var canStartOptionalLocalWork: Bool { !underMemoryPressure && allowsLocalPreparation() }
     // Keep the opaque chat and base revision separate so a changed turn
     // evicts all its old draft variants without affecting other chats.
     private struct CacheKey: Hashable {
@@ -307,7 +309,7 @@ import Foundation
 
     private func rememberAlternatives(_ choices: [ReplySuggestion], for snapshot: FocusedComposerSnapshot,
                                       fingerprint: String) {
-        guard !choices.isEmpty, config.temporaryLocalReplies, !config.refreshesOnDevice,
+        guard !underMemoryPressure, !choices.isEmpty, config.temporaryLocalReplies, !config.refreshesOnDevice,
               !isDetailsOpen, let page = history.checkedPage, let end = history.validThrough,
               !waitingForIncoming(snapshot) else { localAlternatives = nil; return }
         let remaining = end.timeIntervalSince(wallClock())
@@ -468,6 +470,11 @@ import Foundation
         prepared.clear()
     }
 
+    public func setMemoryPressure(_ elevated: Bool) {
+        underMemoryPressure = elevated
+        if elevated { releaseUnusedMemory() }
+    }
+
     /// Release optional caches under memory pressure. Do not invalidate a
     /// visible reply, an active draft, the current history or a foreground job.
     public func releaseUnusedMemory() {
@@ -503,7 +510,7 @@ import Foundation
               let snapshot = activeSnapshot, let app = activeApp, let entry = ticket(for: snapshot),
               !inlineFailures.blocks(.init(chat: entry.chat, input: history.textFingerprint, onDevice: true), at: clock()),
               !prepared.mayRestore(chat: entry.chat), currentBundle == nil, dismissedFingerprint == nil,
-              nextDeadline < entry.expires, allowsLocalPreparation() else { return }
+              nextDeadline < entry.expires, canStartOptionalLocalWork else { return }
         let delay = nextRequestDelay
         guard delay <= config.conversation.localEmptyDelay else { return }
         let request = SuggestionRequest(
@@ -514,7 +521,7 @@ import Foundation
         )
         let attempt = AutomaticReplyFailures.Key(chat: entry.chat, input: entry.revision, onDevice: true)
         _ = prepared.start(entry, provider: localBackend, request: request, localDelay: .seconds(delay),
-                           permitsBackgroundStart: { [weak self] in self?.allowsLocalPreparation() == true },
+                           permitsBackgroundStart: { [weak self] in self?.canStartOptionalLocalWork == true },
                            onAwayFailure: { [weak self] in self?.recordAwayFailure($0, for: attempt) }) { [weak self] in
             self?.localModelRequestCount += 1
         }
@@ -553,7 +560,7 @@ import Foundation
                                         draftFocus: draftFocus)
         cachedBundleOrder.removeAll { $0 == cacheKey }
         cachedBundleOrder.append(cacheKey)
-        while cachedBundleOrder.count > Self.maxCachedBundles {
+        while cachedBundleOrder.count > (underMemoryPressure ? 1 : Self.maxCachedBundles) {
             let evicted = cachedBundleOrder.removeFirst()
             cachedBundles.removeValue(forKey: evicted)
         }
@@ -604,7 +611,7 @@ import Foundation
     /// is read, and cloud tools and temporary previews stay idle.
     public var shouldLoadLocalModelAfterSetup: Bool {
         config.isEnabled && config.usesLocalModel && config.conversation.automaticSuggestions &&
-        localBackend != nil && !config.enabledApps.isEmpty && allowsLocalPreparation()
+        localBackend != nil && !config.enabledApps.isEmpty && canStartOptionalLocalWork
     }
 
     /// Overlap startup with the first read when the selected style needs
@@ -614,7 +621,7 @@ import Foundation
               let snapshot = activeSnapshot, snapshot.canSuggestInline, currentBundle == nil,
               !config.conversation.instantSuggestions || config.personaStyle == .custom || awaitingDebounce,
               !waitingForIncoming(snapshot), clock() >= retryLocalAt,
-              allowsLocalPreparation() else { return false }
+              canStartOptionalLocalWork else { return false }
         return !prepared.mayRestore(chat: conversationID(for: snapshot))
     }
 
@@ -1671,7 +1678,7 @@ import Foundation
     private func startLocalPreview(_ request: SuggestionRequest, snapshot: FocusedComposerSnapshot,
                                    fingerprint hash: String, refresh: LocalReply.Refresh?) {
         guard let localBackend, !isDetailsOpen, snapshot.canSuggestInline, !waitingForIncoming(snapshot),
-              clock() >= retryLocalAt, allowsLocalPreparation() else { return }
+              clock() >= retryLocalAt, canStartOptionalLocalWork else { return }
         stopLocalPreview()
         let generation = currentGenerationID
         previewTask = Task { @MainActor [weak self] in
@@ -1683,11 +1690,16 @@ import Foundation
                     self.resumePolling()
                 }
             }
+            guard !self.underMemoryPressure else { return }
             self.localModelRequestCount += 1
             let result: SuggestionBundle
             do {
-                let generated = try await localBackend.generateSuggestions(for: request)
+                var preview = request
+                preview.isLocalPreview = true
+                let generated = try await localBackend.generateSuggestions(for: preview)
                 result = refresh?.order(generated, fingerprint: hash) ?? generated
+            } catch is CancellationError {
+                return
             } catch {
                 if !Task.isCancelled && self.currentGenerationID == generation {
                     self.retryLocalAt = self.clock().addingTimeInterval(5)

@@ -402,6 +402,186 @@ import XCTest
         XCTAssertFalse(launchGate.timedOut)
     }
 
+    func testPressureDrainsAdmittedRequestsBeforeReleasingWorker() async throws {
+        let launchGate = WorkerGate()
+        defer { launchGate.open() }
+        let enqueued = OSAllocatedUnfairLock(initialState: 0)
+        let launches = OSAllocatedUnfairLock(initialState: 0)
+        var config = AutospeakConfig()
+        config.usesLocalModel = true
+        let backend = LocalSuggestionBackend(config: config, onEnqueue: { enqueued.withLock { $0 += 1 } }) {
+            let firstLaunch = launches.withLock { count in count += 1; return count == 1 }
+            if firstLaunch, !launchGate.wait() { throw LocalModelFailure.timeout }
+            let script = #"""
+                while read -r id line; do
+                    if [ "$id" = 1 ]; then reply="$1"; else reply="queued reply"; fi
+                    printf '%s\t["%s"]\n' "$id" "$reply"
+                done
+                """#
+            return try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", script, "fixture", firstLaunch ? "first reply" : "fresh reply"],
+                timeout: .seconds(20))
+        }
+        let first = Task { try await backend.generateSuggestions(for: request) }
+        defer { first.cancel(); backend.unload() }
+        try await waitFor { launchGate.entered }
+        let next = Task { try await backend.generateSuggestions(for: request) }
+        defer { next.cancel() }
+        try await waitFor { enqueued.withLock { $0 } == 2 }
+
+        // Both requests already own a place on the worker queue. Avoid
+        // reloading the entire model between them just to free it again.
+        backend.setMemoryPressure(true)
+        XCTAssertEqual(launches.withLock { $0 }, 1)
+        launchGate.open()
+        let initial = try await first.value
+        XCTAssertEqual(initial.suggestions.map(\.text), ["first reply"])
+        let queued = try await next.value
+        XCTAssertEqual(queued.suggestions.map(\.text), ["queued reply"])
+        XCTAssertEqual(launches.withLock { $0 }, 1)
+        let fresh = try await backend.generateSuggestions(for: request)
+        XCTAssertEqual(fresh.suggestions.map(\.text), ["fresh reply"])
+        XCTAssertEqual(launches.withLock { $0 }, 2)
+        XCTAssertFalse(launchGate.timedOut)
+    }
+
+    func testMemoryPressureSuppressesQueuedAndNewPrewarms() async throws {
+        let launchGate = WorkerGate()
+        defer { launchGate.open() }
+        let launches = OSAllocatedUnfairLock(initialState: 0)
+        var config = AutospeakConfig()
+        config.usesLocalModel = true
+        let backend = LocalSuggestionBackend(config: config) {
+            let first = launches.withLock { count in count += 1; return count == 1 }
+            if first, !launchGate.wait() { throw LocalModelFailure.timeout }
+            throw LocalModelFailure.unavailable
+        }
+        defer { backend.unload() }
+        backend.prewarm()
+        try await waitFor { launchGate.entered }
+        backend.prewarm()
+        backend.setMemoryPressure(true)
+        backend.prewarm()
+        launchGate.open()
+
+        // Only the already-started launch and the foreground request can run.
+        // Failing both keeps a reused worker from hiding a speculative start.
+        do {
+            _ = try await backend.generateSuggestions(for: request)
+            XCTFail("Accepted a request without a worker")
+        } catch LocalModelFailure.unavailable {}
+        XCTAssertEqual(launches.withLock { $0 }, 2)
+        XCTAssertFalse(launchGate.timedOut)
+    }
+
+    func testPressureRejectsOptionalWorkEvenIfItPassedTheInitialCheck() async throws {
+        let gate = WorkerGate()
+        let launches = OSAllocatedUnfairLock(initialState: 0)
+        let enqueued = OSAllocatedUnfairLock(initialState: 0)
+        var config = AutospeakConfig()
+        config.usesLocalModel = true
+        let backend = LocalSuggestionBackend(config: config, onEnqueue: { enqueued.withLock { $0 += 1 } }) {
+            let first = launches.withLock { count in count += 1; return count == 1 }
+            if first, !gate.wait() { throw LocalModelFailure.timeout }
+            throw LocalModelFailure.unavailable
+        }
+        defer { gate.open(); backend.unload() }
+        backend.prewarm()
+        try await waitFor { gate.entered }
+        var preview = request
+        preview.isLocalPreview = true
+        let queued = Task { try await backend.generateSuggestions(for: preview) }
+        defer { queued.cancel() }
+        try await waitFor { enqueued.withLock { $0 } == 1 }
+        backend.setMemoryPressure(true)
+        gate.open()
+        do {
+            _ = try await queued.value
+            XCTFail("A queued preview started under pressure")
+        } catch is CancellationError {}
+        do {
+            _ = try await backend.generateSuggestions(for: preview)
+            XCTFail("A late preview was admitted under pressure")
+        } catch is CancellationError {}
+        XCTAssertEqual(enqueued.withLock { $0 }, 1)
+        XCTAssertEqual(launches.withLock { $0 }, 1)
+        XCTAssertFalse(gate.timedOut)
+    }
+
+    func testPressureKeepsQueuedPreparationOnlyWhileRejoined() async throws {
+        enum Phase { case away, rejoined, leftAgain }
+        for phase in [Phase.away, .rejoined, .leftAgain] {
+            let gate = WorkerGate()
+            let enqueued = OSAllocatedUnfairLock(initialState: false)
+            var config = AutospeakConfig()
+            config.usesLocalModel = true
+            let backend = LocalSuggestionBackend(config: config, onEnqueue: { enqueued.withLock { $0 = true } }) {
+                guard gate.wait() else { throw LocalModelFailure.timeout }
+                let script = #"""
+                    read -r id line || exit 1
+                    printf '%s\t["queued reply"]\n' "$id"
+                    """#
+                return try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                    arguments: ["-c", script], timeout: .seconds(5))
+            }
+            let prepared = PreparedReplies(clock: { Date() })
+            defer { gate.open(); prepared.clear(); backend.unload() }
+            backend.prewarm()
+            try await waitFor { gate.entered }
+            let ticket = PreparedReplies.Ticket(chat: "chat", revision: "turn", expires: Date().addingTimeInterval(30))
+            let task = prepared.start(ticket, provider: backend, request: request, localDelay: .zero,
+                                      permitsBackgroundStart: { true })
+            try await waitFor { enqueued.withLock { $0 } }
+            if phase != .away {
+                var lookup = Optional(ticket)
+                XCTAssertNotNil(prepared.rejoin(&lookup))
+                if phase == .leftAgain { prepared.leave() }
+            }
+            prepared.trim()
+            backend.setMemoryPressure(true)
+            gate.open()
+            if phase == .rejoined {
+                let reply = try await task.value
+                XCTAssertEqual(reply.suggestions.map(\.text), ["queued reply"])
+            } else {
+                do { _ = try await task.value; XCTFail("An away job survived memory pressure") }
+                catch is CancellationError {}
+            }
+            XCTAssertFalse(gate.timedOut)
+        }
+    }
+
+    func testPrewarmResumesWhenMemoryPressureReturnsToNormal() async throws {
+        let launchGate = WorkerGate()
+        defer { launchGate.open() }
+        let launches = OSAllocatedUnfairLock(initialState: 0)
+        var config = AutospeakConfig()
+        config.usesLocalModel = true
+        let backend = LocalSuggestionBackend(config: config) {
+            launches.withLock { $0 += 1 }
+            guard launchGate.wait() else { throw LocalModelFailure.timeout }
+            let script = #"""
+                printf '\006'
+                while read -r id line; do
+                    printf '%s\t["prewarmed reply"]\n' "$id"
+                done
+                """#
+            return try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", script], timeout: .seconds(20), waitsForReady: true)
+        }
+        defer { backend.unload() }
+        backend.setMemoryPressure(true)
+        backend.setMemoryPressure(false)
+        backend.prewarm()
+        try await waitFor { launchGate.entered }
+        XCTAssertEqual(launches.withLock { $0 }, 1)
+        launchGate.open()
+        let result = try await backend.generateSuggestions(for: request)
+        XCTAssertEqual(result.suggestions.map(\.text), ["prewarmed reply"])
+        XCTAssertEqual(launches.withLock { $0 }, 1)
+        XCTAssertFalse(launchGate.timedOut)
+    }
+
     func testReplyLimitIncludesProgressAndRejectsExtraNewlines() throws {
         let progress = String(repeating: "\u{16}", count: 32_768)
         for output in [progress + "1\t[]\n", "1\t[]\n\n", "1\t[\n\"split\"]\n", "[]\n"] {

@@ -275,12 +275,13 @@ struct MenuTickSchedule {
     )
     super.init()
     chatSession.onChange = { [weak self] suspended in self?.sessionChanged(suspended: suspended) }
-    let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+    let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
     pressure.setEventHandler { [weak self] in
       MainActor.assumeIsolated {
-        guard let self else { return }
-        self.c.releaseUnusedMemory()
-        if !self.c.isGenerating { self.localBackend?.unload() }
+        guard let self, let event = self.memoryPressure?.data, !event.isEmpty else { return }
+        let elevated = !event.intersection([.warning, .critical]).isEmpty
+        self.c.setMemoryPressure(elevated)
+        self.localBackend?.setMemoryPressure(elevated)
       }
     }
     self.memoryPressure = pressure

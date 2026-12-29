@@ -11,12 +11,17 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
     private struct Request {
         let input: Data
         let reply: Reply
+        let isPreview: Bool
         var wakeup: PipeWakeup?
     }
 
     private struct State {
         var config: AutospeakConfig
         var generation: UInt64 = 0
+        var underMemoryPressure = false
+        var prewarmGeneration: UInt64? {
+            !underMemoryPressure && config.canUseLocalWorker ? generation : nil
+        }
         // Removing an entry transfers sole ownership of its continuation.
         // A queued block holds only the id, so cancellation drops its input.
         var requests: [UUID: Request] = [:]
@@ -52,9 +57,9 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
     }
 
     public func prewarm() {
-        guard let generation = state.withLock({ $0.config.canUseLocalWorker ? $0.generation : nil }) else { return }
+        guard let generation = state.withLock({ $0.prewarmGeneration }) else { return }
         queue.async { [self] in
-            guard isCurrent(generation) else { return }
+            guard state.withLock({ $0.prewarmGeneration == generation }) else { return }
             if worker?.isRunning != true { worker = try? launch() }
             releaseWhenIdle()
         }
@@ -63,6 +68,25 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
     public func unload() {
         let cancelled = state.withLock { invalidate(&$0) }
         for reply in cancelled { reply.resume(throwing: CancellationError()) }
+    }
+
+    /// Stop speculative starts immediately. Let the serial queue finish
+    /// active and queued foreground requests before releasing the model.
+    public func setMemoryPressure(_ elevated: Bool) {
+        let skipped = state.withLock { state -> [Reply] in
+            guard elevated || state.underMemoryPressure else { return [] }
+            state.underMemoryPressure = elevated
+            queue.async { [self] in
+                if elevated { releaseWorker() }
+                else { releaseWhenIdle() }
+            }
+            guard elevated else { return [] }
+            let queued = state.requests.compactMap { id, request in
+                request.isPreview && request.wakeup == nil ? id : nil
+            }
+            return queued.compactMap { state.requests.removeValue(forKey: $0)?.reply }
+        }
+        for reply in skipped { reply.resume(throwing: CancellationError()) }
     }
 
     private func isCurrent(_ generation: UInt64) -> Bool {
@@ -78,12 +102,14 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
             return request.reply
         }
         state.requests.removeAll()
-        queue.async { [self] in
-            idle?.cancel()
-            idle = nil
-            worker = nil
-        }
+        queue.async { [self] in releaseWorker() }
         return replies
+    }
+
+    private func releaseWorker() {
+        idle?.cancel()
+        idle = nil
+        worker = nil
     }
 
     private func releaseWhenIdle() {
@@ -91,7 +117,9 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
         guard worker != nil else { idle = nil; return }
         let item = DispatchWorkItem { [weak self] in self?.worker = nil }
         idle = item
-        queue.asyncAfter(deadline: .now() + 90, execute: item)
+        // Keep the next keystrokes in a typing burst from reloading the model.
+        let seconds = state.withLock { $0.underMemoryPressure ? 2 : 90 }
+        queue.asyncAfter(deadline: .now() + .seconds(seconds), execute: item)
     }
 
     public func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
@@ -104,8 +132,9 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
         let choices: [String] = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let admitted = state.withLock { state in
-                    guard state.generation == generation, !Task.isCancelled else { return false }
-                    state.requests[id] = Request(input: input, reply: continuation)
+                    guard state.generation == generation, !Task.isCancelled,
+                          !(request.isLocalPreview && state.underMemoryPressure) else { return false }
+                    state.requests[id] = Request(input: input, reply: continuation, isPreview: request.isLocalPreview)
                     queue.async { [self] in perform(id) }
                     return true
                 }

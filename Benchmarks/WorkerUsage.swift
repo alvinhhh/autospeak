@@ -11,6 +11,10 @@ enum WorkerUsage {
     // Measure only this test's child. File-backed weights contribute to RSS
     // while the footprint also catches extra heap copies of the model.
     static func memory(in app: Bundle) -> rusage_info_v4? {
+        process(in: app)?.info
+    }
+
+    static func process(in app: Bundle) -> (pid: pid_t, info: rusage_info_v4)? {
         guard let expected = app.url(forAuxiliaryExecutable: "AutospeakInference")?.resolvingSymlinksInPath() else { return nil }
         var pids = [pid_t](repeating: 0, count: 8)
         let n = proc_listchildpids(getpid(), &pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
@@ -24,7 +28,7 @@ enum WorkerUsage {
             let status = withUnsafeMutablePointer(to: &info) {
                 $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
             }
-            if status == 0 { return info }
+            if status == 0 { return (pid, info) }
         }
         return nil
     }
