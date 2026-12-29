@@ -130,4 +130,28 @@ final class InlinePreviewLimitTests: XCTestCase {
         XCTAssertEqual(chat.inserted, [reply])
         XCTAssertEqual(backend.requests.count, 1)
     }
+
+    func testExtraInlineChoiceHasAnInsertKeyInDetails() async throws {
+        let replies = ["ok", "why", "sure", "fine", "maybe", "that depends on the day", "which one?"]
+        let (chat, backend, c) = await shown(replies)
+        let original = c.currentDisplayedTokens
+        for index in 1...5 {
+            await c.handleKeyEvent(.tab(modifiers: .option), expectedToken: original[index])
+        }
+        await c.handleKeyEvent(.tab(modifiers: []), expectedToken: original[5])
+        XCTAssertEqual(c.previewedTruncatedSuggestion?.id, original[5].suggestionID)
+        XCTAssertEqual(Set(c.currentDisplayedTokens.map(\.suggestionID)), Set(original.map(\.suggestionID)))
+        let index = c.selectedSuggestionIndex
+        XCTAssertLessThan(index, 5)
+        XCTAssertEqual(c.displayedToken(forSuggestionAt: index), original[5])
+        XCTAssertTrue(chat.inserted.isEmpty)
+        let panel = c.detailsSession
+        await c.handleKeyEvent(.numberKey(index + 1, modifiers: []), expectedToken: original[0],
+                               expectedDetailsSession: panel)
+        XCTAssertTrue(chat.inserted.isEmpty)
+        await c.handleKeyEvent(.numberKey(index + 1, modifiers: []), expectedToken: original[5],
+                               expectedDetailsSession: panel)
+        XCTAssertEqual(chat.inserted, [replies[5]])
+        XCTAssertEqual(backend.requests.count, 1)
+    }
 }

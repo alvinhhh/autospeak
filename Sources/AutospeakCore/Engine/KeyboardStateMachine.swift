@@ -1,6 +1,8 @@
 import Foundation
 
 public struct KeyboardStateMachine: Sendable {
+    public static let numberedReplyLimit = 5
+
     public struct KeyModifiers: OptionSet, Sendable {
         public let rawValue: Int
         public init(rawValue: Int) { self.rawValue = rawValue }
@@ -78,7 +80,7 @@ public struct KeyboardStateMachine: Sendable {
             // Clear inline acceptance eligibility until the newly selected row has actually been rendered and measured.
             isGhostVisible = false
             return .consumeAndCycleSuggestion(newIndex: selectedSuggestionIndex, text: suggestions[selectedSuggestionIndex])
-        case .numberKey(let number, []) where isDetailsOpen && canInsertInline && (1...5).contains(number):
+        case .numberKey(let number, []) where isDetailsOpen && canInsertInline && (1...Self.numberedReplyLimit).contains(number):
             let action = accept(number - 1)
             if action.consumesKey { return action }
             // A number without a matching reply is ordinary typing.

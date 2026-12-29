@@ -21,6 +21,13 @@ import SwiftUI
     panel.host(DetailsView(c: c), minimum: CGSize(width: 368, height: 350))
   }
 
+  /// Number keys use the bundle's original indices, including the row
+  /// already visible in the preview. Extra choices are still clickable.
+  static func replyRows(_ bundle: SuggestionBundle, excluding preview: ReplySuggestion?)
+    -> [(offset: Int, element: ReplySuggestion)] {
+    bundle.suggestions.enumerated().filter { $0.element.id != preview?.id }
+  }
+
   static func placement(beside frame: CGRect, visible: CGRect, size: CGSize) -> CGRect {
     let width = min(size.width, visible.width)
     let height = min(size.height, visible.height)
@@ -143,22 +150,34 @@ private struct DetailsContent: View {
     }
     if let preview = c.previewedTruncatedSuggestion {
       let token = c.displayedToken(forSuggestionAt: c.selectedSuggestionIndex)
-      SettingsCard("Full suggestion") {
-        Text(preview.text).textSelection(.enabled).padding(.vertical, 12)
+      let draft = c.activeSnapshot?.draft
+      let canInsert = token?.suggestionID == preview.id && token?.text == preview.text
+      let title = draft == nil ? "Full reply" : "Full draft"
+      SettingsCard(preview.tone.isEmpty ? title : title + " · " + preview.tone) {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+          if canInsert && c.selectedSuggestionIndex < KeyboardStateMachine.numberedReplyLimit {
+            KeyLabel(key: String(c.selectedSuggestionIndex + 1)).foregroundStyle(Color.autospeak)
+          }
+          Text("\(Text(verbatim: draft ?? "").foregroundStyle(Color.autospeakSecondary))\(Text(verbatim: preview.text))")
+            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }.padding(.vertical, 12)
         HStack {
           if c.usesEditorInput {
-            if token?.suggestionID == preview.id, c.selectedSuggestionIndex < 5 {
+            if canInsert && c.selectedSuggestionIndex < KeyboardStateMachine.numberedReplyLimit {
               SettingsHint("Press \(c.selectedSuggestionIndex + 1) in the chat to insert.")
             }
           } else {
-            Button("Insert Full Reply") {
-              if let token, token.suggestionID == preview.id {
+            Button(draft == nil ? "Insert Reply" : "Insert Ending") {
+              if let token, canInsert {
                 Task { _ = await c.acceptDisplayedSuggestion(token, in: session) }
               }
-            }.disabled(token?.suggestionID != preview.id)
+            }.disabled(!canInsert)
           }
           Spacer()
-          Button(copied == "preview" ? "Copied" : "Copy") { copy(preview.text, key: "preview") }
+          Button(copied == "preview" ? "Copied" : (draft == nil ? "Copy" : "Copy Ending")) {
+            copy(preview.text, key: "preview")
+          }
         }.padding(.bottom, 12)
       }
     }
@@ -175,7 +194,12 @@ private struct DetailsContent: View {
         else { Task { _ = await c.acceptDisplayedSuggestion(token, in: session) } }
       } label: {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-          KeyLabel(key: String(index + 1)).foregroundStyle(Color.autospeak)
+          if index < KeyboardStateMachine.numberedReplyLimit {
+            KeyLabel(key: String(index + 1)).foregroundStyle(Color.autospeak)
+          } else {
+            Image(systemName: c.usesEditorInput ? "eye" : "text.insert")
+              .foregroundStyle(Color.autospeak).frame(width: 23)
+          }
           VStack(alignment: .leading, spacing: 4) {
             Text(s.text).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
             if showTone && !s.tone.isEmpty { Text(s.tone).font(.caption).foregroundStyle(Color.autospeakSecondary) }
@@ -211,13 +235,14 @@ private struct DetailsContent: View {
   @ViewBuilder private func responses(_ bundle: SuggestionBundle) -> some View {
     if let answer = bundle.answerToUserQuestion { section("Answer", answer) }
     if !bundle.topicSummary.isEmpty { section("Conversation", bundle.topicSummary) }
-    if !bundle.suggestions.isEmpty {
-      let choices = Array(bundle.suggestions.prefix(5))
-      let tones = Set(choices.map(\.tone))
-      let title = c.activeSnapshot?.draft == nil ? "Suggested replies" : "Suggested endings"
-      SettingsCard(title + (tones.count == 1 && !choices[0].tone.isEmpty ? " · " + choices[0].tone : "")) {
-        ForEach(Array(choices.enumerated()), id: \.element.id) { i, s in
-          if i != 0 { Divider() }
+    let preview = c.previewedTruncatedSuggestion
+    let choices = DetailsPopoverPanel.replyRows(bundle, excluding: preview)
+    if let first = choices.first {
+      let tones = Set(choices.map(\.element.tone))
+      let title = (preview == nil ? "Suggested " : "Other ") + (c.activeSnapshot?.draft == nil ? "replies" : "endings")
+      SettingsCard(title + (tones.count == 1 && !first.element.tone.isEmpty ? " · " + first.element.tone : "")) {
+        ForEach(choices, id: \.element.id) { i, s in
+          if i != first.offset { Divider() }
           reply(s, index: i, showTone: tones.count > 1)
         }
       }
@@ -235,7 +260,8 @@ private struct DetailsContent: View {
 
   private var question: some View {
     VStack(alignment: .leading, spacing: 8) {
-      if c.usesEditorInput && c.currentBundle?.suggestions.isEmpty == false && c.pendingManualCopyReply == nil {
+      if c.usesEditorInput && c.currentBundle?.suggestions.isEmpty == false &&
+        c.pendingManualCopyReply == nil && c.previewedTruncatedSuggestion == nil {
         SettingsHint("Click to preview. In chat, press the number to insert.")
       }
       HStack(spacing: 8) {

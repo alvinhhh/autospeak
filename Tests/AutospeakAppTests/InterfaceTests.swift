@@ -12,6 +12,18 @@ private struct InterfaceFixture: WindowContextCapturing, TextInserting {
 }
 
 final class InterfaceTests: XCTestCase {
+    @MainActor func testPreviewKeepsAllRemainingRowsAndTheirKeyPositions() {
+        let replies = (1...8).map { ReplySuggestion(text: "Reply \($0)", tone: "") }
+        let bundle = SuggestionBundle(suggestions: replies)
+        for selected in replies.indices {
+            let rows = DetailsPopoverPanel.replyRows(bundle, excluding: replies[selected])
+            let remaining = replies.indices.filter { $0 != selected }
+            XCTAssertEqual(rows.map(\.offset), remaining)
+            XCTAssertEqual(rows.map(\.element), remaining.map { replies[$0] })
+        }
+        XCTAssertEqual(DetailsPopoverPanel.replyRows(bundle, excluding: nil).map(\.element), replies)
+    }
+
     @MainActor func testIconBitmapAtWindowAndPackageSizes() throws {
         XCTAssertNil(AutospeakIcon.artwork(pixels: 0))
         for size in [16, 192, 1024] {
@@ -343,6 +355,34 @@ final class InterfaceTests: XCTestCase {
         let other = DetailsPopoverPanel(alternate)
         try await render(other.panel, "long")
         other.panel.close()
+        let draft = "I can"
+        let writing = FocusedComposerSnapshot(bundleIdentifier: field.bundleIdentifier, appName: field.appName,
+            windowTitle: field.windowTitle, browserURL: field.browserURL, windowID: field.windowID,
+            windowFrameAX: field.windowFrameAX, inputFrameAX: field.inputFrameAX, caretFrameAX: field.caretFrameAX,
+            axRole: field.axRole, isSecureField: false, isEmpty: false, draft: draft,
+            placeholderValue: field.placeholderValue, processID: field.processID)
+        var previewConfig = config
+        previewConfig.maxGhostTextCharacters = 5
+        previewConfig.usesLocalModel = false
+        previewConfig.temporaryLocalReplies = false
+        previewConfig.conversation.instantSuggestions = false
+        let choices = MockSuggestionBackend { _ in
+            .init(suggestions: [.init(text: "I can check the menu", tone: "casual"),
+                                .init(text: "I cannot make it tonight, but how about tomorrow?", tone: "friendly"),
+                                .init(text: "I can ask the others", tone: "casual")])
+        }
+        let preview = AutospeakCoordinator(config: previewConfig, backend: choices, capturer: fixture, inserter: fixture)
+        await preview.handleFocusUpdate(writing)
+        await preview.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(preview.currentBundle?.suggestions.count, 3)
+        await preview.handleKeyEvent(.tab(modifiers: .option))
+        await preview.handleKeyEvent(.tab(modifiers: []))
+        XCTAssertEqual(preview.previewedTruncatedSuggestion?.text, "not make it tonight, but how about tomorrow?")
+        let previewPanel = DetailsPopoverPanel(preview)
+        try await render(previewPanel.panel, "preview-draft")
+        previewPanel.panel.setContentSize(size)
+        try await render(previewPanel.panel, "preview-draft-small", appearance: .darkAqua)
+        previewPanel.panel.close()
         let failure = MockSuggestionBackend { _ in throw URLError(.notConnectedToInternet) }
         let failed = AutospeakCoordinator(config: config, backend: failure, capturer: fixture, inserter: fixture)
         await failed.handleFocusUpdate(field)

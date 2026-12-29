@@ -1885,8 +1885,17 @@ import Foundation
                 else { return .passThrough }
             }
             keepTemporaryReply()
-            if let suggestions = currentBundle?.suggestions, suggestions.indices.contains(index), suggestions[index].text == text {
-                previewedTruncatedSuggestion = suggestions[index]
+            if let bundle = currentBundle, bundle.suggestions.indices.contains(index), bundle.suggestions[index].text == text {
+                previewedTruncatedSuggestion = bundle.suggestions[index]
+                if index >= KeyboardStateMachine.numberedReplyLimit {
+                    // Option-Tab can reach more suggestions than the panel has
+                    // number keys. Give the preview a key without losing a reply.
+                    var choices = bundle.suggestions
+                    choices.insert(choices.remove(at: index), at: 0)
+                    currentBundle = .init(suggestions: choices, topicSummary: bundle.topicSummary,
+                                          terms: bundle.terms, answerToUserQuestion: bundle.answerToUserQuestion)
+                    selectedSuggestionIndex = 0
+                }
             } else {
                 previewedTruncatedSuggestion = ReplySuggestion(text: text, tone: "preview")
             }
