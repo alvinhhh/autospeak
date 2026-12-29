@@ -19,7 +19,11 @@ swift test
 ./scripts/bundle-app.sh
 ~~~
 
-To install the development build, quit Autospeak and run `./scripts/bundle-app.sh --install`. This replaces the copy in Applications. Switching between development and Developer ID builds can leave an enabled permission switch tied to the previous build. See [Repairing permissions](docs/guide.md#setup-still-asks-for-permission). The model weights download separately. See the [llama.cpp license](LocalModel/Licenses/llama.cpp.txt) and [model license](LocalModel/Licenses/LiquidAI.txt).
+To install the development build, quit Autospeak and run `./scripts/bundle-app.sh --install`. It can replace an ad hoc build or a copy with a [compatible signing identity](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements). If the signatures conflict, the installed app stays in Applications and the new build stays in `dist`.
+
+Use `./scripts/bundle-app.sh --install --replace-signing-identity` only when you intend to switch identities. macOS may keep permission switches enabled for the previous build. See [Repairing permissions](docs/guide.md#setup-still-asks-for-permission).
+
+The model weights download separately. See the [llama.cpp license](LocalModel/Licenses/llama.cpp.txt) and [model license](LocalModel/Licenses/LiquidAI.txt).
 
 ## Check the build locally
 
