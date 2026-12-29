@@ -51,7 +51,7 @@ import XCTest
 }
 
 final class IncomingSupersessionTests: XCTestCase {
-    private enum LatestRead: CaseIterable { case incoming, outgoing, privacyBlocked }
+    private enum LatestRead: CaseIterable { case incoming, outgoing, unavailable, privacyBlocked }
 
     @MainActor private func setLatestRead(_ latest: LatestRead, on chat: IncomingSupersessionFixture) {
         switch latest {
@@ -60,9 +60,28 @@ final class IncomingSupersessionTests: XCTestCase {
         case .outgoing:
             chat.page = .init(messages: [.init("good night", author: .other, id: "b"),
                                         .init("sleep well", author: .me, id: "sent")])
+        case .unavailable:
+            chat.readError = .captureUnavailable("List unavailable")
         case .privacyBlocked:
             chat.readError = .privacyBlocked("Simulated private conversation")
         }
+    }
+
+    @MainActor private func restoreAccessIfNeeded(_ latest: LatestRead, coordinator: AutospeakCoordinator,
+                                                  field: FocusedComposerSnapshot) async {
+        guard latest == .privacyBlocked else {
+            XCTAssertEqual(coordinator.activeSnapshot, field)
+            return
+        }
+        // Once access is denied the next poll must wait for the tracker's
+        // fresh focus check, even if the very same editor is still open.
+        XCTAssertNil(coordinator.activeSnapshot)
+        XCTAssertNil(coordinator.contextSummary)
+        XCTAssertNil(coordinator.currentBundle)
+        XCTAssertFalse(coordinator.awaitingReplyVerification)
+        await coordinator.pollCaptureIfNeeded(incomingHint: true)
+        XCTAssertNil(coordinator.activeDisplayedToken)
+        await coordinator.handleFocusUpdate(field)
     }
 
     @MainActor func testHintedPollRechecksIncomingThatSupersededAnOutstandingModelCall() async {
@@ -117,6 +136,7 @@ final class IncomingSupersessionTests: XCTestCase {
             if latest != .incoming {
                 chat.readError = nil
                 setLatestRead(.incoming, on: chat)
+                await restoreAccessIfNeeded(latest, coordinator: c, field: field)
                 await c.pollCaptureIfNeeded(incomingHint: true)
             }
             XCTAssertEqual(chat.requests.map(\.ocrTranscript),
@@ -163,6 +183,7 @@ final class IncomingSupersessionTests: XCTestCase {
             chat.readError = nil
             chat.reply = "reply to C"
             setLatestRead(.incoming, on: chat)
+            await restoreAccessIfNeeded(latest, coordinator: c, field: field)
             await c.pollCaptureIfNeeded(incomingHint: true)
             XCTAssertEqual(chat.requests.map(\.ocrTranscript),
                            ["[Other] what do you think of the new story?", "[Other] where should we meet tomorrow?"], "\(latest)")

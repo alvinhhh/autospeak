@@ -325,8 +325,11 @@ struct ConversationReader: Sendable {
     self.collectRegions = collectRegions && anchor.settings.window == 0
   }
 
-  func read() throws -> ConversationRead {
+  func read(hasScreenAccess: () -> Bool = CGPreflightScreenCaptureAccess) throws -> ConversationRead {
     try Task.checkCancellation()
+    // Check on every read. An anchor lookup or a failed screenshot can
+    // suspend the caller before the initial traversal or a fallback.
+    try ScreenCaptureService.requireScreenAccess(hasScreenAccess)
     guard anchor.path.count >= 3 else { return unavailable }
     let result = try AccessibilityRead.complete {
       switch anchor.app {
@@ -785,7 +788,7 @@ struct ConversationReader: Sendable {
       (try? AccessibilityRead.complete {
         guard !Task.isCancelled, CGPreflightScreenCaptureAccess(),
               let current = transcriptPane(discord: true) else { return false }
-        return revision.matches(current, profile: discordProfile)
+        return revision.matches(current, profile: discordProfile) && CGPreflightScreenCaptureAccess()
       }) ?? false
     }
   }

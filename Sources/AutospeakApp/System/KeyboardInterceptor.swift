@@ -133,7 +133,9 @@ final class TapState: Sendable {
     let machine = m
     let pid = field?.processID ?? 0
     let expectedBundle = field?.bundleIdentifier
-    let isBusy = c.isBusy || c.awaitingDebounce
+    // Keep forwarding edits while a completed reply waits for the page.
+    // Only rendered display tokens can arm Tab.
+    let isBusy = c.isBusy || c.awaitingDebounce || c.awaitingReplyVerification
     let draftOrigin = c.draftOrigin
     let usesEditorInput = c.usesEditorInput
     let generation = c.currentGenerationID

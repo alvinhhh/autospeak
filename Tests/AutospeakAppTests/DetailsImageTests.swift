@@ -5,6 +5,53 @@ import XCTest
 @testable import AutospeakApp
 
 final class DetailsImageTests: XCTestCase {
+  func testEachTranscriptReadChecksAccessBeforeInspectingTheAnchor() throws {
+    let snapshot = FocusedComposerSnapshot(
+      bundleIdentifier: "com.apple.MobileSMS", appName: "Messages", windowTitle: "Chat",
+      windowFrameAX: window, inputFrameAX: second, axRole: "AXTextField",
+      isSecureField: false, isEmpty: true, processID: 47)
+    let anchor = ConversationAnchor(path: [], app: .messages, settings: .init())
+    let reader = ConversationReader(anchor: anchor, snapshot: snapshot)
+    // The empty path cannot touch an app. Denial must take precedence over
+    // the normal unavailable-list result, even on the second traversal.
+    XCTAssertNil(try reader.read(hasScreenAccess: { true }).page)
+    XCTAssertThrowsError(try reader.read(hasScreenAccess: { false })) { error in
+      guard case AutospeakError.privacyBlocked = error else { return XCTFail("Expected access denial") }
+    }
+  }
+
+  @MainActor func testAccessLossBeforeDuringAndAfterCaptureRejectsTheWholeRead() async {
+    await Self.assertScreenAccessChecks()
+  }
+
+  private static func assertScreenAccessChecks() async {
+    for initiallyAllowed in [false, true] {
+      for allowedAtEnd in [false, true] {
+        for interrupted in [false, true] {
+          var allowed = initiallyAllowed
+          var calls = 0
+          do {
+            let result = try await ScreenCaptureService.withScreenAccess(check: { allowed }) {
+              calls += 1
+              allowed = allowedAtEnd
+              if interrupted { throw AutospeakError.captureUnavailable("Interrupted") }
+              return 42
+            }
+            XCTAssertTrue(initiallyAllowed && allowedAtEnd && !interrupted)
+            XCTAssertEqual(result, 42)
+          } catch AutospeakError.privacyBlocked {
+            XCTAssertFalse(initiallyAllowed && allowedAtEnd)
+          } catch AutospeakError.captureUnavailable {
+            XCTAssertTrue(initiallyAllowed && allowedAtEnd && interrupted)
+          } catch {
+            XCTFail("Unexpected capture error")
+          }
+          XCTAssertEqual(calls, initiallyAllowed ? 1 : 0)
+        }
+      }
+    }
+  }
+
   private typealias Source = ScreenCaptureService.DetailsSource
   private typealias Line = ScreenCaptureService.RecognizedLine
   private let window = CGRect(x: 0, y: 0, width: 64, height: 64)

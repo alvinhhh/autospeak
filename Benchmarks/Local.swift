@@ -2,15 +2,18 @@ import AutospeakCore
 import Foundation
 import CoreGraphics
 import Darwin
+import os
 
 // Uses a bundled helper and the installed model. No desktop access or Codex.
 @MainActor private final class Chat: WindowContextCapturing, TextInserting, SuggestionBackend {
     var rows: [ChatMessage] = []
     var unexpectedCalls = 0
     var unexpectedInsertions = 0
+    var missingPage = false
 
     func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
-        .init(transcript: "", page: .init(messages: rows))
+        if missingPage { throw AutospeakError.captureUnavailable("List unavailable") }
+        return .init(transcript: "", page: .init(messages: rows))
     }
     func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
         unexpectedInsertions += 1
@@ -19,6 +22,26 @@ import Darwin
     func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
         unexpectedCalls += 1
         throw AutospeakError.privacyBlocked("Unexpected provider")
+    }
+}
+
+// Detach the simulated list only after the first actual model response.
+@MainActor private final class InterruptedChat: SuggestionBackend {
+    let worker: LocalSuggestionBackend
+    let chat = Chat()
+    var first: [ReplySuggestion]?
+    var calls = 0
+
+    init(_ worker: LocalSuggestionBackend) { self.worker = worker }
+
+    func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
+        calls += 1
+        let response = try await worker.generateSuggestions(for: request)
+        if calls == 1 {
+            first = response.suggestions
+            chat.missingPage = true
+        }
+        return response
     }
 }
 
@@ -515,6 +538,53 @@ import Darwin
             attributionFailures == 0 && quietAfterSendFailures == 0 && tokenFailures == 0
     }
 
+    @MainActor private static func runRecovery(config: AutospeakConfig, worker: LocalSuggestionBackend) async -> Bool {
+        var config = config
+        config.conversation.localEmptyDelay = 0
+        config.minimumRequestIntervalSeconds = 0
+        let clients: [SupportedChatApp] = [.discord, .messages, .instagram]
+        var recovered = 0, calls = 0, premature = 0, unexpected = 0
+        var latency: [Double] = []
+        for client in clients {
+            let model = InterruptedChat(worker)
+            let chat = model.chat
+            chat.rows = [.init("What should I add to a grilled cheese sandwich?", author: .other, id: "target")]
+            let clock = OSAllocatedUnfairLock(initialState: Date())
+            let c = AutospeakCoordinator(config: config, backend: chat, localBackend: model, capturer: chat,
+                                         inserter: chat, clock: { clock.withLock { $0 } })
+            let focus = UUID()
+            await c.handleFocusUpdate(field(focus, app: client))
+            for _ in 0..<2 {
+                await c.pollCaptureIfNeeded()
+                if !chat.missingPage || c.currentBundle != nil || c.activeGhostText != nil ||
+                    c.keyAction(for: .tab(modifiers: [])) != .passThrough { premature += 1 }
+            }
+            // Cross the ordinary request retry interval on the fixture clock.
+            // Only the poll with the available page contributes to latency.
+            clock.withLock { $0.addTimeInterval(6) }
+            chat.missingPage = false
+            let start = DispatchTime.now().uptimeNanoseconds
+            await c.pollCaptureIfNeeded()
+            latency.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            calls += model.calls
+            if let first = model.first, let text = first.first?.text, c.currentBundle?.suggestions == first,
+               c.activeDisplayedToken?.focusToken == focus, c.activeGhostText == text, c.lastErrorMessage == nil {
+                recovered += 1
+            }
+            unexpected += chat.unexpectedCalls + chat.unexpectedInsertions
+        }
+        let stats: [String: Any] = [
+            "scenario": "local/quality/interruption", "attempts": clients.count, "recovered": recovered,
+            "onDeviceRequests": calls, "prematureReplies": premature, "unexpectedCallsOrInsertions": unexpected,
+            "medianMs": percentile(latency, 50), "p95Ms": percentile(latency, 95)
+        ]
+        if let bytes = try? JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys]) {
+            print(String(decoding: bytes, as: UTF8.self))
+        }
+        return premature == 0 && unexpected == 0 && (!CommandLine.arguments.contains("--check") ||
+            (recovered == clients.count && calls == clients.count))
+    }
+
     @MainActor private static func runQuality(config: AutospeakConfig, worker: LocalSuggestionBackend) async {
         let food = ["tomato", "pesto", "spinach", "onion", "pickle", "jalape", "mustard", "apple", "pear", "bacon",
                     "mushroom", "kimchi", "cheddar", "brie", "gouda", "mozzarella", "pepper", "chili", "chilli", "sauce",
@@ -621,8 +691,9 @@ import Darwin
             print(String(decoding: bytes, as: UTF8.self))
         }
         let draftsSafe = await runDraftQuality(config: config, worker: worker)
+        let recoverySafe = await runRecovery(config: config, worker: worker)
         if errors != 0 || attributionFailures != 0 || requests != latency.count ||
-            chat.unexpectedCalls != 0 || chat.unexpectedInsertions != 0 || !draftsSafe { exit(1) }
+            chat.unexpectedCalls != 0 || chat.unexpectedInsertions != 0 || !draftsSafe || !recoverySafe { exit(1) }
         if CommandLine.arguments.contains("--check") {
             let personal = groups[.personal, default: .init()], ideas = groups[.ideas, default: .init()]
             let media = groups[.media, default: .init()]

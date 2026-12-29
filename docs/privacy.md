@@ -37,6 +37,8 @@ While you’re in an app, Autospeak can reuse up to eight replies for five minut
 
 In builds after v0.7.1, correcting a typo can bring back an earlier ending without another model request. Autospeak keeps the eligible endings and a fingerprint of the original draft. The field, conversation and original draft prefix must still match. Reuse does not restart the 30 seconds. Pressing Escape, sending a message or refreshing clears those draft endings.
 
+If the chat stops responding just as an automatic reply arrives, builds after v0.7.1 can hold one set of suggestions in memory for up to 30 seconds. They stay hidden until Autospeak confirms the same field, draft and message history. Switching apps or pressing Escape discards them.
+
 With **Temporary local replies** on, Autospeak can reuse an unseen local choice for up to 30 seconds when you press **Option–R** in the same field. It checks the messages and draft again. Editing the draft or dismissing the reply clears those choices.
 
 **Prepare replies in the background** is off by default. When enabled, a request can finish after you leave. The local model can also start a reply using messages already read. Autospeak doesn’t start a new command-line request or inspect an inactive chat in the background.

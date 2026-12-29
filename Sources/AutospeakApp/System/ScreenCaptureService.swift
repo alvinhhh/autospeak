@@ -40,9 +40,29 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
   }
 
   private func readContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool, needsPatch: Bool) async throws -> CapturedWindowContext {
-    guard hasScreenRecordingPermission() else {
-      throw AutospeakError.captureUnavailable("Screen Recording permission required")
+    try await Self.withScreenAccess(check: hasScreenRecordingPermission) {
+      try await readWindow(snapshot, includePNGData: includePNGData, needsPatch: needsPatch)
     }
+  }
+
+  // A permission change can race a read, including the text-only fallback
+  // after a failed screenshot. Neither result may authorize a reply.
+  static func requireScreenAccess(_ check: () -> Bool = CGPreflightScreenCaptureAccess) throws {
+    guard check() else { throw AutospeakError.privacyBlocked("Screen Recording permission required") }
+  }
+
+  static func withScreenAccess<Value>(check: () -> Bool, read: () async throws -> Value) async throws -> Value {
+    try requireScreenAccess(check)
+    let result: Value
+    do { result = try await read() } catch {
+      try requireScreenAccess(check)
+      throw error
+    }
+    try requireScreenAccess(check)
+    return result
+  }
+
+  private func readWindow(_ snapshot: FocusedComposerSnapshot, includePNGData: Bool, needsPatch: Bool) async throws -> CapturedWindowContext {
     guard let windowID = snapshot.windowID else {
       throw AutospeakError.captureUnavailable("Unambiguous focused window identity required")
     }
@@ -80,6 +100,7 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
         shot = try await capture(snapshot, windowID: windowID, composerOnly: requiresSender && details == nil)
       }
     } catch where wantsImage {
+      if case AutospeakError.privacyBlocked = error { throw error }
       try Task.checkCancellation()
       let fresh = try reader.read()
       return CapturedWindowContext(transcript: "", page: fresh.page ?? ConversationPage(messages: []))
@@ -246,6 +267,7 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
   private func capture(_ snapshot: FocusedComposerSnapshot, windowID: CGWindowID,
                        composerOnly: Bool) async throws -> WindowImage {
     try Task.checkCancellation()
+    try Self.requireScreenAccess()
     let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
     try Task.checkCancellation()
     guard let window = content.windows.first(where: {
@@ -270,8 +292,10 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     ) else {
       throw AutospeakError.captureUnavailable("Composer region outside the focused window.")
     }
+    try Self.requireScreenAccess()
     let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     try Task.checkCancellation()
+    try Self.requireScreenAccess()
     guard image.width == config.width, image.height == config.height else {
       throw AutospeakError.captureUnavailable("The window resolution changed.")
     }

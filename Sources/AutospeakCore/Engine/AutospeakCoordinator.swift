@@ -282,6 +282,22 @@ import Foundation
         let input: String
     }
 
+    // A completed automatic reply whose final read was interrupted. This is
+    // separate from display, draft and prepared replies until a full read
+    // verifies the same field and the exact original rows.
+    private struct UnverifiedReply {
+        let key: CacheKey
+        let focus: UUID
+        let page: ConversationHistory.CheckedPage
+        let expires: Date
+        let attempt: AutomaticReplyFailures.Key
+        let suggestions: [ReplySuggestion]
+        let ticket: PreparedReplies.Ticket?
+        let rejoined: Bool
+    }
+    private var unverifiedReply: UnverifiedReply?
+    public var awaitingReplyVerification: Bool { unverifiedReply != nil }
+
     /// Unseen on-device endings for the visible field only. A manual CLI
     /// refresh always reads the page again, even when it can skip inference.
     private struct LocalAlternatives {
@@ -409,6 +425,7 @@ import Foundation
     }
 
     private func invalidate(conversationKey: String? = nil) {
+        unverifiedReply = nil
         stopLocalPreview()
         prepared.interruptForeground()
         nextDraftRead = .distantPast
@@ -493,7 +510,14 @@ import Foundation
     /// A private or excluded window may appear between the old app's
     /// deactivation and the first focus notification from the next app.
     public func discardPreparedReplies() {
+        // A privacy boundary can also be detected inside a final read.
+        // Cancel that generation before it can restore or display its result.
+        if activeSnapshot != nil || isBusy {
+            clearMemory()
+            return
+        }
         inlineFailures = AutomaticReplyFailures()
+        unverifiedReply = nil
         localAlternatives = nil
         interruptedReply = nil
         incomingTail = nil
@@ -508,6 +532,7 @@ import Foundation
     /// Release optional caches under memory pressure. Do not invalidate a
     /// visible reply, an active draft, the current history or a foreground job.
     public func releaseUnusedMemory() {
+        unverifiedReply = nil
         localAlternatives = nil
         interruptedReply = nil
         prepared.trim()
@@ -849,6 +874,7 @@ import Foundation
     public func pollCaptureIfNeeded(incomingHint: Bool = false) async {
         guard needsInlineCheck, !isBusy, !isDetailsOpen else { return }
         let now = clock()
+        if let reply = unverifiedReply, reply.expires <= now { unverifiedReply = nil }
         if let expiry = typingCandidates?.entry.expires, expiry <= now { typingCandidates = nil }
         if let expiry = emptyAppearance?.expires, expiry < now { emptyAppearance = nil }
         if let expiry = draftAppearance?.expires, expiry < now { draftAppearance = nil }
@@ -1161,6 +1187,22 @@ import Foundation
         updateStatus()
     }
 
+    private func rememberInline(_ bundle: SuggestionBundle, for snapshot: FocusedComposerSnapshot,
+                                key: CacheKey, onDevice: Bool, ticket: PreparedReplies.Ticket?, rejoined: Bool) {
+        failedRefresh = nil
+        if onDevice { rememberAlternatives(bundle.suggestions, for: snapshot, fingerprint: key.input) }
+        // Keep one owner and one expiry, even when the original request
+        // finished without ever leaving the foreground.
+        if let ticket {
+            prepared.store(bundle, for: ticket)
+            rememberTyping(.init(bundle: .init(suggestions: bundle.suggestions), expires: ticket.expires,
+                                 draft: nil, epoch: memoryClearEpoch), for: snapshot)
+            if rejoined { preparedReplyCount += 1 }
+        } else {
+            storeCachedBundle(bundle, for: key, snapshot: snapshot)
+        }
+    }
+
     private func runOperation(_ mode: SuggestionRequestMode, force: Bool, prompt: String? = nil, quietCheck: Bool = false) async {
         let requireInlineTarget = (mode == .ambientGhost)
         guard !isInserting, let snapshot = activeSnapshot, (!requireInlineTarget || snapshot.canSuggestInline), let app = activeApp else { return }
@@ -1221,6 +1263,7 @@ import Foundation
         var generation = detector.generationID
         var dispatchedHash: String?
         var attempt: AutomaticReplyFailures.Key?
+        var completed: UnverifiedReply?
         do {
             try Task.checkCancellation()
             // The visible bundle already owns its patch. A successful revision
@@ -1248,7 +1291,7 @@ import Foundation
             }
             let needsImage = png || (latestComposerPatch == nil && candidatePatch == nil && currentBundle == nil && !force &&
                                      (config.conversation.instantSuggestions || config.temporaryLocalReplies ||
-                                      interruptedReply != nil || !cachedBundles.isEmpty ||
+                                      interruptedReply != nil || unverifiedReply != nil || !cachedBundles.isEmpty ||
                                       (preparationEnabled && prepared.mayRestore(chat: conversationID(for: snapshot)))))
             let normalizedFingerprint: String
             var screenshot: Data?
@@ -1268,6 +1311,9 @@ import Foundation
                     clearMemory()
                     return
                 }
+                if unverifiedReply != nil, capture.page?.messages.isEmpty ?? capture.transcript.isEmpty {
+                    throw AutospeakError.captureUnavailable("Couldn’t verify the latest message.")
+                }
                 normalizedFingerprint = ingest(capture, for: snapshot)
                 // An unfiltered image must not reintroduce outgoing messages
                 // that have already been removed from the text transcript.
@@ -1278,6 +1324,8 @@ import Foundation
                 }
             }
             endCapture()
+            let pending = unverifiedReply
+            unverifiedReply = nil
             if latestComposerPatch == nil, let candidatePatch { latestComposerPatch = candidatePatch }
             if let prior = interruptedReply {
                 interruptedReply = nil
@@ -1327,6 +1375,20 @@ import Foundation
                 awaitingDebounce = false
                 hash = normalizedFingerprint
             } else {
+                if let pending, pending.expires > now, pending.focus == snapshot.focusToken,
+                   pending.key == cacheKey, pending.page == history.checkedPage,
+                   pending.attempt.onDevice == onDevice, !isDetailsOpen {
+                    let bundle = SuggestionBundle(suggestions: pending.suggestions)
+                    inlineFailures.succeeded(pending.attempt)
+                    // The provider interval already started at the original request.
+                    if !pending.rejoined {
+                        detector.markRequestDispatched(transcriptHash: normalizedFingerprint, now: now, applyCooldown: false)
+                    }
+                    rememberInline(bundle, for: snapshot, key: cacheKey, onDevice: onDevice,
+                                   ticket: pending.ticket, rejoined: pending.rejoined)
+                    display(bundle, for: snapshot, hash: normalizedFingerprint, local: false)
+                    return
+                }
                 if let replies = typingReplies(for: snapshot) {
                     let predictions = replies.continuations
                     if !predictions.suggestions.isEmpty {
@@ -1440,6 +1502,8 @@ import Foundation
                 ticket = self.ticket(for: snapshot)
             }
 
+            let requestedPage = history.checkedPage
+            let validThrough = history.validThrough
             let request = SuggestionRequest(
                 generationID: generation,
                 app: app,
@@ -1535,6 +1599,14 @@ import Foundation
             }
             // A model request can outlive the message it answers. Use the same
             // row and content check as Tab when the field already has a patch.
+            if !force, let attempt, let requestedPage, let validThrough, !bundle.suggestions.isEmpty,
+               !underMemoryPressure, !isDetailsOpen, !waitingForIncoming(snapshot) {
+                let lifetime = min(30, validThrough.timeIntervalSince(wallClock()))
+                let expires = min(clock().addingTimeInterval(lifetime), ticket?.expires ?? .distantFuture)
+                completed = UnverifiedReply(key: cacheKey, focus: snapshot.focusToken, page: requestedPage,
+                                            expires: expires, attempt: attempt, suggestions: bundle.suggestions,
+                                            ticket: ticket, rejoined: resumed != nil)
+            }
             isCapturing = true
             var fresh: CapturedWindowContext?
             let finishing = requireInlineTarget ? normalizedFingerprint : nil
@@ -1628,26 +1700,17 @@ import Foundation
             }
             showingTemporaryReply = false
             if mode == .ambientGhost {
-                failedRefresh = nil
-                if onDevice {
-                    rememberAlternatives(bundle.suggestions, for: snapshot, fingerprint: normalizedFingerprint)
-                }
-                // Keep one owner and one expiry, including when the original
-                // request finished without ever leaving the foreground.
-                if let ticket {
-                    prepared.store(bundle, for: ticket)
-                    rememberTyping(.init(bundle: .init(suggestions: bundle.suggestions), expires: ticket.expires,
-                                         draft: nil, epoch: memoryClearEpoch),
-                                   for: snapshot)
-                    if resumed != nil { preparedReplyCount += 1 }
-                } else {
-                    storeCachedBundle(bundle, for: cacheKey, snapshot: snapshot)
-                }
+                rememberInline(bundle, for: snapshot, key: cacheKey, onDevice: onDevice,
+                               ticket: ticket, rejoined: resumed != nil)
             }
             RuntimeDiagnostics.record("Coordinator", "Suggestions received")
             display(bundle, for: snapshot, hash: normalizedFingerprint, local: false)
         } catch {
             guard generation == detector.generationID, !Task.isCancelled else { return }
+            if isCapturing || pageCheck == .polling, case AutospeakError.privacyBlocked = error {
+                clearMemory()
+                return
+            }
             if force && requireInlineTarget {
                 failedRefresh = bundleCacheKey(for: snapshot, transcriptFingerprint: fingerprint(snapshot))
             }
@@ -1665,7 +1728,16 @@ import Foundation
                 emptyAppearance = nil
                 draftAppearance = nil
                 revokeCurrentBundle()
-                if attempt == nil {
+                if case AutospeakError.captureUnavailable = error {
+                    if let completed, completed.expires > clock(), completed.page == history.checkedPage,
+                       !underMemoryPressure, !isDetailsOpen, snapshot.matchesComposer(activeSnapshot) {
+                        unverifiedReply = completed
+                        latestComposerPatch = nil
+                    }
+                } else {
+                    unverifiedReply = nil
+                }
+                if attempt == nil && unverifiedReply == nil {
                     nextAllowedCaptureAt = clock().addingTimeInterval(config.minimumRequestIntervalSeconds)
                 }
             }
@@ -1682,8 +1754,12 @@ import Foundation
                 inlineFailures.failed(attempt, error: error, retryAt: wasCapturing ? clock().addingTimeInterval(5) : .distantPast)
                 failedInput = attempt
             }
-            if !onDevice, !wasCapturing || attempt == nil { detector.markRequestFailed(now: clock()) }
-            if wasCapturing {
+            if !onDevice, unverifiedReply == nil, !wasCapturing || attempt == nil {
+                detector.markRequestFailed(now: clock())
+            }
+            if unverifiedReply != nil {
+                RuntimeDiagnostics.record("Coordinator", "Waiting for the same chat before showing the reply")
+            } else if wasCapturing {
                 RuntimeDiagnostics.record("Coordinator", "Capture failed. Refocus the chat and check Screen Recording.", issue: true)
             } else if onDevice {
                 RuntimeDiagnostics.record("Coordinator", "On-device reply failed. Check the model in Settings.", issue: true)
@@ -1969,6 +2045,10 @@ import Foundation
             }
         } catch {
             if !Task.isCancelled, token.generationID == currentGenerationID {
+                if case AutospeakError.privacyBlocked = error {
+                    clearMemory()
+                    return false
+                }
                 revokeCurrentBundle()
                 lastErrorMessage = "Couldn’t verify the latest message. Refresh to try again."
                 updateStatus()
@@ -2231,7 +2311,8 @@ import Foundation
         case .passThrough:
             switch event {
             case .escape, .returnOrEnter, .otherPrintableOrEditingKey, .mouseClick, .scrollOrWindowMoved:
-                if isBusy { dismiss() }
+                if event == .escape, let reply = unverifiedReply { dismissedFingerprint = reply.key.input }
+                if isBusy || awaitingReplyVerification { dismiss() }
             default: break
             }
         }

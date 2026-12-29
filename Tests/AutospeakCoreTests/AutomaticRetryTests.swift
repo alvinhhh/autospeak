@@ -22,6 +22,8 @@ import XCTest
 @MainActor private final class RetryChat: WindowContextCapturing, TextInserting {
     var messages: [ChatMessage] = [.init("Which museum should we visit?", author: .other, id: "one")]
     var screenText: String?
+    var denied = false
+    var onUnavailable: (() -> Void)?
     var unavailableReads = 0
     var emptyReads = 0
     private let patch = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
@@ -29,8 +31,10 @@ import XCTest
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
 
     func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
+        if denied { throw AutospeakError.privacyBlocked("Access denied") }
         if unavailableReads > 0 {
             unavailableReads -= 1
+            onUnavailable?()
             throw AutospeakError.captureUnavailable("Cannot verify messages")
         }
         if emptyReads > 0 {
@@ -260,37 +264,173 @@ final class AutomaticRetryTests: XCTestCase {
         }
     }
 
-    @MainActor func testFailureAfterInferenceCountsButInitialCaptureFailuresDoNot() async {
+    @MainActor func testCompletedReplyWaitsForTheExactPageWithoutRunningInferenceAgain() async {
         for local in [false, true] {
             let s = RetryScenario(localModel: local)
+            let c = s.coordinator
             s.chat.unavailableReads = 3
             await s.begin()
             await s.poll(at: 1)
             await s.poll(at: 2)
             XCTAssertTrue(s.backend.requests.isEmpty)
-            s.backend.onResult = { [chat = s.chat] in chat.unavailableReads = 2 }
+            s.backend.onResult = { [chat = s.chat] in chat.unavailableReads = 3 }
             await s.poll(at: 3)
             XCTAssertEqual(s.backend.requests.count, 1)
-            XCTAssertNil(s.coordinator.activeDisplayedToken)
-            await s.poll(at: 9)
-            XCTAssertEqual(s.backend.requests.count, 2)
-            await assertStopped(s, attempts: 2)
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertNil(c.currentBundle)
+            XCTAssertEqual(c.keyAction(for: .tab(modifiers: [])), .passThrough)
+            await s.poll(at: 3.2)
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertNil(c.currentBundle)
+            XCTAssertFalse(c.isBusy)
             s.backend.onResult = nil
-            await s.coordinator.handleKeyEvent(.keyR(modifiers: .option))
-            XCTAssertEqual(s.backend.requests.count, 3)
-            XCTAssertNotNil(s.coordinator.activeGhostText)
+            await s.poll(at: 3.6)
+            XCTAssertEqual(c.activeGhostText, "the art museum")
+            XCTAssertEqual(c.activeDisplayedToken?.text, "the art museum")
+            XCTAssertNil(c.lastErrorMessage)
+            for time in [9.0, 301, 602] { await s.poll(at: time) }
+            XCTAssertEqual(s.backend.requests.count, 1)
+            XCTAssertEqual(c.requestCount, local ? 0 : 1)
+            XCTAssertEqual(c.localModelRequestCount, local ? 1 : 0)
         }
     }
 
-    @MainActor func testEmptyListDuringEveryFinalReadDoesNotKeepStartingPaidRequests() async {
+    @MainActor func testEmptyListDuringFinalReadAndNextPollCannotExposeOrLoseAReply() async {
+        let s = RetryScenario(localModel: false)
+        s.backend.onResult = { [chat = s.chat] in chat.emptyReads = 3 }
+        await s.begin()
+        XCTAssertNil(s.coordinator.activeDisplayedToken)
+        await s.poll(at: 0.5)
+        XCTAssertNil(s.coordinator.activeDisplayedToken)
+        await s.poll(at: 6)
+        XCTAssertEqual(s.coordinator.activeGhostText, "the art museum")
+        XCTAssertEqual(s.cli.requests.count, 1)
+    }
+
+    @MainActor func testRecoveryRejectsChangedRowsAndStopsWhenTheEditorIsNoLongerEligible() async {
+        enum Change: CaseIterable {
+            case sent, replaced, changed, edited, away, denied, pressure, clear, escape, settings, refresh
+        }
+        for change in Change.allCases {
+            let s = RetryScenario(localModel: false)
+            let c = s.coordinator
+            s.backend.onResult = { [chat = s.chat] in chat.unavailableReads = 2 }
+            await s.begin()
+            XCTAssertTrue(c.awaitingReplyVerification, "\(change)")
+            s.backend.onResult = nil
+            // A new request can run for a new input, but it cannot produce the old answer.
+            s.backend.emptyOutput = true
+            switch change {
+            case .sent: s.chat.messages.append(.init("all set", author: .me, id: "sent"))
+            case .replaced: s.chat.messages = [.init("Which museum should we visit?", author: .other, id: "replacement")]
+            case .changed: s.chat.messages = [.init("Which gallery?", author: .other, id: "one")]
+            case .edited: await c.handleFocusUpdate(s.snapshot("the art"))
+            case .away: c.leaveForAnotherApp()
+            case .denied: s.chat.denied = true
+            case .pressure: c.releaseUnusedMemory()
+            case .clear: c.clearMemory()
+            case .escape: _ = await c.handleKeyEvent(.escape)
+            case .settings: c.config.providerModel = "model-two"
+            case .refresh: _ = await c.handleKeyEvent(.keyR(modifiers: .option))
+            }
+            await s.poll(at: 1)
+            XCTAssertFalse(c.awaitingReplyVerification, "\(change)")
+            XCTAssertNil(c.activeGhostText, "\(change)")
+            XCTAssertNil(c.activeDisplayedToken, "\(change)")
+            if change == .sent || change == .escape {
+                await s.poll(at: 60)
+                XCTAssertEqual(s.backend.requests.count, 1, "\(change)")
+            }
+        }
+    }
+
+    @MainActor func testDraftRecoveryKeepsOnlyASuffixForTheSameDraft() async {
+        for edited in [false, true] {
+            let s = RetryScenario(localModel: true)
+            let c = s.coordinator
+            s.backend.onResult = { [chat = s.chat] in chat.unavailableReads = 1 }
+            await s.begin("i could")
+            XCTAssertTrue(c.awaitingReplyVerification)
+            XCTAssertNil(c.activeDisplayedToken)
+            s.backend.onResult = nil
+            if edited {
+                s.backend.emptyOutput = true
+                await c.handleFocusUpdate(s.snapshot("i could go"))
+            }
+            await s.poll(at: 1)
+            XCTAssertFalse(c.awaitingReplyVerification)
+            if edited {
+                XCTAssertNil(c.activeDisplayedToken)
+            } else {
+                XCTAssertEqual(c.activeGhostText, " go tomorrow")
+                XCTAssertEqual(s.backend.requests.count, 1)
+            }
+        }
+    }
+
+    @MainActor func testPrivacyBoundaryDuringFinalReadCannotRestoreCompletedWork() async {
+        for gaps in [1, 2] {
+            let s = RetryScenario(localModel: false)
+            let c = s.coordinator
+            s.backend.onResult = { [chat = s.chat] in chat.unavailableReads = gaps }
+            s.chat.onUnavailable = { [weak c] in c?.discardPreparedReplies() }
+            await s.begin()
+            XCTAssertFalse(c.awaitingReplyVerification)
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertNil(c.currentBundle)
+            XCTAssertNil(c.activeSnapshot)
+            XCTAssertNil(c.contextSummary)
+            s.chat.unavailableReads = 0
+            s.backend.onResult = nil
+            await s.poll(at: 1)
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertEqual(s.backend.requests.count, 1)
+            await s.begin()
+            XCTAssertEqual(s.backend.requests.count, 2)
+            XCTAssertNotNil(c.activeDisplayedToken)
+        }
+    }
+
+    @MainActor func testDeniedCaptureDropsTheActiveChatDuringVerificationOrTab() async throws {
+        for stage in ["initial", "final", "recovery", "tab"] {
+            let s = RetryScenario(localModel: false)
+            let c = s.coordinator
+            if stage == "initial" { s.chat.denied = true }
+            if stage == "final" { s.backend.onResult = { [chat = s.chat] in chat.denied = true } }
+            if stage == "recovery" { s.backend.onResult = { [chat = s.chat] in chat.unavailableReads = 2 } }
+            await s.begin()
+            if stage == "recovery" {
+                XCTAssertTrue(c.awaitingReplyVerification)
+                s.chat.denied = true
+                await s.poll(at: 1)
+            }
+            if stage == "tab" {
+                let token = try XCTUnwrap(c.activeDisplayedToken)
+                s.chat.denied = true
+                let inserted = await c.acceptDisplayedSuggestion(token)
+                XCTAssertFalse(inserted)
+            }
+            XCTAssertFalse(c.isBusy, stage)
+            XCTAssertNil(c.activeSnapshot, stage)
+            XCTAssertNil(c.currentBundle, stage)
+            XCTAssertNil(c.contextSummary, stage)
+            XCTAssertFalse(c.awaitingReplyVerification, stage)
+            XCTAssertEqual(s.backend.requests.count, stage == "initial" ? 0 : 1, stage)
+        }
+    }
+
+    @MainActor func testUnverifiableRepliesStillLimitRepeatedPaidRequestsAfterExpiry() async {
         let s = RetryScenario(localModel: false)
         s.backend.onResult = { [chat = s.chat] in chat.emptyReads = 2 }
         await s.begin()
-        await s.poll(at: 4.99)
         XCTAssertEqual(s.cli.requests.count, 1)
-        await s.poll(at: 5)
+        await s.poll(at: 120)
         await assertStopped(s, attempts: 2)
         XCTAssertNil(s.coordinator.activeDisplayedToken)
+        s.backend.onResult = nil
+        await s.coordinator.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(s.cli.requests.count, 3)
+        XCTAssertNotNil(s.coordinator.activeGhostText)
     }
 
     @MainActor func testFailedFinalReadDoesNotDelayANewTurnBeyondTheConfiguredInterval() async {
@@ -309,6 +449,25 @@ final class AutomaticRetryTests: XCTestCase {
             XCTAssertNotNil(s.coordinator.activeDisplayedToken)
             XCTAssertNil(s.coordinator.lastErrorMessage)
         }
+    }
+
+    @MainActor func testWaitingForThePageDoesNotRestartTheProviderInterval() async {
+        let s = RetryScenario(localModel: false)
+        s.coordinator.config.minimumRequestIntervalSeconds = 2
+        s.backend.onResult = { [chat = s.chat] in chat.unavailableReads = 3 }
+        await s.begin()
+        XCTAssertTrue(s.coordinator.awaitingReplyVerification)
+        s.backend.onResult = nil
+        await s.poll(at: 1)
+        XCTAssertTrue(s.coordinator.awaitingReplyVerification)
+        await s.poll(at: 1.3)
+        XCTAssertEqual(s.coordinator.activeGhostText, "the art museum")
+        XCTAssertEqual(s.backend.requests.count, 1)
+        s.chat.messages.append(.init("What time?", author: .other, id: "next"))
+        await s.poll(at: 1.99)
+        XCTAssertEqual(s.backend.requests.count, 1)
+        await s.poll(at: 2)
+        XCTAssertEqual(s.backend.requests.count, 2)
     }
 
     @MainActor func testRecoveryOnlyReopensRelevantFailuresAndNeverStartsWorkItself() async {

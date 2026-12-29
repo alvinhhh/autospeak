@@ -9,9 +9,14 @@ import AutospeakCore
   var failReadbackAfter: AsyncStream<Void>?
   var inserts: [String] = []
   var message = "What did you think of the show?"
+  var readsBeforeGap: Int?
 
   func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
-    .init(transcript: "", page: .init(messages: [.init(message, author: .other)]))
+    if let readsBeforeGap {
+      guard readsBeforeGap > 0 else { throw AutospeakError.captureUnavailable("List unavailable") }
+      self.readsBeforeGap = readsBeforeGap - 1
+    }
+    return .init(transcript: "", page: .init(messages: [.init(message, author: .other)]))
   }
 
   func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
@@ -519,6 +524,43 @@ final class KeyboardInterceptorTests: XCTestCase {
     XCTAssertTrue(events.contains(.keyD(modifiers: .option)))
     XCTAssertTrue(events.contains(.keyR(modifiers: .option)))
     XCTAssertEqual(second.activeSnapshot?.focusToken, b.focusToken)
+  }
+
+  @MainActor func testUnverifiedReplyPassesKeysThroughAndRetiresOnInput() async throws {
+    for keyCode: CGKeyCode in [53, 51, 36, 48] {
+      let field = FocusedComposerSnapshot(
+        bundleIdentifier: "com.apple.MobileSMS", appName: "Messages", windowTitle: "Chat", windowID: 1,
+        windowFrameAX: CGRect(x: 0, y: 0, width: 900, height: 650),
+        inputFrameAX: CGRect(x: 100, y: 400, width: 620, height: 40),
+        axRole: "AXTextField", isSecureField: false, isEmpty: true, placeholderValue: "iMessage", processID: 47)
+      let editor = TestComposer()
+      editor.readsBeforeGap = 1
+      var config = AutospeakConfig(debounceSeconds: 0)
+      config.conversation.instantSuggestions = false
+      let c = AutospeakCoordinator(config: config, backend: MockSuggestionBackend(), capturer: editor, inserter: editor)
+      await c.handleFocusUpdate(field)
+      await c.pollCaptureIfNeeded()
+      XCTAssertTrue(c.awaitingReplyVerification)
+      XCTAssertFalse(c.isBusy)
+      XCTAssertTrue(c.currentDisplayedTokens.isEmpty)
+      let key = XCTestExpectation(description: "Pass the key to the editor and retire the hidden reply")
+      key.assertForOverFulfill = true
+      let state = TapState { delivery in
+        XCTAssertNil(delivery.acceptedKey)
+        XCTAssertNil(delivery.expectedToken)
+        _ = await c.handleKeyEvent(delivery.event, expectedDetailsSession: delivery.expectedDetailsSession,
+                                   sendOrigin: delivery.sendOrigin)
+        key.fulfill()
+      }
+      state.updateFixture(c, enabled: true, ghostRendered: false, isGhostTruncated: false,
+                          activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+      XCTAssertEqual(try Self.key(state, keyCode), Int64(keyCode))
+      XCTAssertEqual(try Self.key(state, keyCode, .keyUp), Int64(keyCode))
+      let result = await XCTWaiter.fulfillment(of: [key], timeout: 2)
+      XCTAssertEqual(result, .completed)
+      XCTAssertFalse(c.awaitingReplyVerification)
+      XCTAssertTrue(editor.inserts.isEmpty)
+    }
   }
 
   @MainActor func testIdleEscapeReachesTheDraftAndPassesThrough() async throws {

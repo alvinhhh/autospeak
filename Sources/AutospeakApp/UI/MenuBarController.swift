@@ -678,6 +678,8 @@ struct MenuTickSchedule {
       status = "Settings reset · Run Setup"
     } else if needsSetup || permissionState?.ready == false {
       status = "Setup needed"
+    } else if c.awaitingReplyVerification {
+      status = "Waiting for chat to load"
     } else if c.showingTemporaryReply {
       status = "Local reply · Waiting for \(c.config.provider.title)"
     } else if c.showingLocalFallback {
