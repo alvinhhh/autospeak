@@ -277,6 +277,9 @@ public struct DisplayedSuggestionToken: Equatable, Sendable {
 // MARK: - Suggestions & Details Payloads
 
 public struct ReplySuggestion: Equatable, Codable, Sendable, Identifiable {
+    /// Bound the text carried by one editor input event, excluding any existing draft.
+    public static let maximumInsertionUTF16Count = 1024
+
     public let id: UUID
     public let text: String
     public let tone: String
@@ -522,6 +525,7 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
         set { fullHistoryOnDevice = newValue }
     }
     public var codexTimeoutSeconds: TimeInterval
+    /// Inline preview budget in grapheme clusters. Longer replies open in Details.
     public var maxGhostTextCharacters: Int
     // An absent key in pre-history preferences preserves all existing app and privacy settings.
     private var conversationPreferences: ConversationPreferences?

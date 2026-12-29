@@ -6,7 +6,7 @@ struct LocalReply {
     let fields: [String]
     private let persona: ReplyPersonaStyle
     private let voice: PersonalVoice
-    private let limit: Int
+    private let inlineEnabled: Bool
     private let draft: String
     private let filter: ReplyFilter
     private enum FollowUp: Equatable {
@@ -72,7 +72,7 @@ struct LocalReply {
         }
         self.persona = request.personaStyle
         voice = config.conversation.matchMyStyle && request.hasSpeakerLabels ? request.voice ?? .init() : .init()
-        limit = config.maxGhostTextCharacters
+        inlineEnabled = config.maxGhostTextCharacters > 0
         draft = prefix
         let media = request.targetMedia.flatMap { $0.label == body ? $0 : nil }
         followUp = prefix.isEmpty && media == nil ? Self.personalQuestion(body) : nil
@@ -232,7 +232,9 @@ struct LocalReply {
     }
 
     func bundle(from choices: [String]) -> SuggestionBundle {
+        guard inlineEnabled else { return .init(suggestions: []) }
         var seen = filter.incomingCopies
+        let typed = draft.isEmpty ? nil : DraftCompletion.Prefix(draft)
         let options = choices.prefix(3).compactMap { answer -> String? in
             let candidate: String
             if !draft.isEmpty {
@@ -246,7 +248,7 @@ struct LocalReply {
             var text = draft.isEmpty
                 ? PromptSanitizer.sanitizeGhostSuggestion(candidate, maxCharacters: .max)
                 : PromptSanitizer.sanitizeSingleLinePreserveEmoji(candidate)
-            guard text.count <= limit else { return nil }
+            guard text.utf16.count <= ReplySuggestion.maximumInsertionUTF16Count else { return nil }
             if draft.isEmpty, text.lowercased().hasPrefix("hey, ") { text.removeFirst(5) }
             guard !text.isEmpty else { return nil }
             let key = text.lowercased()
@@ -254,11 +256,11 @@ struct LocalReply {
                 text = key
                 if text.hasSuffix("."), !text.hasSuffix("..") { text.removeLast() }
             }
-            if !draft.isEmpty {
+            if let typed {
                 let prefix = fields[3]
                 let join = candidate.first?.isWhitespace == true ? " " : ""
                 let full = prefix + join + voice.render(text, persona: persona, suffix: true)
-                guard DraftCompletion.suffix(of: full, after: draft) != nil,
+                guard typed.suffix(of: full) != nil,
                       filter.accepts(answer, as: full) else { return nil }
                 text = full
             } else {
@@ -273,7 +275,8 @@ struct LocalReply {
         // even recreating the original incoming text.
         var displayed = filter.incomingCopies
         let replies = draft.isEmpty ? voice.ranked(options).map { voice.render($0, persona: persona) }
-            .filter { displayed.insert(ReplyFilter.identity($0)).inserted } : options
+            .filter { $0.utf16.count <= ReplySuggestion.maximumInsertionUTF16Count &&
+                displayed.insert(ReplyFilter.identity($0)).inserted } : options
         return .init(suggestions: replies.map { ReplySuggestion(text: $0, tone: "") })
     }
 }

@@ -21,7 +21,8 @@ final class AcceptedKeyText: Sendable {
   }
 
   private static func canInsert(_ text: String) -> Bool {
-    !text.isEmpty && text.utf16.count <= 1024 && DraftCompletion.cleanInsertion(text, continuing: true) == text
+    !text.isEmpty && text.utf16.count <= ReplySuggestion.maximumInsertionUTF16Count
+      && DraftCompletion.cleanInsertion(text, continuing: true) == text
   }
 
   func authorize(_ text: String, processID pid: Int32) -> Bool {

@@ -236,7 +236,7 @@ struct MenuTickSchedule {
   private var quickPollTask: Task<Void, Never>?
   private var nextPoll = Date.distantPast
   private var pollNumber: UInt64 = 0
-  private var lastRender: (text: String, snapshot: FocusedComposerSnapshot, image: CGImage?, tabHint: Bool)?
+  private var lastRender: (text: String, snapshot: FocusedComposerSnapshot, image: CGImage?, tabHint: Bool, maxCharacters: Int)?
 
   init(mock: MockSuggestionBackend? = nil, requestPermissionsOnLaunch: Bool = false) {
     Task.detached(priority: .utility) { CodexBackend.reapStaleTempDirectories() }
@@ -619,13 +619,15 @@ struct MenuTickSchedule {
           return
         }
         let tabHint = detailPanel?.panel.isKeyWindow != true && keyboard.canHandleShortcuts(for: snapshot)
+        let maxCharacters = c.config.maxGhostTextCharacters
         if overlay?.isPresented != true || lastRender?.text != text || lastRender?.snapshot != snapshot ||
-            lastRender?.image !== c.latestComposerPatch || lastRender?.tabHint != tabHint {
+            lastRender?.image !== c.latestComposerPatch || lastRender?.tabHint != tabHint ||
+            lastRender?.maxCharacters != maxCharacters {
           let ghost = overlay ?? GhostTextOverlayPanel()
           overlay = ghost
           capture.onFirstComposerCapture = nil
           lastRenderResult = ghost.show(c, displays: tracker.currentDisplayDescriptors(), tabHintEnabled: tabHint)
-          if case .rendered = lastRenderResult { lastRender = (text, snapshot, c.latestComposerPatch, tabHint) }
+          if case .rendered = lastRenderResult { lastRender = (text, snapshot, c.latestComposerPatch, tabHint, maxCharacters) }
           else { lastRender = nil }
         }
       } else {

@@ -52,6 +52,14 @@ final class PromptSanitizerTests: XCTestCase {
         XCTAssertTrue(prompt.contains(closing.replacingOccurrences(of: "</", with: "<")))
     }
 
+    func testBundleWithoutRequestAlsoPreservesFullTextForPreview() {
+        let bundle = SuggestionBundle(suggestions: ["I cannot agree.", "OTP: 482619",
+            String(repeating: "a", count: 1025)].map { .init(text: $0, tone: "") })
+        let preview = PromptSanitizer.sanitizeBundle(bundle, maxGhostCharacters: 5)
+        XCTAssertEqual(preview.suggestions.map(\.text), ["I cannot agree."])
+        XCTAssertTrue(PromptSanitizer.sanitizeBundle(bundle, maxGhostCharacters: 0).suggestions.isEmpty)
+    }
+
     func testSingleLineGraphemeLimitEmojiZWJAndBundleCaps() {
         XCTAssertEqual(PromptSanitizer.sanitizeGhostSuggestion(" “é\n\t\r\u{2028}\u{2029}\u{0085}go\u{200b}\u{202e}\0 now” ", maxCharacters: 4), "é go")
         XCTAssertEqual(PromptSanitizer.sanitizeGhostSuggestion("‘hello’", maxCharacters: 20), "hello")

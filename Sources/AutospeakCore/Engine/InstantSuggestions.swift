@@ -8,7 +8,8 @@ enum InstantSuggestions {
     }
 
     static func suggest(in history: ConversationHistory, draft: String?, config: AutospeakConfig) -> SuggestionBundle? {
-        guard config.conversation.instantSuggestions, config.personaStyle != .custom else { return nil }
+        guard config.conversation.instantSuggestions, config.personaStyle != .custom,
+              config.maxGhostTextCharacters > 0 else { return nil }
         let latest = history.turns.last
         guard draft != nil || (!history.latestIsOutgoing && latest?.author.isIncoming == true) else { return nil }
         if latest?.text.contains("[REDACTED]") == true { return nil }
@@ -63,11 +64,10 @@ enum InstantSuggestions {
         } else {
             completions = originals()
         }
-        let prefixLength = draft?.count ?? 0
         var seen: Set<String> = []
         var best: [ReplySuggestion] = []
         for text in completions {
-            guard !text.isEmpty, text.count - prefixLength <= config.maxGhostTextCharacters, seen.insert(text.lowercased()).inserted,
+            guard !text.isEmpty, seen.insert(text.lowercased()).inserted,
                   text.lowercased() != latest?.text.lowercased(),
                   !PrivacyGuard().containsSensitivePatterns(in: text) else { continue }
             if let draft, DraftCompletion.suffix(of: text, after: draft) == nil { continue }

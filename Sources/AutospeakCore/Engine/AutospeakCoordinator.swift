@@ -93,7 +93,7 @@ import Foundation
     public var activeGhostText: String? {
         // Keep the existing unfocused preview drawable across a focus change.
         // Its keyboard tokens still require a completed check.
-        guard isGhostVisible, canUseDisplayedReplies ||
+        guard isGhostVisible, config.maxGhostTextCharacters > 0, canUseDisplayedReplies ||
                 (showingTemporaryReply && isCheckingPage && activeSnapshot?.hasKeyboardFocus == false),
               bundleGenerationID == currentGenerationID,
               activeSnapshot?.canSuggestInline == true,
@@ -1786,11 +1786,15 @@ import Foundation
         var machine = KeyboardStateMachine()
         machine.isAllowedContext = activeApp != nil
         machine.canInsertInline = activeSnapshot?.canSuggestInline == true && activeSnapshot?.hasKeyboardFocus == true
-        machine.isGhostVisible = isGhostVisible && canUseDisplayedReplies && bundleGenerationID == currentGenerationID
-        machine.isGhostTruncated = isGhostTruncated
+        machine.isGhostVisible = isGhostVisible && canUseDisplayedReplies && config.maxGhostTextCharacters > 0 &&
+            bundleGenerationID == currentGenerationID
         machine.isDetailsOpen = isDetailsOpen
         machine.selectedSuggestionIndex = selectedSuggestionIndex
         machine.suggestions = (bundleGenerationID == currentGenerationID && canUseDisplayedReplies) ? (currentBundle?.suggestions.map(\.text) ?? []) : []
+        if machine.isGhostVisible, event == .tab(modifiers: []), machine.suggestions.indices.contains(selectedSuggestionIndex) {
+            machine.isGhostTruncated = isGhostTruncated ||
+                machine.suggestions[selectedSuggestionIndex].count > config.maxGhostTextCharacters
+        }
         return machine.handle(event)
     }
 

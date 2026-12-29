@@ -71,13 +71,15 @@ final class LocalDraftBoundaryTests: XCTestCase {
         }
     }
 
-    func testSuffixLimitCountsPreservedQuotes() throws {
+    func testSuffixKeepsQuotedTextForPreviewBeyondTheInlineLimit() throws {
         let draft = "lo llamo "
         let answer = "lo llamo 'amor'"
         let accepted = try reply(draft: draft, limit: 6).bundle(from: [answer])
         XCTAssertEqual(accepted.suggestions.map(\.text), [answer])
         XCTAssertEqual(DraftCompletion.continuations(accepted, after: draft).suggestions.map(\.text), ["'amor'"])
-        let rejected = try reply(draft: draft, limit: 5).bundle(from: [answer])
+        let preview = try reply(draft: draft, limit: 5).bundle(from: [answer])
+        XCTAssertEqual(DraftCompletion.continuations(preview, after: draft).suggestions.map(\.text), ["'amor'"])
+        let rejected = try reply(draft: draft, limit: 0).bundle(from: [answer])
         XCTAssertTrue(rejected.suggestions.isEmpty)
         XCTAssertTrue(DraftCompletion.continuations(rejected, after: draft).suggestions.isEmpty)
     }

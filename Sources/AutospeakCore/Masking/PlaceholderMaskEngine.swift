@@ -339,10 +339,11 @@ public struct PlaceholderMaskEngine: Sendable {
     public func renderOverlayImageDetailed(
         plan: GhostOverlayRenderPlan,
         ghostText: String,
-        composerPatchImage: CGImage? = nil
+        composerPatchImage: CGImage? = nil,
+        maxCharacters: Int = .max
     ) throws -> RenderedGhostOverlay {
         let input = try prepareOverlay(plan: plan, composerPatchImage: composerPatchImage)
-        return try renderOverlayImageDetailed(input, ghostText: ghostText)
+        return try renderOverlayImageDetailed(input, ghostText: ghostText, maxCharacters: maxCharacters)
     }
 
     /// Validated geometry and just the background colors that can affect the mask.
@@ -417,7 +418,11 @@ public struct PlaceholderMaskEngine: Sendable {
         return .init(plan: plan, width: w, height: h, text: rect, mask: mask, gradient: gradient)
     }
 
-    public func renderOverlayImageDetailed(_ input: OverlayInput, ghostText: String) throws -> RenderedGhostOverlay {
+    public func renderOverlayImageDetailed(
+        _ input: OverlayInput,
+        ghostText: String,
+        maxCharacters: Int = .max
+    ) throws -> RenderedGhostOverlay {
         let plan = input.plan, size = plan.overlayFrameAppKit.size
         let w = input.width, h = input.height, rect = input.text, mask = input.mask
         let ctx = try bitmap(w, h)
@@ -506,13 +511,19 @@ public struct PlaceholderMaskEngine: Sendable {
                 ?? TabHint.layout(after: end, in: rect, scale: 1)
         }
         let clean = DraftCompletion.cleanInsertion(ghostText, continuing: mask.isNull)
-        var wasTruncated = false
+        var wasTruncated = !clean.isEmpty && maxCharacters <= 0
         var didDrawText = false
         var tabHintFrame: CGRect?
-        if !clean.isEmpty {
-            let full = fit(clean)
-            wasTruncated = full == nil
-            if let visible = full ?? truncatedPrefix(clean) {
+        if !clean.isEmpty, maxCharacters > 0 {
+            // Count composed characters before shaping, keeping the default
+            // unlimited path free of an extra traversal or string copy.
+            let prefix = maxCharacters == .max ? clean[...] : clean.prefix(maxCharacters)
+            let exceedsLimit = prefix.endIndex != clean.endIndex
+            let text = exceedsLimit ? String(prefix) : clean
+            let full = exceedsLimit ? nil : fit(text)
+            wasTruncated = exceedsLimit || full == nil
+            let ellipsized = exceedsLimit ? fit(text + "…") : nil
+            if let visible = full ?? ellipsized ?? truncatedPrefix(text) {
                 var ascent: CGFloat = 0, descent: CGFloat = 0
                 _ = CTLineGetTypographicBounds(visible.line, &ascent, &descent, nil)
                 let baseline = plan.baseline.flatMap { $0.isFinite && $0 > rect.minY && $0 < rect.maxY ? $0 : nil }

@@ -39,7 +39,7 @@ public enum DraftCompletion {
                 guard tail.first?.isWhitespace == true else { return nil }
                 tail = tail.drop(while: \.isWhitespace)
             }
-            guard !tail.isEmpty else { return nil }
+            guard !tail.isEmpty, tail.utf16.count <= ReplySuggestion.maximumInsertionUTF16Count else { return nil }
             // Providers check the whole suggestion. If the editor kept any
             // extra spaces or hidden characters, check that exact join too.
             if !full[..<tail.startIndex].utf8.elementsEqual(original.utf8) {

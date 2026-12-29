@@ -952,9 +952,7 @@ public final class CodexBackend: SuggestionBackend, Sendable {
                   replies.allSatisfy({ Set($0.keys) == ["text", "tone"] }) {
             bundle = try decodeLabeledResponse(data, object: obj, inline: inline)
         } else { throw invalid }
-        let prefixLength = request.draftPrefix?.count ?? 0
-        let limit = min(Int.max - prefixLength, max(0, cfg.maxGhostTextCharacters)) + prefixLength
-        let clean = PromptSanitizer.sanitizeBundle(bundle, maxGhostCharacters: limit, request: request)
+        let clean = PromptSanitizer.sanitizeBundle(bundle, maxGhostCharacters: cfg.maxGhostTextCharacters, request: request)
         guard !clean.suggestions.isEmpty || (request.mode == .steerOrAsk && clean.answerToUserQuestion != nil) else { throw invalid }
         if cfg.provider == .codex { RuntimeDiagnostics.record("Codex", "Validated suggestion response") }
         else { RuntimeDiagnostics.record("CLI", "Validated suggestion response") }

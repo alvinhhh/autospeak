@@ -160,17 +160,21 @@ public struct PromptSanitizer: Sendable {
         let draft = request?.draftPrefix.flatMap { $0.isEmpty ? nil : DraftCompletion.Prefix($0) }
         var seen = filter?.incomingCopies ?? []
         let sanitizedSuggestions: [ReplySuggestion] = bundle.suggestions.prefix(maxSuggestions).compactMap { item in
-            let full = suggestionLine(item.text, draft: draft)
-            guard !full.isEmpty else { return nil }
-            let text = String(full.prefix(max(0, maxGhostCharacters))).trimmingCharacters(in: .whitespaces)
-            guard !text.isEmpty, text == full || !privacy.containsSensitivePatterns(in: text) else { return nil }
+            // Truncation can reverse the meaning of a reply. Only the overlay
+            // may shorten it, with an ellipsis and a full preview before insertion.
+            guard maxGhostCharacters > 0 else { return nil }
+            let text = suggestionLine(item.text, draft: draft)
+            guard !text.isEmpty else { return nil }
+            if let draft {
+                guard draft.suffix(of: text) != nil else { return nil }
+            } else {
+                guard text.utf16.count <= ReplySuggestion.maximumInsertionUTF16Count else { return nil }
+            }
             if let filter {
-                guard filter.accepts(item.text, as: full),
-                      text == full || !filter.incomingCopies.contains(ReplyFilter.identity(full)) else { return nil }
-                if let draft, draft.suffix(of: text) == nil { return nil }
+                guard filter.accepts(item.text, as: text) else { return nil }
                 let key = ReplyFilter.identity(text)
                 guard !key.isEmpty, seen.insert(key).inserted else { return nil }
-            } else if privacy.containsSensitivePatterns(in: item.text) || privacy.containsSensitivePatterns(in: full) {
+            } else if privacy.containsSensitivePatterns(in: item.text) || privacy.containsSensitivePatterns(in: text) {
                 return nil
             }
             return ReplySuggestion(id: item.id, text: text, tone: scrub(item.tone, 80))

@@ -135,6 +135,108 @@ final class PlaceholderMaskEngineTests: XCTestCase {
         }
     }
 
+    func testCharacterLimitRendersLogicalPrefixAndEllipsisInWideField() throws {
+        let cases = [
+            ("I cannot agree", "I can"),
+            ("go 👩🏽‍💻 tomorrow", "go 👩🏽‍💻"),
+            ("明日👍🏾 later", "明日👍🏾"),
+            ("ok שלום tomorrow", "ok שלום"),
+            ("e\u{301}🇺🇸👨‍👩‍👧‍👦 later", "e\u{301}🇺🇸👨‍👩‍👧‍👦")
+        ]
+        for scale: CGFloat in [1, 1.5, 2] {
+            for draft in [nil, "maybe"] {
+                let plan = try compactPlan(.discord, width: 1000, scale: scale, draft: draft)
+                let input = try engine.prepareOverlay(plan: plan, composerPatchImage: nil)
+                let expectedPlan = try compactPlan(.discord, width: 1000, scale: scale, draft: draft,
+                                                   tabHintEnabled: false)
+                for (text, prefix) in cases {
+                    let full = try engine.renderOverlayImageDetailed(plan: plan, ghostText: text)
+                    XCTAssertFalse(full.wasTruncated)
+                    XCTAssertNotNil(full.tabHintFrame)
+                    let expected = try engine.renderOverlayImageDetailed(plan: expectedPlan, ghostText: prefix + "…")
+                    XCTAssertFalse(expected.wasTruncated)
+                    let limited = try engine.renderOverlayImageDetailed(plan: plan, ghostText: text,
+                                                                         maxCharacters: prefix.count)
+                    let prepared = try engine.renderOverlayImageDetailed(input, ghostText: text,
+                                                                          maxCharacters: prefix.count)
+                    let expectedPixels = try XCTUnwrap(expected.image.dataProvider?.data) as Data
+                    for result in [limited, prepared] {
+                        XCTAssertTrue(result.wasTruncated)
+                        XCTAssertTrue(result.didDrawText)
+                        XCTAssertNil(result.tabHintFrame)
+                        XCTAssertEqual(result.image.width, full.image.width)
+                        XCTAssertEqual(result.image.height, full.image.height)
+                        XCTAssertEqual(try XCTUnwrap(result.image.dataProvider?.data) as Data, expectedPixels)
+                    }
+                }
+            }
+        }
+    }
+
+    func testExactAndExtremeCharacterLimitsPreserveCompleteCleanTextAndHint() throws {
+        let text = "go 👩🏽‍💻e\u{301}🇺🇸"
+        let plan = try compactPlan(.discord, width: 1000)
+        let expected = try engine.renderOverlayImageDetailed(plan: plan, ghostText: text)
+        XCTAssertFalse(expected.wasTruncated)
+        XCTAssertNotNil(expected.tabHintFrame)
+        let expectedPixels = try XCTUnwrap(expected.image.dataProvider?.data) as Data
+        for limit in [text.count, text.count + 1, Int.max - 1, Int.max] {
+            let result = try engine.renderOverlayImageDetailed(plan: plan, ghostText: "  " + text + "  ",
+                                                               maxCharacters: limit)
+            XCTAssertFalse(result.wasTruncated)
+            XCTAssertTrue(result.didDrawText)
+            XCTAssertEqual(result.tabHintFrame, expected.tabHintFrame)
+            XCTAssertEqual(try XCTUnwrap(result.image.dataProvider?.data) as Data, expectedPixels)
+        }
+    }
+
+    func testNonpositiveCharacterLimitsDrawNoGhostOrHint() throws {
+        for draft in [nil, "maybe"] {
+            let plan = try compactPlan(.discord, draft: draft)
+            let expected = try engine.renderOverlayImageDetailed(plan: plan, ghostText: "")
+            let expectedPixels = try XCTUnwrap(expected.image.dataProvider?.data) as Data
+            for limit in [0, -1, Int.min] {
+                for (text, truncated) in [("I cannot agree", true), ("", false), (" \n\t ", false)] {
+                    let result = try engine.renderOverlayImageDetailed(plan: plan, ghostText: text,
+                                                                       maxCharacters: limit)
+                    XCTAssertEqual(result.wasTruncated, truncated)
+                    XCTAssertFalse(result.didDrawText)
+                    XCTAssertNil(result.tabHintFrame)
+                    XCTAssertEqual(try XCTUnwrap(result.image.dataProvider?.data) as Data, expectedPixels)
+                }
+            }
+        }
+    }
+
+    func testCharacterLimitStillFitsPrefixAndEllipsisToNarrowField() throws {
+        let prefix = "go 👩🏽‍💻"
+        let font = ComposerTypography.font(for: try compactPlan(.discord))
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: prefix + "…", attributes: [
+            .init(kCTFontAttributeName as String): font
+        ]))
+        let width = CGFloat(ceil(CTLineGetTypographicBounds(line, nil, nil, nil))) + 7
+        for scale: CGFloat in [1, 1.5, 2] {
+            let plan = try compactPlan(.discord, width: width, scale: scale)
+            let expected = try engine.renderOverlayImageDetailed(plan: plan, ghostText: prefix + "…")
+            XCTAssertFalse(expected.wasTruncated)
+            let result = try engine.renderOverlayImageDetailed(plan: plan, ghostText: prefix + "👨‍👩‍👧‍👦 later",
+                                                               maxCharacters: prefix.count + 2)
+            XCTAssertTrue(result.wasTruncated)
+            XCTAssertTrue(result.didDrawText)
+            XCTAssertNil(result.tabHintFrame)
+            XCTAssertEqual(try XCTUnwrap(result.image.dataProvider?.data) as Data,
+                           try XCTUnwrap(expected.image.dataProvider?.data) as Data)
+        }
+        let tiny = try plan(.discord, width: 70)
+        let expected = try engine.renderOverlayImageDetailed(plan: tiny, ghostText: "")
+        let result = try engine.renderOverlayImageDetailed(plan: tiny, ghostText: "I cannot agree", maxCharacters: 5)
+        XCTAssertTrue(result.wasTruncated)
+        XCTAssertFalse(result.didDrawText)
+        XCTAssertNil(result.tabHintFrame)
+        XCTAssertEqual(try XCTUnwrap(result.image.dataProvider?.data) as Data,
+                       try XCTUnwrap(expected.image.dataProvider?.data) as Data)
+    }
+
     func testDiscordStyleStaysFixedAcrossTallChannelNamesAndTyping() throws {
         var plans: [GhostOverlayRenderPlan] = []
         for height in [20, 30, 38] {

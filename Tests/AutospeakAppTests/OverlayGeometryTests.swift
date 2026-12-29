@@ -56,6 +56,87 @@ final class OverlayGeometryTests: XCTestCase {
         }
     }
 
+    @MainActor func testCharacterLimitChangesReplaceCachedBitmapAndTruncationState() async throws {
+        for app in [SupportedChatApp.discord, .messages] {
+            // Fictional coordinates and generated pixels only; never inspect displays or AX.
+            let application = NSApplication.shared
+            let display = DisplayDescriptor(id: 1,
+                appKitFrame: CGRect(x: 1_000_000, y: 0, width: 2_000, height: 1_100),
+                scaleFactor: 2, isPrimary: true)
+            let context = try XCTUnwrap(CGContext(data: nil, width: 1_280, height: 112,
+                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.setFillColor(CGColor(srgbRed: 34 / 255, green: 35 / 255, blue: 39 / 255, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+            let patch = try XCTUnwrap(context.makeImage())
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let editor = Editor(patch: patch, now: now)
+            var config = AutospeakConfig(personaStyle: .custom, debounceSeconds: 0,
+                                         minimumRequestIntervalSeconds: 0)
+            config.usesLocalModel = false
+            config.temporaryLocalReplies = false
+            config.conversation.automaticSuggestions = true
+            config.conversation.instantSuggestions = true
+            config.conversation.prepareRecentReplies = false
+            let coordinator = AutospeakCoordinator(config: config, backend: editor, capturer: editor,
+                                                   inserter: editor, clock: { now })
+            defer { coordinator.clearMemory() }
+            let box = CGRect(x: display.appKitFrame.minX + 200, y: 794, width: 640, height: 56)
+            let snapshot = FocusedComposerSnapshot(focusToken: UUID(),
+                bundleIdentifier: app == .discord ? "com.hnc.Discord" : "com.apple.MobileSMS",
+                appName: app.displayName, windowTitle: "Limit fixture", windowID: 21,
+                windowFrameAX: CGRect(x: display.appKitFrame.minX + 100, y: 100, width: 1_200, height: 900),
+                inputFrameAX: box,
+                caretFrameAX: CGRect(x: box.minX + 5, y: box.midY - 11, width: 0, height: 22),
+                axRole: app == .messages ? "AXTextField" : "AXTextArea", isSecureField: false,
+                isEmpty: true, draft: nil, placeholderValue: "Message", processID: 42)
+            let existingWindows = Set(application.windows.map { ObjectIdentifier($0) })
+            let panel = GhostTextOverlayPanel()
+            var window: NSWindow?
+            defer { panel.hide(); window?.close() }
+            var previousImage: NSImage?
+            for limit in [140, 5, 140] {
+                coordinator.config.maxGhostTextCharacters = limit
+                await coordinator.handleFocusUpdate(snapshot)
+                await coordinator.pollCaptureIfNeeded()
+                XCTAssertEqual(coordinator.activeGhostText, "maybe tomorrow")
+                XCTAssertTrue(coordinator.latestComposerPatch === patch)
+                let token = try XCTUnwrap(coordinator.activeDisplayedToken)
+                let attempts = panel.renderAttempts
+                let replacements = panel.imageReplacements
+                let result = GhostRenderResult.rendered(wasTruncated: limit == 5)
+                XCTAssertEqual(panel.show(coordinator, displays: [display]), result)
+                XCTAssertEqual(panel.renderAttempts, attempts + 1)
+                XCTAssertEqual(panel.imageReplacements, replacements + 1)
+                window = try XCTUnwrap(application.windows.first {
+                    !existingWindows.contains(ObjectIdentifier($0)) && $0 is NSPanel
+                })
+                let view = try XCTUnwrap(window?.contentView as? NSImageView)
+                let image = try XCTUnwrap(view.image)
+                if let previousImage { XCTAssertFalse(image === previousImage) }
+                let engine = PlaceholderMaskEngine()
+                let plan = try engine.buildRenderPlan(snapshot: snapshot, app: app,
+                    profile: overlayProfile(for: app), displays: [display], composerPatchImage: patch)
+                let input = try engine.prepareOverlay(plan: plan, composerPatchImage: patch)
+                let expected = try engine.renderOverlayImageDetailed(input, ghostText: "maybe tomorrow",
+                                                                     maxCharacters: limit)
+                let bitmap = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+                XCTAssertTrue(CFEqual(try XCTUnwrap(bitmap.dataProvider?.data),
+                                      try XCTUnwrap(expected.image.dataProvider?.data)))
+                for _ in 0..<3 {
+                    XCTAssertEqual(panel.show(coordinator, displays: [display]), result)
+                    XCTAssertTrue(view.image === image)
+                    XCTAssertEqual(panel.renderAttempts, attempts + 1)
+                    XCTAssertEqual(panel.imageReplacements, replacements + 1)
+                    XCTAssertEqual(coordinator.activeGhostText, "maybe tomorrow")
+                    XCTAssertEqual(coordinator.activeDisplayedToken, token)
+                }
+                previousImage = image
+            }
+            XCTAssertEqual(editor.insertions, 0)
+        }
+    }
+
     @MainActor private func checkChanges(app: SupportedChatApp, scale: CGFloat,
                                          initialHeight: CGFloat, initialCaretHeight: CGFloat,
                                          changedHeight: CGFloat, changedCaretHeight: CGFloat,

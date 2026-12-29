@@ -312,16 +312,47 @@ final class ProviderReplyTests: XCTestCase {
         }
     }
 
-    func testDraftLimitsCountComposedEmojiAsOneCharacterAndHandleExtremeLimits() throws {
+    func testDraftLimitsPreserveTheFullReplyForPreviewAndHandleExtremeLimits() throws {
         let draft = "dinner"
         let input = request(draft: draft)
         let payload = ["suggestions": [draft + " 👩🏽‍🍳 sounds good"]]
         for provider in providers {
             let short = try response(payload, for: input, provider: provider, maximumCharacters: 2)
-            XCTAssertEqual(short.suggestions.map(\.text), ["dinner 👩🏽‍🍳"])
+            XCTAssertEqual(short.suggestions.map(\.text), ["dinner 👩🏽‍🍳 sounds good"])
             let full = try response(payload, for: input, provider: provider, maximumCharacters: .max)
             XCTAssertEqual(full.suggestions.map(\.text), ["dinner 👩🏽‍🍳 sounds good"])
             assertRejected(payload, for: input, provider: provider, maximumCharacters: .min)
+        }
+    }
+
+    func testInlineBudgetCannotReverseAnAnswerOrRemoveACondition() throws {
+        for provider in providers {
+            for (draft, answer, limit) in [
+                (nil as String?, "I cannot agree.", 5),
+                ("I ", "I cannot agree.", 3),
+                ("  I  ", "I cannot agree.", 3),
+                ("sounds", "sounds good only if everyone agrees", 5)
+            ] {
+                let input = request(draft: draft)
+                let payload = ["suggestions": [answer]]
+                let result = try response(payload, for: input, provider: provider, maximumCharacters: limit)
+                XCTAssertEqual(result.suggestions.map(\.text), [answer])
+                assertRejected(payload, for: input, provider: provider, maximumCharacters: 0)
+                assertRejected(payload, for: input, provider: provider, maximumCharacters: .min)
+            }
+        }
+    }
+
+    func testEditorLimitCountsOnlyTheActualInsertionAndNeverSplitsAnEmoji() throws {
+        let full = String(repeating: "😀", count: 512)
+        for provider in providers {
+            for draft in ["", "maybe "] {
+                let input = request(draft: draft.isEmpty ? nil : draft)
+                let text = draft + full
+                let result = try response(["suggestions": [text + "?", text]], for: input,
+                                          provider: provider, maximumCharacters: .max)
+                XCTAssertEqual(result.suggestions.map(\.text), [text])
+            }
         }
     }
 

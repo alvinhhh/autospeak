@@ -27,7 +27,7 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
   // weak reference binds the metrics to exactly that patch without retaining it.
   private weak var placeholderPatch: CGImage?
   private var placeholderPlan: GhostOverlayRenderPlan?
-  private var shown: (input: PlaceholderMaskEngine.OverlayInput, text: String, result: GhostRenderResult, glass: CGImage?)?
+  private var shown: (input: PlaceholderMaskEngine.OverlayInput, text: String, maxCharacters: Int, result: GhostRenderResult, glass: CGImage?)?
   private(set) var renderAttempts = 0
   private(set) var imageReplacements = 0
   private(set) var frameRepairs = 0
@@ -63,7 +63,9 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
     // A fresh capture may differ only in the blinking caret. For a solid
     // mask or a draft the plan completely specifies the output pixels.
     let usesGlass = plan.strategy == .verticalGradientClone && !plan.maskRectLocal.isEmpty
-    let same = isPresented && shown?.input.plan == plan && shown?.text == text
+    let maxCharacters = c.config.maxGhostTextCharacters
+    let same = isPresented && shown?.input.plan == plan && shown?.text == text &&
+      shown?.maxCharacters == maxCharacters
     if same, let shown, !usesGlass || reference != nil {
       repairFrame(plan.overlayFrameAppKit, display: true)
       return shown.result
@@ -74,13 +76,13 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
       return shown.result
     }
     renderAttempts += 1
-    guard let rendered = try? engine.renderOverlayImageDetailed(input, ghostText: text), rendered.didDrawText
+    guard let rendered = try? engine.renderOverlayImageDetailed(input, ghostText: text, maxCharacters: maxCharacters), rendered.didDrawText
     else { return failedRender() }
     // Changed rows can still produce identical pixels beneath the text.
     // Keep the full byte comparison as a fallback before replacing the image.
     if same, let shown, let previous = shown.glass?.dataProvider?.data,
        let current = rendered.image.dataProvider?.data, CFEqual(previous, current) {
-      self.shown = (input, text, shown.result, shown.glass)
+      self.shown = (input, text, maxCharacters, shown.result, shown.glass)
       repairFrame(plan.overlayFrameAppKit, display: true)
       return shown.result
     }
@@ -92,7 +94,7 @@ func overlayProfile(for app: SupportedChatApp) -> ComposerVisualProfile {
     if !panel.isVisible { panel.orderFrontRegardless() }
     RuntimeDiagnostics.record("Overlay", "Inline text displayed")
     let result = GhostRenderResult.rendered(wasTruncated: rendered.wasTruncated)
-    shown = (input, text, result, usesGlass ? rendered.image : nil)
+    shown = (input, text, maxCharacters, result, usesGlass ? rendered.image : nil)
     return result
   }
 
