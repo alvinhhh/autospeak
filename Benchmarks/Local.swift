@@ -83,22 +83,25 @@ import Darwin
             // question at the end of a long history remains the target.
             var pidStart: UInt64?
             var initial: [Int: UInt64] = [:], peak: UInt64?
+            var cancellation: (requested: UInt64, acknowledged: UInt64)?
             let check = CommandLine.arguments.contains("--check")
             for (step, count) in [1, 45, 110, 275, 45, 1].enumerated() {
                 let earlier = String(repeating: "[Other] can you bring the blue blanket for the picnic at the lake?\n", count: count)
-                let request = SuggestionRequest(generationID: 1, app: .discord, windowTitle: "Sample",
-                    ocrTranscript: earlier + "[Other] " + samples[5], contextCharacterLimit: 64_000,
+                let question = count == 45 ? "In our fictional story, Miso is a purple otter. What animal is Miso?" : samples[5]
+                let request = SuggestionRequest(generationID: UInt64(step * 2 + 1), app: .discord, windowTitle: "Sample",
+                    ocrTranscript: earlier + "[Other] " + question, contextCharacterLimit: 64_000,
                     mode: .ambientGhost, hasSpeakerLabels: true)
                 let start = DispatchTime.now().uptimeNanoseconds
                 do {
                     let bundle = try await worker.generateSuggestions(for: request)
+                    let received = DispatchTime.now().uptimeNanoseconds
                     guard !bundle.suggestions.isEmpty, let usage = WorkerUsage.memory(in: app) else { exit(1) }
                     if let pidStart, usage.ri_proc_start_abstime != pidStart { exit(1) }
                     pidStart = usage.ri_proc_start_abstime
                     let footprint = usage.ri_phys_footprint
                     let stats: [String: Any] = [
                         "scenario": "local/growth", "priorMessages": count, "step": step + 1,
-                        "ms": Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6,
+                        "ms": Double(received - start) / 1e6,
                         "footprintBytes": footprint, "replies": bundle.suggestions.count
                     ]
                     print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys]), as: UTF8.self))
@@ -111,11 +114,30 @@ import Darwin
                     } else {
                         initial[count] = footprint
                     }
+                    if let times = cancellation {
+                        // The first shorter request must have answered its own
+                        // question, not the abandoned pottery or sandwich prompt.
+                        guard count == 45, bundle.suggestions.contains(where: {
+                            $0.text.lowercased().split(whereSeparator: { !$0.isLetter }).contains("otter")
+                        }) else {
+                            FileHandle.standardError.write(Data("Expected the new answer to identify Miso as an otter.\n".utf8))
+                            exit(1)
+                        }
+                        let wait = Double(times.acknowledged - times.requested) / 1e6
+                        let result: [String: Any] = [
+                            "scenario": "local/cancel", "priorMessages": 275, "nextPriorMessages": count, "ms": wait,
+                            "cancelToCallerMs": wait, "nextReplyMs": Double(received - start) / 1e6,
+                            "cancelToNextReplyMs": Double(received - times.requested) / 1e6,
+                            "recovered": true, "footprintBytes": footprint
+                        ]
+                        print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), as: UTF8.self))
+                        cancellation = nil
+                    }
                     if count == 275 {
                         peak = footprint
-                        // Break off a second long read, then require the original
-                        // worker to answer both shorter requests on this pipe.
-                        let interrupted = SuggestionRequest(generationID: 2, app: .discord, windowTitle: "Sample",
+                        // Interrupt a second long request before measuring the
+                        // original worker's return to the same 45-message chat.
+                        let interrupted = SuggestionRequest(generationID: UInt64(step * 2 + 2), app: .discord, windowTitle: "Sample",
                             ocrTranscript: earlier + "[Other] " + samples[2], contextCharacterLimit: 64_000,
                             mode: .ambientGhost, hasSpeakerLabels: true)
                         let task = Task { try await worker.generateSuggestions(for: interrupted) }
@@ -126,9 +148,7 @@ import Darwin
                             FileHandle.standardError.write(Data("Expected cancellation during the long history read.\n".utf8))
                             exit(1)
                         }
-                        let wait = Double(DispatchTime.now().uptimeNanoseconds - cancelled) / 1e6
-                        let result: [String: Any] = ["scenario": "local/cancel", "priorMessages": count, "ms": wait]
-                        print(String(decoding: try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]), as: UTF8.self))
+                        cancellation = (cancelled, DispatchTime.now().uptimeNanoseconds)
                     }
                 } catch {
                     FileHandle.standardError.write(Data("Local context resize failed.\n".utf8))
@@ -140,7 +160,7 @@ import Darwin
         let chat = Chat()
         let coordinator = AutospeakCoordinator(config: cfg, backend: chat, localBackend: worker, capturer: chat, inserter: chat)
         func millis(_ start: UInt64) -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 }
-        var model = [Double](), cache = [Double](), drafts = [Double]()
+        var model = [Double](), cache = [Double](), drafts = [Double](), partialWords = [Double]()
         var shown = 0, answered = 0, hits = 0, completed = 0, words = 0
         for client in [SupportedChatApp.discord, .messages, .instagram] {
             let focus = UUID()
@@ -192,8 +212,10 @@ import Darwin
             if let text = coordinator.activeGhostText, !text.hasPrefix(" "), text.count > 1 { completed += 1 }
             chat.rows = [.init("can we meet tomorrow?", author: .other, id: "other")]
             let partial = "yeah tomorr"
+            let partialStart = DispatchTime.now().uptimeNanoseconds
             await coordinator.handleFocusUpdate(field(focus, app: client, draft: partial))
             await coordinator.pollCaptureIfNeeded()
+            partialWords.append(millis(partialStart))
             if let text = coordinator.activeGhostText, (partial + text).hasPrefix("yeah tomorrow") { words += 1 }
         }
         let cold = model.removeFirst()
@@ -208,6 +230,7 @@ import Darwin
             "coldMs": cold, "warmMedianMs": median, "warmP95Ms": p95,
             "cacheMedianMs": cache[cache.count / 2], "cacheHits": hits, "shown": shown, "quietAfterSend": answered,
             "drafts": completed, "draftMedianMs": drafts.sorted()[drafts.count / 2], "partialWords": words,
+            "partialWordMedianMs": partialWords.sorted()[partialWords.count / 2],
             "workerCPUms": WorkerUsage.cpuMS(usage), "logicalWrites": usage.ri_logical_writes,
             "footprintBytes": usage.ri_phys_footprint, "residentBytes": usage.ri_resident_size,
             "peakFootprintBytes": usage.ri_lifetime_max_phys_footprint,

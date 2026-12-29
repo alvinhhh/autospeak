@@ -6,10 +6,20 @@ import os
 /// exactly one response, including after cancellation, to keep replies isolated.
 public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.alvin.autospeak.inference", qos: .userInitiated)
+    private typealias Reply = CheckedContinuation<[String], any Error>
+
+    private struct Request {
+        let input: Data
+        let reply: Reply
+        var wakeup: PipeWakeup?
+    }
+
     private struct State {
         var config: AutospeakConfig
         var generation: UInt64 = 0
-        var active: PipeWakeup?
+        // Removing an entry transfers sole ownership of its continuation.
+        // A queued block holds only the id, so cancellation drops its input.
+        var requests: [UUID: Request] = [:]
     }
     private let state: OSAllocatedUnfairLock<State>
     private let launch: @Sendable () throws -> LocalModelWorker
@@ -34,10 +44,11 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
     }
 
     public func updateConfig(_ newValue: AutospeakConfig) {
-        state.withLock {
+        let cancelled = state.withLock {
             $0.config = newValue
-            if !newValue.canUseLocalWorker { invalidate(&$0) }
+            return newValue.canUseLocalWorker ? [] : invalidate(&$0)
         }
+        for reply in cancelled { reply.resume(throwing: CancellationError()) }
     }
 
     public func prewarm() {
@@ -50,7 +61,8 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
     }
 
     public func unload() {
-        state.withLock { invalidate(&$0) }
+        let cancelled = state.withLock { invalidate(&$0) }
+        for reply in cancelled { reply.resume(throwing: CancellationError()) }
     }
 
     private func isCurrent(_ generation: UInt64) -> Bool {
@@ -59,14 +71,19 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
 
     // Queue cleanup before admitting another generation. Wake the blocked
     // exchange directly, since it owns the queue until it finishes.
-    private func invalidate(_ state: inout State) {
+    private func invalidate(_ state: inout State) -> [Reply] {
         state.generation &+= 1
-        state.active?.signal()
+        let replies = state.requests.values.map { request in
+            request.wakeup?.signal()
+            return request.reply
+        }
+        state.requests.removeAll()
         queue.async { [self] in
             idle?.cancel()
             idle = nil
             worker = nil
         }
+        return replies
     }
 
     private func releaseWhenIdle() {
@@ -83,58 +100,58 @@ public final class LocalSuggestionBackend: SuggestionBackend, @unchecked Sendabl
         try Task.checkCancellation()
         guard let turn = LocalReply(request, config: cfg) else { return .init(suggestions: []) }
         let input = try JSONEncoder().encode(turn.input) + Data([10])
-        let cancellation = PipeWakeup()
-        // Until the queue claims the continuation, cancellation can resume
-        // it directly. Once claimed, the worker owns the exchange and drain.
-        typealias Pending = (reply: CheckedContinuation<[String], any Error>, input: Data, wakeup: PipeWakeup)
-        let pending = OSAllocatedUnfairLock<Pending?>(initialState: nil)
-        @Sendable func claim() -> Pending? {
-            pending.withLock { value in
-                defer { value = nil }
-                return value
-            }
-        }
+        let id = UUID()
         let choices: [String] = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                pending.withLock { $0 = (continuation, input, cancellation) }
-                if cancellation.isSignalled {
-                    claim()?.reply.resume(throwing: CancellationError())
-                    return
+                let admitted = state.withLock { state in
+                    guard state.generation == generation, !Task.isCancelled else { return false }
+                    state.requests[id] = Request(input: input, reply: continuation)
+                    queue.async { [self] in perform(id) }
+                    return true
                 }
-                queue.async { [self] in
-                    guard let (continuation, input, cancellation) = claim() else { return }
-                    let admitted = state.withLock { state in
-                        guard state.generation == generation, !cancellation.isSignalled else { return false }
-                        state.active = cancellation
-                        return true
-                    }
-                    guard admitted else { continuation.resume(throwing: CancellationError()); return }
-                    defer {
-                        state.withLock { $0.active = nil }
-                        releaseWhenIdle()
-                    }
-                    do {
-                        if worker?.isRunning != true { worker = try launch() }
-                        guard let worker else { throw LocalModelFailure.unavailable }
-                        let response = try worker.exchange(input, cancellation: cancellation)
-                        continuation.resume(returning: response)
-                    } catch {
-                        worker = nil
-                        if cancellation.isSignalled { continuation.resume(throwing: CancellationError()) }
-                        else { continuation.resume(throwing: (error as? LocalModelFailure) ?? LocalModelFailure.inference) }
-                    }
-                }
-                onEnqueue()
+                if admitted { onEnqueue() }
+                else { continuation.resume(throwing: CancellationError()) }
             }
         } onCancel: {
-            cancellation.signal()
-            claim()?.reply.resume(throwing: CancellationError())
+            let reply = self.state.withLock { state in
+                // An unload must never observe a missing entry while its
+                // worker is still eligible to send the cancelled input.
+                state.requests[id]?.wakeup?.signal()
+                return state.requests.removeValue(forKey: id)?.reply
+            }
+            reply?.resume(throwing: CancellationError())
         }
         try Task.checkCancellation()
         let result = turn.bundle(from: choices)
         try Task.checkCancellation()
         guard isCurrent(generation) else { throw CancellationError() }
         return result
+    }
+
+    // Only the active exchange needs a pipe. The caller can leave while this
+    // queue drains its tagged reply or disposes of a partial or stalled frame.
+    private func perform(_ id: UUID) {
+        let active = state.withLock { state -> (Data, PipeWakeup)? in
+            guard let input = state.requests[id]?.input else { return nil }
+            let wakeup = PipeWakeup()
+            state.requests[id]?.wakeup = wakeup
+            return (input, wakeup)
+        }
+        guard let (input, cancellation) = active else { return }
+        defer { releaseWhenIdle() }
+        let result: Result<[String], any Error>
+        do {
+            guard !cancellation.isSignalled else { return }
+            if worker?.isRunning != true { worker = try launch() }
+            guard !cancellation.isSignalled else { return }
+            guard let worker else { throw LocalModelFailure.unavailable }
+            result = .success(try worker.exchange(input, cancellation: cancellation))
+        } catch {
+            worker = nil
+            result = .failure((error as? LocalModelFailure) ?? LocalModelFailure.inference)
+        }
+        let reply = state.withLock { $0.requests.removeValue(forKey: id)?.reply }
+        reply?.resume(with: result)
     }
 }
 

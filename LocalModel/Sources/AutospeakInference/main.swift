@@ -6,7 +6,7 @@ import llama
 
 // The app prefixes each bounded JSON line with a decimal sequence and tab.
 // Standalone invocation without --ready retains plain JSON lines.
-private enum Failure: Error { case model, request, decode }
+private enum Failure: Error { case model, request, decode, interrupted }
 
 // Some macOS guests expose a virtual Metal device that accepts compilation
 // but stalls on model evaluation. Select the CPU before backend registration.
@@ -61,10 +61,17 @@ private final class Engine {
     }
     // Index only model vocabulary, never words from the conversation. Build
     // this once on the first mid-word completion, outside the UI process.
-    private lazy var words: [UInt16: [Word]] = {
+    private var words: [UInt16: [Word]]?
+
+    private func wordIndex(interrupted: () -> Bool) throws -> [UInt16: [Word]] {
+        guard !interrupted() else { throw Failure.interrupted }
+        if let words { return words }
         var result: [UInt16: [Word]] = [:]
         var buffer = [CChar](repeating: 0, count: 32)
-        for id in 0..<llama_vocab_n_tokens(vocab) where !llama_vocab_is_control(vocab, id) {
+        for id in 0..<llama_vocab_n_tokens(vocab) {
+            // Bound cancellation delay without polling for every vocabulary item.
+            if id % 256 == 0, interrupted() { throw Failure.interrupted }
+            if llama_vocab_is_control(vocab, id) { continue }
             let size = llama_token_to_piece(vocab, id, &buffer, Int32(buffer.count), 0, false)
             guard size > 0 else { continue }
             let bytes = buffer.prefix(Int(size)).lazy.map { UInt8(bitPattern: $0) }
@@ -72,8 +79,10 @@ private final class Engine {
             let piece = String(decoding: bytes, as: UTF8.self)
             result[key, default: []].append(Word(id: id, piece: piece))
         }
+        guard !interrupted() else { throw Failure.interrupted }
+        words = result
         return result
-    }()
+    }
 
     private static func wordKey<Bytes: Collection>(_ bytes: Bytes) -> UInt16? where Bytes.Element == UInt8 {
         let space = bytes.first == 32
@@ -85,9 +94,10 @@ private final class Engine {
     // A partial word often tokenizes differently from the word the writer
     // means. Back up to its boundary and constrain the next token to words
     // that start with the exact bytes already typed.
-    private func wordChoices(_ draft: String) -> (fragment: String, choices: LazyFilterSequence<[Word]>)? {
+    private func wordChoices(_ draft: String, interrupted: () -> Bool) throws -> (fragment: String, choices: LazyFilterSequence<[Word]>)? {
         let fragment = String(draft[(draft.lastIndex(of: " ") ?? draft.startIndex)...])
-        guard fragment.utf8.count <= 32, let key = Self.wordKey(fragment.utf8), let candidates = words[key] else { return nil }
+        guard fragment.utf8.count <= 32, let key = Self.wordKey(fragment.utf8) else { return nil }
+        guard let candidates = try wordIndex(interrupted: interrupted)[key] else { return nil }
         let matching = candidates.lazy.filter { $0.piece.hasPrefix(fragment) }
         guard matching.contains(where: { $0.piece.count > fragment.count }) else { return nil }
         return (fragment, matching)
@@ -114,7 +124,8 @@ private final class Engine {
     }
 
     // The normal case only needs a small buffer. Grow for long histories.
-    private func prepare(_ length: Int) throws -> OpaquePointer {
+    private func prepare(_ length: Int, interrupted: () -> Bool = { false }) throws -> OpaquePointer {
+        guard !interrupted() else { throw Failure.interrupted }
         if let context {
             let capacity = Int(llama_n_ctx_seq(context))
             // Keep a neighboring bucket warm. A large chat should not hold
@@ -135,6 +146,7 @@ private final class Engine {
         let threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
         options.n_threads = threads
         options.n_threads_batch = threads
+        guard !interrupted() else { throw Failure.interrupted }
         guard let context = llama_init_from_model(model, options) else { throw Failure.model }
         self.context = context
         guard llama_n_ctx_seq(context) >= length else { throw Failure.decode }
@@ -143,7 +155,8 @@ private final class Engine {
 
     // Only fixed framing can produce special tokens. A message that includes
     // a role marker stays ordinary text, even when it exactly matches the template.
-    private func tokenize(_ text: String, special: Bool = false) throws -> [llama_token] {
+    private func tokenize(_ text: String, special: Bool = false, interrupted: () -> Bool) throws -> [llama_token] {
+        guard !interrupted() else { throw Failure.interrupted }
         guard !text.isEmpty else { return [] }
         let bytes = text.utf8.count
         var ids = [llama_token](repeating: 0, count: bytes + 16)
@@ -153,14 +166,14 @@ private final class Engine {
         return ids
     }
 
-    private func tokens(for fields: [String], prefix: String, reserved: Int) throws -> [llama_token] {
-        var head = try tokenize("<|startoftext|><|im_start|>system\n", special: true)
-        head += try tokenize(fields[0])
-        let earlier = try tokenize(fields[1])
-        let role = try tokenize("<|im_end|>\n<|im_start|>user\n", special: true)
-        let target = try tokenize(fields[2])
-        var end = try tokenize("<|im_end|>\n<|im_start|>assistant\n", special: true)
-        end += try tokenize(prefix)
+    private func tokens(for fields: [String], prefix: String, reserved: Int, interrupted: () -> Bool) throws -> [llama_token] {
+        var head = try tokenize("<|startoftext|><|im_start|>system\n", special: true, interrupted: interrupted)
+        head += try tokenize(fields[0], interrupted: interrupted)
+        let earlier = try tokenize(fields[1], interrupted: interrupted)
+        let role = try tokenize("<|im_end|>\n<|im_start|>user\n", special: true, interrupted: interrupted)
+        let target = try tokenize(fields[2], interrupted: interrupted)
+        var end = try tokenize("<|im_end|>\n<|im_start|>assistant\n", special: true, interrupted: interrupted)
+        end += try tokenize(prefix, interrupted: interrupted)
         let room = 32_768 - count * maxNewTokens - reserved - head.count - role.count - end.count
         guard room > 0 else { throw Failure.request }
         // Keep all received text outside the system message. Consecutive
@@ -189,13 +202,23 @@ private final class Engine {
     }
 
     func replies(to fields: [String], signalProgress: Bool, interrupted: () -> Bool) throws -> [String] {
+        do {
+            return try generateReplies(to: fields, signalProgress: signalProgress, interrupted: interrupted)
+        } catch Failure.interrupted {
+            return []
+        }
+    }
+
+    private func generateReplies(to fields: [String], signalProgress: Bool, interrupted: () -> Bool) throws -> [String] {
         guard fields.count == 4 || (fields.count == 5 && ["word", "continue"].contains(fields[4])) else { throw Failure.request }
+        guard !interrupted() else { return [] }
         let isDraft = fields.count == 5
         let prefix = fields[3]
-        let word = isDraft && fields[4] == "word" ? wordChoices(prefix) : nil
-        let original = try tokenize(word?.fragment ?? "")
-        let input = try tokens(for: fields, prefix: String(prefix.dropLast(word?.fragment.count ?? 0)), reserved: original.count)
-        let ctx = try prepare(input.count + count * maxNewTokens + original.count)
+        let word = try (isDraft && fields[4] == "word" ? wordChoices(prefix, interrupted: interrupted) : nil)
+        let original = try tokenize(word?.fragment ?? "", interrupted: interrupted)
+        let input = try tokens(for: fields, prefix: String(prefix.dropLast(word?.fragment.count ?? 0)), reserved: original.count, interrupted: interrupted)
+        let ctx = try prepare(input.count + count * maxNewTokens + original.count, interrupted: interrupted)
+        guard !interrupted() else { return [] }
         guard let batch = llama_batch_ext_init(ctx), let memory = llama_get_memory(ctx) else { throw Failure.model }
         var samplers: [UnsafeMutablePointer<llama_sampler>] = []
         defer {
@@ -212,6 +235,7 @@ private final class Engine {
         }
         var lastProgress = ContinuousClock.now
         func evaluate() throws {
+            guard !interrupted() else { throw Failure.interrupted }
             guard llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0 else { throw Failure.decode }
             // Report completed work only. A slow CPU can take longer on
             // three continuations than on the initial batch of input.
@@ -238,6 +262,7 @@ private final class Engine {
 
         var completedPrefix = prefix
         var nextPosition = input.count
+        guard !interrupted() else { return [] }
         if let word {
             guard let logits = llama_get_logits_ith(ctx, -1),
                   let best = word.choices.max(by: { logits[Int($0.id)] < logits[Int($1.id)] }) else { throw Failure.decode }
@@ -256,6 +281,7 @@ private final class Engine {
 
         // Share one prompt evaluation. Decode three separate continuations in
         // the same batch and drop each sequence as soon as its reply ends.
+        guard !interrupted() else { return [] }
         for i in 0..<count {
             samplers.append(try sampler(i))
             if i != 0 { llama_memory_seq_cp(memory, 0, Int32(i), -1, -1) }
@@ -297,6 +323,7 @@ private final class Engine {
             active = next
             try evaluate()
         }
+        guard !interrupted() else { return [] }
         return output.enumerated().compactMap { index, bytes in
             guard let text = String(data: bytes, encoding: .utf8) else { return nil }
             guard isDraft else { return text }
