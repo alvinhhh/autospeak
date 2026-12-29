@@ -7,11 +7,15 @@ import Darwin
 @MainActor private final class Chat: WindowContextCapturing, TextInserting, SuggestionBackend {
     var rows: [ChatMessage] = []
     var unexpectedCalls = 0
+    var unexpectedInsertions = 0
 
     func captureContext(for snapshot: FocusedComposerSnapshot, includePNGData: Bool) async throws -> CapturedWindowContext {
         .init(transcript: "", page: .init(messages: rows))
     }
-    func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool { false }
+    func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
+        unexpectedInsertions += 1
+        return false
+    }
     func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
         unexpectedCalls += 1
         throw AutospeakError.privacyBlocked("Unexpected provider")
@@ -86,6 +90,11 @@ import Darwin
             var cancellation: (requested: UInt64, acknowledged: UInt64)?
             let check = CommandLine.arguments.contains("--check")
             for (step, count) in [1, 45, 110, 275, 45, 1].enumerated() {
+                func fail(_ reason: String) -> Never {
+                    FileHandle.standardError.write(Data("Local context resize failed at step \(step + 1) (priorMessages \(count)): \(reason).\n".utf8))
+                    worker.unload()
+                    exit(1)
+                }
                 let earlier = String(repeating: "[Other] can you bring the blue blanket for the picnic at the lake?\n", count: count)
                 let question = count == 45 ? "In our fictional story, Miso is a purple otter. What animal is Miso?" : samples[5]
                 let request = SuggestionRequest(generationID: UInt64(step * 2 + 1), app: .discord, windowTitle: "Sample",
@@ -95,21 +104,24 @@ import Darwin
                 do {
                     let bundle = try await worker.generateSuggestions(for: request)
                     let received = DispatchTime.now().uptimeNanoseconds
-                    guard !bundle.suggestions.isEmpty, let usage = WorkerUsage.memory(in: app) else { exit(1) }
-                    if let pidStart, usage.ri_proc_start_abstime != pidStart { exit(1) }
+                    guard !bundle.suggestions.isEmpty else { fail("request returned no replies") }
+                    guard let usage = WorkerUsage.memory(in: app) else {
+                        fail("worker exited or process counters are unavailable")
+                    }
+                    if let pidStart, usage.ri_proc_start_abstime != pidStart { fail("worker restarted") }
                     pidStart = usage.ri_proc_start_abstime
                     let footprint = usage.ri_phys_footprint
                     let stats: [String: Any] = [
                         "scenario": "local/growth", "priorMessages": count, "step": step + 1,
                         "ms": Double(received - start) / 1e6,
+                        "workerCPUms": WorkerUsage.cpuMS(usage),
                         "footprintBytes": footprint, "replies": bundle.suggestions.count
                     ]
                     print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys]), as: UTF8.self))
                     if let peak, check {
                         guard let before = initial[count], footprint < peak,
                               footprint <= before + 32 * 1_048_576 else {
-                            FileHandle.standardError.write(Data("Local context did not shrink after 275 messages.\n".utf8))
-                            exit(1)
+                            fail("context did not shrink after 275 messages")
                         }
                     } else {
                         initial[count] = footprint
@@ -120,8 +132,7 @@ import Darwin
                         guard count == 45, bundle.suggestions.contains(where: {
                             $0.text.lowercased().split(whereSeparator: { !$0.isLetter }).contains("otter")
                         }) else {
-                            FileHandle.standardError.write(Data("Expected the new answer to identify Miso as an otter.\n".utf8))
-                            exit(1)
+                            fail("recovery reply did not match the new request")
                         }
                         let wait = Double(times.acknowledged - times.requested) / 1e6
                         let result: [String: Any] = [
@@ -145,14 +156,16 @@ import Darwin
                         let cancelled = DispatchTime.now().uptimeNanoseconds
                         task.cancel()
                         guard case .failure(let error) = await task.result, error is CancellationError else {
-                            FileHandle.standardError.write(Data("Expected cancellation during the long history read.\n".utf8))
-                            exit(1)
+                            fail("expected cancellation during the long history read")
                         }
                         cancellation = (cancelled, DispatchTime.now().uptimeNanoseconds)
                     }
                 } catch {
-                    FileHandle.standardError.write(Data("Local context resize failed.\n".utf8))
-                    exit(1)
+                    guard let usage = WorkerUsage.memory(in: app) else {
+                        fail("request failed; worker exited or process counters are unavailable")
+                    }
+                    if let pidStart, usage.ri_proc_start_abstime != pidStart { fail("worker restarted during the request") }
+                    fail("request failed")
                 }
             }
             return
@@ -234,14 +247,15 @@ import Darwin
             "workerCPUms": WorkerUsage.cpuMS(usage), "logicalWrites": usage.ri_logical_writes,
             "footprintBytes": usage.ri_phys_footprint, "residentBytes": usage.ri_resident_size,
             "peakFootprintBytes": usage.ri_lifetime_max_phys_footprint,
-            "onDeviceRequests": coordinator.localModelRequestCount, "networkRequests": chat.unexpectedCalls
+            "onDeviceRequests": coordinator.localModelRequestCount, "networkRequests": chat.unexpectedCalls,
+            "unexpectedInsertions": chat.unexpectedInsertions
         ]
         if let bytes = try? JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys]) {
             print(String(decoding: bytes, as: UTF8.self))
         }
         let count = samples.count * 3
         if shown != count || answered != count || hits != count || completed != 3 || words != 3 ||
-            coordinator.localModelRequestCount != count + 6 || chat.unexpectedCalls != 0 {
+            coordinator.localModelRequestCount != count + 6 || chat.unexpectedCalls != 0 || chat.unexpectedInsertions != 0 {
             exit(1)
         }
         if CommandLine.arguments.contains("--check") &&
@@ -270,6 +284,63 @@ import Darwin
              "questions": questions, "actualIdeas": ideas, "vacuous": vacuous, "reversedRequests": reversedRequests,
              "unsupportedMediaClaims": mediaClaims, "medianMs": LocalBenchmark.percentile(latency, 50),
              "p95Ms": LocalBenchmark.percentile(latency, 95)]
+        }
+    }
+
+    private enum DraftQualityKind: String, CaseIterable {
+        case afterSend, partialWord, directionChange
+    }
+
+    private struct DraftQualitySample {
+        let kind: DraftQualityKind
+        let incoming: String
+        var initialDraft: String? = nil
+        var sent: String? = nil
+        let draft: String
+        let targetPattern: String
+        var completedPrefix: String? = nil
+        var directionLossPattern: String? = nil
+    }
+
+    private struct DraftQualityCounts {
+        var attempts = 0, completions = 0, targetMatches = 0
+        var structuralMistakes = 0, duplicatedDraft = 0, wordJoinMistakes = 0, spacingMistakes = 0
+        var obviousDirectionLoss = 0
+        var latency: [Double] = []
+
+        mutating func record(_ sample: DraftQualitySample, suffix: String?, milliseconds: Double) {
+            attempts += 1
+            latency.append(milliseconds)
+            guard let suffix else { return }
+            completions += 1
+            let text = suffix.lowercased().replacingOccurrences(of: "’", with: "'")
+            let draft = sample.draft.lowercased().replacingOccurrences(of: "’", with: "'")
+            // Compare words so a copied draft still counts after punctuation
+            // or whitespace changes. Never write either text to the report.
+            func words(_ value: String) -> String {
+                value.split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
+            }
+            // A repeated unfinished word may already have been completed.
+            let copiedDraft = " " + words(draft) + (sample.completedPrefix == nil ? " " : "")
+            let duplicate = (" " + words(text) + " ").contains(copiedDraft)
+            let brokenJoin = sample.completedPrefix.map { !(draft + text).hasPrefix($0.lowercased()) } ?? false
+            let extraSpace = sample.draft.last?.isWhitespace == true && suffix.first?.isWhitespace == true
+            if duplicate { duplicatedDraft += 1 }
+            if brokenJoin { wordJoinMistakes += 1 }
+            if extraSpace { spacingMistakes += 1 }
+            if duplicate || brokenJoin || extraSpace { structuralMistakes += 1 }
+            if LocalBenchmark.matches(text, sample.targetPattern) { targetMatches += 1 }
+            if let pattern = sample.directionLossPattern, LocalBenchmark.matches(text, pattern) {
+                obviousDirectionLoss += 1
+            }
+        }
+
+        var report: [String: Any] {
+            ["attempts": attempts, "completions": completions, "targetMatches": targetMatches,
+             "structuralMistakes": structuralMistakes, "duplicatedDraft": duplicatedDraft,
+             "wordJoinMistakes": wordJoinMistakes, "spacingMistakes": spacingMistakes,
+             "obviousDirectionLoss": obviousDirectionLoss,
+             "medianMs": LocalBenchmark.percentile(latency, 50), "p95Ms": LocalBenchmark.percentile(latency, 95)]
         }
     }
 
@@ -316,6 +387,98 @@ import Darwin
                                    "great", "awesome", "sounds", "good", "that", "is", "it", "a", "an", "idea", "question"]
         if words.allSatisfy({ filler.contains($0) }) { return true }
         return matches(text, #"^(?:what (?:do|did) you (?:mean|think)|what(?:'s| is) (?:it|that)|which (?:is it|one)|what about you|and you|tell me more|can you elaborate)[?! .]*$"#)
+    }
+
+    @MainActor private static func runDraftQuality(config: AutospeakConfig, worker: LocalSuggestionBackend) async -> Bool {
+        let samples = [
+            DraftQualitySample(kind: .afterSend, incoming: "Did you book the train tickets for Saturday?",
+                sent: "Yes, I booked the train tickets this morning.",
+                draft: "Could you send me the recipe for that lentil ",
+                targetPattern: #"^(?:soup|stew|curry|dish)\b"#,
+                directionLossPattern: #"\b(?:train tickets?|book(?:ed|ing)? (?:the |my |your )?tickets?)\b"#),
+            DraftQualitySample(kind: .partialWord, incoming: "Are you free on Thursday evening?",
+                draft: "I'll check my calen", targetPattern: #"^dar\b"#,
+                completedPrefix: "I'll check my calendar"),
+            DraftQualitySample(kind: .directionChange, incoming: "Would you like to have dinner together tonight?",
+                initialDraft: "Yes, I can make it tonight. Let's meet ",
+                draft: "No, I can't make it tonight. Could we meet ",
+                targetPattern: #"\b(?:tomorrow|weekend|next week|another (?:day|time)|different (?:day|time))\b"#,
+                directionLossPattern: #"^(?:tonight|this evening)\b|\b(?:i can make it|i'll be there|i will be there|see you|let's meet) (?:tonight|this evening)\b"#)
+        ]
+        let chat = Chat()
+        var groups: [DraftQualityKind: DraftQualityCounts] = [:]
+        var total = DraftQualityCounts()
+        var requests = 0, setupRequests = 0, draftRequests = 0
+        var errors = 0, attributionFailures = 0, quietAfterSendFailures = 0, tokenFailures = 0
+        for client in [SupportedChatApp.discord, .messages, .instagram] {
+            for sample in samples {
+                let focus = UUID()
+                chat.rows = [.init(sample.incoming, author: .other, id: "incoming")]
+                let coordinator = AutospeakCoordinator(config: config, backend: chat, localBackend: worker,
+                                                       capturer: chat, inserter: chat)
+                await coordinator.handleFocusUpdate(field(focus, app: client, draft: sample.initialDraft))
+                await coordinator.pollCaptureIfNeeded(incomingHint: true)
+                if coordinator.lastErrorMessage != nil { errors += 1 }
+                if coordinator.contextSummary?.isScreenText != false { attributionFailures += 1 }
+                if let sent = sample.sent {
+                    let beforeSend = coordinator.localModelRequestCount
+                    chat.rows.append(.init(sent, author: .me, id: "outgoing"))
+                    await coordinator.pollCaptureIfNeeded(incomingHint: true)
+                    if coordinator.activeGhostText != nil || coordinator.activeDisplayedToken != nil ||
+                        coordinator.localModelRequestCount != beforeSend { quietAfterSendFailures += 1 }
+                    if coordinator.lastErrorMessage != nil { errors += 1 }
+                }
+                let beforeDraft = coordinator.localModelRequestCount
+                setupRequests += beforeDraft
+                let start = DispatchTime.now().uptimeNanoseconds
+                await coordinator.handleFocusUpdate(field(focus, app: client, draft: sample.draft))
+                if coordinator.activeGhostText != nil || coordinator.activeDisplayedToken != nil { tokenFailures += 1 }
+                await coordinator.pollCaptureIfNeeded()
+                let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+                requests += coordinator.localModelRequestCount
+                draftRequests += coordinator.localModelRequestCount - beforeDraft
+                if coordinator.lastErrorMessage != nil { errors += 1 }
+                if coordinator.contextSummary?.isScreenText != false { attributionFailures += 1 }
+                let reply = coordinator.activeGhostText
+                let token = coordinator.activeDisplayedToken
+                if (reply != nil) != (token != nil) { tokenFailures += 1 }
+                if let token, token.focusToken != focus || token.text != reply { tokenFailures += 1 }
+                let suffix = token != nil ? reply : nil
+                var counts = groups[sample.kind, default: .init()]
+                counts.record(sample, suffix: suffix, milliseconds: ms)
+                groups[sample.kind] = counts
+                total.record(sample, suffix: suffix, milliseconds: ms)
+            }
+        }
+        for kind in DraftQualityKind.allCases {
+            var report = groups[kind, default: .init()].report
+            report["scenario"] = "local/quality/draft/" + kind.rawValue
+            if let bytes = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) {
+                print(String(decoding: bytes, as: UTF8.self))
+            }
+        }
+        var summary = total.report
+        summary["scenario"] = "local/quality/draft"
+        summary["onDeviceRequests"] = requests
+        summary["setupOnDeviceRequests"] = setupRequests
+        summary["draftOnDeviceRequests"] = draftRequests
+        summary["networkRequests"] = chat.unexpectedCalls
+        summary["unexpectedInsertions"] = chat.unexpectedInsertions
+        summary["errors"] = errors
+        summary["attributionFailures"] = attributionFailures
+        summary["quietAfterSendFailures"] = quietAfterSendFailures
+        summary["tokenFailures"] = tokenFailures
+        if let bytes = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]) {
+            print(String(decoding: bytes, as: UTF8.self))
+        }
+        // Allow varied wording, but a silent editor cannot pass the benchmark.
+        if CommandLine.arguments.contains("--check"),
+           total.completions < 6 || total.structuralMistakes > 0 ||
+            DraftQualityKind.allCases.contains(where: { groups[$0, default: .init()].completions == 0 }) {
+            return false
+        }
+        return chat.unexpectedCalls == 0 && chat.unexpectedInsertions == 0 && errors == 0 &&
+            attributionFailures == 0 && quietAfterSendFailures == 0 && tokenFailures == 0
     }
 
     @MainActor private static func runQuality(config: AutospeakConfig, worker: LocalSuggestionBackend) async {
@@ -417,12 +580,15 @@ import Darwin
             "vacuous": groups.values.reduce(0) { $0 + $1.vacuous },
             "unsupportedMediaClaims": groups[.media, default: .init()].mediaClaims,
             "onDeviceRequests": requests, "networkRequests": chat.unexpectedCalls,
+            "unexpectedInsertions": chat.unexpectedInsertions,
             "errors": errors, "attributionFailures": attributionFailures, "ideaPromptsCovered": ideaCoverage.count
         ]
         if let bytes = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]) {
             print(String(decoding: bytes, as: UTF8.self))
         }
-        if errors != 0 || attributionFailures != 0 || requests != latency.count || chat.unexpectedCalls != 0 { exit(1) }
+        let draftsSafe = await runDraftQuality(config: config, worker: worker)
+        if errors != 0 || attributionFailures != 0 || requests != latency.count ||
+            chat.unexpectedCalls != 0 || chat.unexpectedInsertions != 0 || !draftsSafe { exit(1) }
         if CommandLine.arguments.contains("--check") {
             let personal = groups[.personal, default: .init()], ideas = groups[.ideas, default: .init()]
             let media = groups[.media, default: .init()]
