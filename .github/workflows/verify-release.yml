@@ -161,12 +161,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          output="$RUNNER_TEMP/test.log"
-          if ! swift test -c release --jobs 3 -Xswiftc -Osize >"$output" 2>&1; then
-            grep -E 'error:|failed|signal [0-9]' "$output" | head -30
-            exit 1
-          fi
-          grep 'Executed .* tests' "$output" | tail -1
+          for package in . LocalModel; do
+            echo "Testing $package"
+            output="$RUNNER_TEMP/test-$package.log"
+            if ! swift test --package-path "$package" -c release --jobs 3 -Xswiftc -Osize >"$output" 2>&1; then
+              grep -E 'error:|failed|signal [0-9]' "$output" | head -30
+              exit 1
+            fi
+            grep 'Executed .* tests' "$output" | tail -1
+          done
 
       - name: Install the optional model and replay fictional conversations
         if: inputs.check_model && !cancelled() && steps.install.outputs.verified == 'true'

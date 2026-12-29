@@ -327,9 +327,9 @@ private final class Engine {
         return output.enumerated().compactMap { index, bytes in
             guard let text = String(data: bytes, encoding: .utf8) else { return nil }
             guard isDraft else { return text }
-            // Sampling alternative first letters within a partial word can
-            // produce broken spellings. Keep the most likely join only.
-            if index > 0, completedPrefix.last?.isLetter == true, text.first?.isLetter == true { return nil }
+            // Keep only the most likely partial-word join, allowing scripts
+            // whose words commonly join without spaces.
+            if index > 0, DraftJoin.suppressesAlternative(after: completedPrefix, ending: text) { return nil }
             return completedPrefix + text
         }
     }
