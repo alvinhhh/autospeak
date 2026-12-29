@@ -38,6 +38,13 @@ public enum DraftCompletion {
             if endsInWhitespace {
                 guard tail.first?.isWhitespace == true else { return nil }
                 tail = tail.drop(while: \.isWhitespace)
+            } else if tail.first?.isCased == true, text.last?.isCased == true, text.contains(" "),
+                      let restart = tail.range(of: text, options: [.anchored, .caseInsensitive]),
+                      restart.upperBound == tail.endIndex || tail[restart.upperBound].isWhitespace ||
+                        tail[restart.upperBound].isPunctuation {
+                // Some providers restart the entire phrase in the middle of
+                // a word ("see yousee you soon"). Leave spaced repeats alone.
+                return nil
             }
             guard !tail.isEmpty, tail.utf16.count <= ReplySuggestion.maximumInsertionUTF16Count else { return nil }
             // Providers check the whole suggestion. If the editor kept any
