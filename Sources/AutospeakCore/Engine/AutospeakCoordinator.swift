@@ -866,7 +866,7 @@ import Foundation
     }
 
     private func samePage(as generation: UInt64) async -> Bool {
-        guard history.canReusePage(at: wallClock()),
+        guard generation == detector.generationID, !Task.isCancelled, history.canReusePage(at: wallClock()),
               let verifyCurrentPage, await verifyCurrentPage() else { return false }
         return generation == detector.generationID && !Task.isCancelled && history.canReusePage(at: wallClock())
     }

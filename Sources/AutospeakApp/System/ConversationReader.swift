@@ -101,13 +101,17 @@ private struct Node: ConversationElement {
   }
 
   func string(_ key: String) -> String {
-    AccessibilityTracker.attr(element, key) as? String ?? ""
+    Self.string(element, key)
   }
 
-  var isContainer: Bool { ["AXGroup", "AXList", "AXScrollArea", "AXTable", "AXRow"].contains(role) }
+  static func string(_ element: AXUIElement, _ key: String) -> String {
+    AccessibilityTracker.attr(element, key) as? String ?? ""
+  }
 }
 
 private extension ConversationElement {
+  var isContainer: Bool { ["AXGroup", "AXList", "AXScrollArea", "AXTable", "AXRow"].contains(role) }
+
   var isDiscordPreview: Bool {
     subrole == "AXDocumentArticle" || subrole == "AXBlockQuote" || role == "AXBlockQuote" || role == "AXHeading" ||
       identifier.hasPrefix("message-reply-") || identifier.hasPrefix("message-username-") ||
@@ -342,7 +346,7 @@ struct ConversationReader: Sendable {
     let pane = CGRect(x: entry.frame.minX, y: windowFrame.minY + 75, width: entry.frame.width,
                       height: max(0, entry.frame.minY - windowFrame.minY - 75))
     let parent = Node(anchor.path[2])
-    guard let list = parent.children.lazy.map(Node.init).first(where: { $0.identifier == "TranscriptCollectionView" }) else {
+    guard let list = Self.messagesList(in: parent, excluding: entry, same: { CFEqual($0, $1) }) else {
       return ConversationRead(page: nil, pane: pane)
     }
     var rows: [(MessageTimestamps.Bubble, MessageTimestamps.Day, Bool)] = []
@@ -378,12 +382,23 @@ struct ConversationReader: Sendable {
       watch: .init(element: list.element), regions: regions)
   }
 
+  static func messagesList<Element: ConversationElement>(in parent: Element, excluding entry: Element,
+                                                        same: (Element.Handle, Element.Handle) -> Bool) -> Element? {
+    for child in parent.children where !same(child, entry.element) {
+      let node = Element(child, reading: nil)
+      if node.identifier == "TranscriptCollectionView" { return node }
+    }
+    return nil
+  }
+
   // Discord exposes a local profile label in a separate status region. Never traverse
   // the server or channel navigation trees or use their names to identify a speaker.
   private func discordProfile() -> (element: AXUIElement, name: String)? {
     guard let document = contentFrame else { return nil }
     var account: (element: AXUIElement, name: String)?
     for index in 1..<anchor.path.count {
+      // The account column can be replaced during transcript discovery.
+      guard !Task.isCancelled else { return nil }
       let parent = Node(anchor.path[index])
       // The browser may have other Discord documents in sibling panes.
       if parent.role == "AXWebArea" { return account }
@@ -407,7 +422,7 @@ struct ConversationReader: Sendable {
           guard buttons.contains(where: { $0.role == "AXButton" && $0.extra == "User Settings" }),
                 buttons.contains(where: { Self.isDiscordMuteSwitch(role: $0.role, subrole: $0.subrole, label: $0.extra) }),
                 let profile = buttons.first, profile.role == "AXGroup", profile.children.count == 3,
-                Node(profile.children[0]).string("AXDescription").localizedCaseInsensitiveContains("status") else { continue }
+                Node.string(profile.children[0], "AXDescription").localizedCaseInsensitiveContains("status") else { continue }
           let label = Node(profile.children[1])
           guard label.children.count == 1 else { continue }
           let name = Node(label.children[0])
@@ -642,6 +657,27 @@ struct ConversationReader: Sendable {
     return nil
   }
 
+  /// A probe finds the list, never its message content. Chromium can
+  /// recycle a row while older messages are being read, so fetch its
+  /// children and geometry at the time the row is actually consumed.
+  static func instagramList<Element: ConversationElement>(_ sibling: Element,
+                                                          subrole: (Element.Handle) -> String) -> Element? {
+    var list = sibling
+    for _ in 0..<5 {
+      guard list.children.count == 1, let child = list.children.first else { break }
+      guard !Task.isCancelled else { return nil }
+      let node = Element(child, reading: nil)
+      if node.subrole == "AXApplicationGroup" { return list }
+      guard node.isContainer else { return nil }
+      list = node
+    }
+    for child in list.children.suffix(16) {
+      guard !Task.isCancelled else { return nil }
+      if subrole(child) == "AXApplicationGroup" { return list }
+    }
+    return nil
+  }
+
   /// Look only at siblings above the composer, in the same column, below the nearest
   /// document boundary. Never descend into browser controls, a thread list or a nested document.
   private func transcriptPane(discord: Bool) -> Node? {
@@ -661,17 +697,8 @@ struct ConversationReader: Sendable {
               abs(bounds.maxY - box.minY) < 120 else { continue }
         if discord {
           if let list = discordList(sibling, depth: 5) { return list }
-        } else {
-          var candidate = sibling
-          for _ in 0..<5 {
-            guard candidate.children.count == 1, let child = candidate.children.first else { break }
-            let node = Node(child)
-            guard node.isContainer, node.subrole != "AXApplicationGroup" else { break }
-            candidate = node
-          }
-          if candidate.children.suffix(16).contains(where: { Node($0).subrole == "AXApplicationGroup" }) {
-            return candidate
-          }
+        } else if let list = Self.instagramList(sibling, subrole: { Node.string($0, "AXSubrole") }) {
+          return list
         }
       }
       if parent.subrole == "AXLandmarkMain" { break }
@@ -730,6 +757,52 @@ struct ConversationReader: Sendable {
     }
   }
 
+  enum DiscordScan { case unmatched, matched, changed }
+
+  /// Consume each matching row before fetching the next one. Keeping a page
+  /// of child handles delays sender checks and lets recycled rows go stale.
+  /// A nil cutoff limits the scan to visible posts.
+  static func readDiscordRows<Element: ConversationElement>(
+    in list: Element, channel: String, limit: Int, cutoff: Date?,
+    consume: (_ index: Int, _ node: Element, _ id: String, _ sentAt: Date, _ visible: Bool) -> Void
+  ) -> DiscordScan {
+    var result = DiscordScan.unmatched
+    var started = false
+    var previous: (index: Int, identifier: String, id: String, sentAt: Date)?
+    func visible(_ row: Element) -> Bool { row.frame.height > 1 && row.frame.intersects(list.frame) }
+    for index in list.children.indices.suffix(limit) {
+      guard !Task.isCancelled else { return .changed }
+      var row = Element(list.children[index], reading: nil)
+      guard let info = MessageTimestamps.discordID(row.identifier, inChannel: channel) else { continue }
+      result = .matched
+      if let cutoff {
+        if info.sentAt < cutoff {
+          if !started { previous = (index, row.identifier, info.id, info.sentAt) }
+          continue
+        }
+      } else if !visible(row) { continue }
+      // The preceding row may label a split secret. History redacts the
+      // pair before removing this out-of-window row.
+      if let prior = previous {
+        guard !Task.isCancelled else { return .changed }
+        let label = Element(list.children[prior.index], reading: nil)
+        guard label.identifier == prior.identifier, !Task.isCancelled else { return .changed }
+        consume(prior.index, label, prior.id, prior.sentAt, visible(label))
+        previous = nil
+        // Reading the label can trigger more AX visits. If either side
+        // was recycled, discard the page rather than separate the pair.
+        guard !Task.isCancelled else { return .changed }
+        let identifier = row.identifier
+        row = Element(list.children[index], reading: nil)
+        guard row.identifier == identifier else { return .changed }
+      }
+      guard !Task.isCancelled else { return .changed }
+      consume(index, row, info.id, info.sentAt, visible(row))
+      started = true
+    }
+    return result
+  }
+
   private func discord() -> ConversationRead {
     guard let raw = browserURL, let origin = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: raw),
           origin.host == "discord.com" || origin.host.hasSuffix(".discord.com"),
@@ -737,63 +810,45 @@ struct ConversationReader: Sendable {
           let list = transcriptPane(discord: true) else { return unavailable }
     let channel = origin.segments[2]
     var source = DiscordSource<Node>(profile: discordProfile())
-    var regions = MessageRegions()
-    var matched = false
-    typealias Candidate = (index: Int, node: Node, id: String, sentAt: Date, visible: Bool)
-    var previous: Candidate?
-    var candidates: [Candidate] = []
-    let cutoff = dates.now.addingTimeInterval(-anchor.settings.window)
-    let children = list.children
-    for index in children.indices.suffix(limit) {
-      if Task.isCancelled { return unavailable }
-      let row = Node(children[index])
-      guard let info = MessageTimestamps.discordID(row.identifier, inChannel: channel) else { continue }
-      matched = true
-      let visible = row.frame.height > 1 && row.frame.intersects(list.frame)
-      if anchor.settings.window == 0 && !visible { continue }
-      if anchor.settings.window > 0 && info.sentAt < cutoff {
-        previous = (index, row, info.id, info.sentAt, visible)
-        continue
-      }
-      // Keep a preceding label for split sensitive values. The history filter
-      // removes this out-of-window row after cross-message redaction.
-      if let previous, candidates.isEmpty { candidates.append(previous) }
-      candidates.append((index, row, info.id, info.sentAt, visible))
-    }
     let profile = source.profile?.name
+    let canInherit = profile != nil || !anchor.settings.discordDisplayNames.isEmpty
+    var regions = MessageRegions()
+    let cutoff = anchor.settings.window > 0 ? dates.now.addingTimeInterval(-anchor.settings.window) : nil
+    let children = list.children
     var group = DiscordGroup(profile: profile, settings: anchor.settings)
-    for (offset, info) in candidates.enumerated() {
-      if Task.isCancelled { return unavailable }
-      let post = DiscordPost(info.node, id: info.id)
+    let scan = Self.readDiscordRows(in: list, channel: channel, limit: limit, cutoff: cutoff) {
+      index, node, id, sentAt, visible in
+      let post = DiscordPost(node, id: id)
       // Only the first row can inherit a label from outside the selected page.
-      if offset == 0, post?.label == .continuation, profile != nil || !anchor.settings.discordDisplayNames.isEmpty {
-        let above = children[..<info.index].reversed().lazy.map { element -> DiscordHeader? in
+      if source.messages.isEmpty, post?.label == .continuation, canInherit {
+        let above = children[..<index].reversed().lazy.map { element -> DiscordHeader? in
           guard !Task.isCancelled else { return nil }
           let row = Node(element)
           guard let prior = MessageTimestamps.discordID(row.identifier, inChannel: channel),
                 let label = DiscordPost.label(of: row, id: prior.id) else { return nil }
           return DiscordHeader(id: prior.id, sentAt: prior.sentAt, label: label)
         }
-        if let leader = Self.discordGroupLeader(above: above, first: info.sentAt) {
+        if let leader = Self.discordGroupLeader(above: above, first: sentAt) {
           group.author = Self.discordAuthor(leader.name, profile: profile, settings: anchor.settings)
-          source.leader = (children[info.index - 1 - leader.offset], "chat-messages-" + channel + "-" + leader.id,
+          source.leader = (children[index - 1 - leader.offset], "chat-messages-" + channel + "-" + leader.id,
                            leader.id, leader.name)
         }
       }
-      let message = source.append(post, id: info.id, index: info.index, sentAt: info.sentAt,
-                                  visible: info.visible, group: &group)
-      if collectRegions, info.visible {
+      let message = source.append(post, id: id, index: index, sentAt: sentAt,
+                                  visible: visible, group: &group)
+      if collectRegions, visible {
         // Only the attachment element of the matching Discord post supplies
         // an image region. A caption or a typed media label cannot do so.
-        regions.record(row: info.node.frame, body: post?.bodyFrame, author: message.author,
+        regions.record(row: node.frame, body: post?.bodyFrame, author: message.author,
                        attachmentID: post?.media != nil ? post?.id : nil)
       }
     }
+    guard !Task.isCancelled, scan != .changed else { return unavailable }
     // A pending route transition must never fall back to a screenshot of the previous channel.
-    if !matched && list.children.suffix(12).contains(where: { Node($0).identifier.hasPrefix("chat-messages-") }) {
+    if scan == .unmatched && list.children.suffix(12).contains(where: { Node($0).identifier.hasPrefix("chat-messages-") }) {
       return ConversationRead(page: .init(messages: []), pane: nil)
     }
-    return ConversationRead(page: matched ? webPage(source.messages, list: list, source: source) : nil,
+    return ConversationRead(page: scan == .matched ? webPage(source.messages, list: list, source: source) : nil,
                             pane: list.frame, watch: .init(element: list.element), regions: regions)
   }
 
