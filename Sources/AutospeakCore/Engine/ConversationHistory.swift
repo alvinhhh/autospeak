@@ -146,6 +146,22 @@ struct ConversationHistory {
         var media: ChatMessage.Media?
     }
 
+    /// Only retain a fingerprint and the UTF-16 bounds, never the value.
+    /// The label can scroll away before the other half of a split secret.
+    private struct SplitMask: Hashable {
+        let range: NSRange
+        let digest: SHA256.Digest
+
+        init(_ range: NSRange, in text: String) {
+            self.range = range
+            digest = SHA256.hash(data: Data((text as NSString).substring(with: range).utf8))
+        }
+
+        func matches(_ text: String, length: Int) -> Bool {
+            NSMaxRange(range) <= length && self == SplitMask(range, in: text)
+        }
+    }
+
     private struct Row {
         let key: String
         let hasStableID: Bool
@@ -153,6 +169,7 @@ struct ConversationHistory {
         let author: ChatMessage.Author
         let sentAt: Date?
         let media: ChatMessage.Media?
+        let masks: Set<SplitMask>
         var firstSeen: Date
     }
 
@@ -167,6 +184,9 @@ struct ConversationHistory {
         fileprivate let digest: SHA256.Digest
     }
     private(set) var checkedPage: CheckedPage?
+    /// A screenshot can reveal a value whose label has scrolled away. A
+    /// fresh OCR scan alone cannot know about that earlier redaction.
+    private(set) var permitsDetailsImage = false
     private var pageCache: (digest: SHA256.Digest, settings: ConversationPreferences, valid: ClosedRange<Date>,
                             text: String, summary: ContextSummary)?
     private(set) var turns: [Turn] = []
@@ -187,10 +207,10 @@ struct ConversationHistory {
     private static func digest(_ page: ConversationPage) -> SHA256.Digest {
         var data: [UInt8] = []
         data.reserveCapacity(min(rowLimit, page.messages.count) * 96)
-        func number(_ value: UInt64) {
+        @inline(__always) func number(_ value: UInt64) {
             withUnsafeBytes(of: value) { data.append(contentsOf: $0) }
         }
-        func append(_ value: String) {
+        @inline(__always) func append(_ value: String) {
             var value = value
             value.withUTF8 { bytes in
                 number(UInt64(bytes.count))
@@ -199,7 +219,7 @@ struct ConversationHistory {
         }
         data.append(page.reachedReadLimit ? 1 : 0)
         number(UInt64(page.messages.count))
-        for row in page.messages.suffix(rowLimit) {
+        for row in page.messages.suffix(rowLimit + 1) {
             switch row.author {
             case .me: data.append(1)
             case .other: data.append(2)
@@ -241,6 +261,7 @@ struct ConversationHistory {
             usingPhrases = false
             pageCache = nil
             checkedPage = nil
+            permitsDetailsImage = false
             let raw = privacy.redactSensitivePatterns(in: capture.transcript).trimmingCharacters(in: .whitespacesAndNewlines)
             let hash = ChangeDetector.fingerprint(ChangeDetector.normalizedTranscript(raw))
             if lastScreenText?.hash != hash { lastScreenText = (hash, now) }
@@ -276,30 +297,55 @@ struct ConversationHistory {
         latestIsOutgoing = lastPost?.author == .me
         // A label may fall just outside the time window while its code is inside.
         // Find cross-row matches before filtering the page or adding speaker prefixes.
-        let texts = pageRows.map { PromptSanitizer.sanitizeSingleLinePreserveEmoji($0.text) }
-        // An exact return needs no second scan. Never reuse a negative
-        // result for edited rows, a subset, or a newly appended message.
+        let scanRows = page.messages.suffix(Self.rowLimit + 1)
+        let texts = scanRows.map { PromptSanitizer.sanitizeSingleLinePreserveEmoji($0.text) }
+        let clipped = onlyVisible || page.reachedReadLimit || page.messages.count > Self.rowLimit
         let sensitive = previouslyChecked?.digest == digest
             ? [] : privacy.sensitiveRanges(in: texts.joined(separator: "\n"))
-        checkedPage = sensitive.isEmpty && pageRows.last(where: withinWindow)?.author.isIncoming == true
-            ? CheckedPage(digest: digest) : nil
-        var offset = 0
+        var remaining = sensitive[...]
+        var priorMasks: [String?: Set<SplitMask>] = [:]
+        for row in rows where !row.masks.isEmpty {
+            priorMasks[row.hasStableID ? row.key : nil, default: []].formUnion(row.masks)
+        }
+        var offset = texts.count > pageRows.count ? texts[0].utf16.count + 1 : 0
         var incoming: [Row] = []
-        for (message, text) in zip(pageRows, texts) {
+        incoming.reserveCapacity(pageRows.count)
+        for (message, text) in zip(pageRows, texts.suffix(pageRows.count)) {
             let range = NSRange(location: offset, length: text.utf16.count)
             offset += range.length + 1
-            guard !text.isEmpty, withinWindow(message),
-                  message.author.isIncoming || (message.author == .me && message.media == nil && settings.matchMyStyle) else { continue }
-            let redacted: String
-            if sensitive.contains(where: { NSIntersectionRange($0, range).length > 0 }) {
-                let part = NSMutableString(string: text)
-                let indices = sensitive.reduce(into: IndexSet()) { indices, match in
-                    let portion = NSIntersectionRange(range, match)
-                    if portion.length > 0 {
-                        let start = portion.location - range.location
-                        indices.insert(integersIn: start..<(start + portion.length))
-                    }
+            // Ranges are sorted and disjoint. A spanning match remains at
+            // the front until its last bubble has been processed.
+            while let match = remaining.first, NSMaxRange(match) <= range.location { remaining.removeFirst() }
+            var indices = IndexSet()
+            var masks: Set<SplitMask> = []
+            if clipped, range.location == 0, PrivacyGuard.isIsolatedCode(text) {
+                indices.insert(integersIn: 0..<range.length)
+                masks.insert(SplitMask(NSRange(location: 0, length: range.length), in: text))
+            }
+            for match in remaining {
+                if match.location >= NSMaxRange(range) { break }
+                let portion = NSIntersectionRange(range, match)
+                guard portion.length > 0 else { continue }
+                let local = NSRange(location: portion.location - range.location, length: portion.length)
+                indices.insert(integersIn: local.location..<NSMaxRange(local))
+                if portion != match { masks.insert(SplitMask(local, in: text)) }
+            }
+            if let prior = priorMasks[message.id] {
+                for mask in prior where mask.matches(text, length: range.length) {
+                    indices.insert(integersIn: mask.range.location..<NSMaxRange(mask.range))
+                    masks.insert(mask)
                 }
+            }
+            // Align the complete page, including rows omitted from the
+            // transcript. An edited, removed or reattributed bubble is still
+            // an observation at this position and replaces its former text.
+            let include = !text.isEmpty && withinWindow(message) && (message.author.isIncoming ||
+                (message.author == .me && message.media == nil && settings.matchMyStyle))
+            let redacted: String
+            if !include {
+                redacted = ""
+            } else if !indices.isEmpty {
+                let part = NSMutableString(string: text)
                 for interval in indices.rangeView.reversed() {
                     part.replaceCharacters(in: NSRange(interval), with: "[REDACTED]")
                 }
@@ -307,33 +353,41 @@ struct ConversationHistory {
             } else {
                 redacted = text
             }
-            let id = message.id ?? ChangeDetector.fingerprint("\(message.author)\u{0}\(message.sentAt?.timeIntervalSince1970 ?? 0)\u{0}\(redacted)")
+            let id = message.id ?? ChangeDetector.fingerprint("\(message.author)\u{0}\(message.sentAt?.timeIntervalSince1970 ?? 0)\u{0}\(text)")
             let author: ChatMessage.Author
-            if case .participant(let sender) = message.author {
+            if !include {
+                author = .unknown
+            } else if case .participant(let sender) = message.author {
                 author = .participant(ChangeDetector.fingerprint(sender))
             } else {
                 author = message.author
             }
-            incoming.append(.init(key: id, hasStableID: message.id != nil, text: redacted, author: author, sentAt: message.sentAt,
-                                  media: message.media, firstSeen: now))
+            incoming.append(.init(key: id, hasStableID: message.id != nil, text: redacted, author: author,
+                                  sentAt: message.sentAt, media: message.media, masks: masks, firstSeen: now))
         }
         var prefix: [Row] = []
         if !onlyVisible, let first = incoming.first {
-            // A single repeated "ok" is not sufficient evidence of continuity.
             let candidates = rows.indices.filter { rows[$0].key == first.key }
-            if let start = candidates.last(where: { start in
-                let length = min(rows.count - start, incoming.count)
-                return zip(rows[start...].prefix(length), incoming.prefix(length)).allSatisfy { $0.key == $1.key }
+            // Prefer the longest matching run. A repeated anonymous "ok"
+            // cannot establish which intervening rows are still present.
+            if let start = candidates.first(where: { start in
+                zip(rows[start...], incoming).allSatisfy { $0.key == $1.key }
             }) {
                 let length = min(rows.count - start, incoming.count)
                 for index in 0..<length { incoming[index].firstSeen = rows[start + index].firstSeen }
-                if start + length == rows.count && (length >= 2 || first.sentAt != nil) {
+                let unique = first.hasStableID || (candidates.count == 1 && !incoming.dropFirst().contains { $0.key == first.key })
+                if start > 0, unique, start + length == rows.count, length >= 2 || first.sentAt != nil {
                     prefix = rows[..<start].filter { ($0.sentAt ?? .distantPast) >= cutoff }
                 }
             }
         }
-        rows = Array((prefix + incoming).suffix(Self.rowLimit))
-        let eligible = rows.filter { onlyVisible || ($0.sentAt ?? $0.firstSeen) >= cutoff }
+        rows = prefix.isEmpty ? incoming : Array((prefix + incoming).suffix(Self.rowLimit))
+        let clear = sensitive.isEmpty && !rows.contains(where: { !$0.masks.isEmpty }) &&
+            !page.reachedReadLimit && page.messages.count <= Self.rowLimit
+        permitsDetailsImage = onlyVisible && clear
+        checkedPage = clear && pageRows.last(where: withinWindow)?.author.isIncoming == true
+            ? CheckedPage(digest: digest) : nil
+        let eligible = rows.filter { !$0.text.isEmpty && (onlyVisible || ($0.sentAt ?? $0.firstSeen) >= cutoff) }
         var participants: [String: Int] = [:]
         var parts: [String] = []
         var kept: [Turn] = []
@@ -415,8 +469,10 @@ struct ConversationHistory {
         textFingerprint = ChangeDetector.fingerprint(direction + "\u{0}" + tailKey + "\u{0}" + style + "\u{0}" + text)
         // A byte-identical page can still age out, or a future timestamp can enter the interval.
         if onlyVisible || !pageRows.contains(where: { ($0.sentAt ?? now) > now.addingTimeInterval(60) }) {
-            let oldest = eligible.lazy.map { $0.sentAt ?? $0.firstSeen }.min()
-            let until = onlyVisible ? Date.distantFuture : oldest?.addingTimeInterval(settings.window) ?? now
+            let oldest = eligible.lazy.map { $0.sentAt ?? $0.firstSeen }.min() ?? now
+            // Direction can depend on a sent row even when style is disabled.
+            let firstExpiry = min(oldest, lastPost?.sentAt ?? oldest)
+            let until = onlyVisible ? Date.distantFuture : firstExpiry.addingTimeInterval(settings.window)
             let interval = now...max(now, until)
             pageCache = (digest, settings, interval, text, summary)
             if page.verifyUnchanged != nil, !onlyVisible, pageRows.allSatisfy({ $0.sentAt != nil }) {

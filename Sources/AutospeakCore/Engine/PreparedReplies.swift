@@ -6,7 +6,7 @@ import Foundation
     struct Ticket: Sendable {
         let chat: String
         let revision: String
-        let expires: Date
+        var expires: Date
         var checkedPage: ConversationHistory.CheckedPage?
 
         func matches(_ other: Ticket) -> Bool {
@@ -28,10 +28,13 @@ import Foundation
 
     private struct Pending {
         let id: UInt64
-        let ticket: Ticket
+        var ticket: Ticket
         let task: Task<SuggestionBundle, Error>
         var away: Bool
         var started: Bool
+        var rejoined = false
+
+        var needsExpiry: Bool { away || rejoined }
     }
 
     private var recent: [Ready] = []
@@ -66,11 +69,15 @@ import Foundation
     /// The composer patch must be acquired even when instant suggestions
     /// are disabled. Work can finish during this same fresh page read.
     func mayRestore(chat: String) -> Bool {
-        pending?.ticket.chat == chat || recent.contains { $0.ticket.chat == chat }
+        let now = clock()
+        if let job = pending, job.ticket.chat == chat, job.ticket.expires > now, !job.task.isCancelled { return true }
+        return recent.contains { $0.ticket.chat == chat && $0.ticket.expires > now }
     }
 
     func checkedPage(for chat: String) -> ConversationHistory.CheckedPage? {
-        if let job = pending, job.ticket.chat == chat, job.ticket.expires > clock() { return job.ticket.checkedPage }
+        if let job = pending, job.ticket.chat == chat, job.ticket.expires > clock(), !job.task.isCancelled {
+            return job.ticket.checkedPage
+        }
         guard let entry = recent.first(where: { $0.ticket.chat == chat }), entry.ticket.expires > clock() else { return nil }
         return entry.ticket.checkedPage
     }
@@ -82,7 +89,9 @@ import Foundation
         let now = clock()
         if answered.contains(where: { $0.chat == chat && $0.incoming == incoming && $0.expires > now &&
             (!$0.tentative || confirmBy != nil) }) { return }
-        answered.removeAll { $0.chat == chat }
+        // A virtualized list can roll back more than one turn. Keep earlier
+        // answers in this chat until their own expiry or capacity eviction.
+        answered.removeAll { $0.expires <= now || ($0.chat == chat && $0.incoming == incoming) }
         if answered.count >= Self.capacity { answered.removeFirst() }
         answered.append(.init(chat: chat, incoming: incoming, expires: confirmBy ?? now.addingTimeInterval(Self.lifetime),
                               tentative: confirmBy != nil))
@@ -94,8 +103,9 @@ import Foundation
     }
 
     func store(_ bundle: SuggestionBundle, for ticket: Ticket) {
-        guard !bundle.suggestions.isEmpty, ticket.expires > clock() else { return }
-        recent.removeAll { $0.ticket.chat == ticket.chat }
+        let now = clock()
+        guard !bundle.suggestions.isEmpty, ticket.expires > now else { return }
+        recent.removeAll { $0.ticket.chat == ticket.chat || $0.ticket.expires <= now }
         if recent.count >= Self.capacity { recent.removeFirst() }
         recent.append(.init(ticket: ticket, replies: .init(suggestions: bundle.suggestions)))
         scheduleExpiry()
@@ -104,7 +114,7 @@ import Foundation
     func ready(for ticket: Ticket) -> SuggestionBundle? {
         guard let index = recent.firstIndex(where: { $0.ticket.matches(ticket) }) else { return nil }
         let item = recent[index]
-        guard item.ticket.expires > clock() else { return nil }
+        guard min(item.ticket.expires, ticket.expires) > clock() else { return nil }
         // Refresh eviction order only. A busy conversation must still age out.
         if index != recent.count - 1 { recent.append(recent.remove(at: index)) }
         return item.replies
@@ -112,14 +122,27 @@ import Foundation
 
     /// The foreground can rejoin the same work after a fresh read. It will
     /// verify the editor and conversation once more after the model finishes.
-    func rejoin(_ ticket: Ticket) -> Task<SuggestionBundle, Error>? {
-        guard let job = pending, job.away, job.ticket.matches(ticket), job.ticket.expires > clock() else { return nil }
+    func rejoin(_ ticket: inout Ticket?) -> Task<SuggestionBundle, Error>? {
+        guard let lookup = ticket, let job = pending, job.away, job.ticket.matches(lookup),
+              !job.task.isCancelled else { return nil }
+        // Both the running job and the caller's eventual cache write must
+        // respect the original window, even across repeated app switches.
+        let end = min(job.ticket.expires, lookup.expires)
+        guard end > clock() else { return nil }
+        ticket?.expires = end
+        pending?.ticket.expires = end
+        pending?.rejoined = true
         pending?.away = false
         scheduleExpiry()
         return job.task
     }
 
-    /// At most one job can be in flight. Only an on-device job for a
+    private func canStart(_ id: UInt64) -> Bool {
+        guard let pending, pending.id == id, !pending.task.isCancelled else { return false }
+        return pending.ticket.expires > clock()
+    }
+
+    /// Only one job owns the pending slot. Only an on-device job for a
     /// previously verified turn may start after leaving the foreground.
     func start(_ ticket: Ticket, provider: any SuggestionBackend, request: SuggestionRequest,
                localDelay: Duration? = nil, permitsBackgroundStart: (@MainActor () -> Bool)? = nil,
@@ -130,15 +153,22 @@ import Foundation
         let task = Task { @MainActor [weak self] in
             defer { self?.finish(id: id) }
             if let localDelay { try await Task.sleep(for: localDelay) }
-            try Task.checkCancellation()
-            guard self?.pending?.id == id, let now = self?.clock(), ticket.expires > now else { throw CancellationError() }
-            if self?.pending?.away == true, permitsBackgroundStart?() != true { throw CancellationError() }
+            guard self?.canStart(id) == true else { throw CancellationError() }
+            // Both callbacks can synchronously invalidate or replace this job.
+            if self?.pending?.away == true {
+                guard permitsBackgroundStart?() == true, self?.canStart(id) == true else { throw CancellationError() }
+            }
+            if let didStart {
+                didStart()
+                guard self?.canStart(id) == true else { throw CancellationError() }
+            }
             self?.pending?.started = true
-            didStart?()
             let result = try await provider.generateSuggestions(for: request)
             try Task.checkCancellation()
-            if self?.pending?.id == id, self?.pending?.away == true {
-                self?.store(result, for: ticket)
+            guard let self, let current = self.pending, current.id == id,
+                  !current.needsExpiry || current.ticket.expires > self.clock() else { throw CancellationError() }
+            if current.away {
+                self.store(result, for: current.ticket)
             }
             return result
         }
@@ -155,7 +185,8 @@ import Foundation
     }
 
     func leave() {
-        guard let job = pending, job.started, !job.away, job.ticket.expires > clock() else { return }
+        guard let job = pending, !job.away else { return }
+        guard job.started, job.ticket.expires > clock() else { cancelPending(); return }
         pending?.away = true
         scheduleExpiry()
     }
@@ -192,7 +223,7 @@ import Foundation
     private func scheduleExpiry() {
         var next = recent.map(\.ticket.expires).min()
         if let answer = answered.map(\.expires).min() { next = min(next ?? answer, answer) }
-        if let job = pending, job.away { next = min(next ?? job.ticket.expires, job.ticket.expires) }
+        if let job = pending, job.needsExpiry { next = min(next ?? job.ticket.expires, job.ticket.expires) }
         guard next != deadline else { return }
         deadline = next
         expiry?.cancel()
@@ -205,7 +236,7 @@ import Foundation
             self.deadline = nil
             self.recent.removeAll { $0.ticket.expires <= now }
             self.answered.removeAll { $0.expires <= now }
-            if let pending = self.pending, pending.away, pending.ticket.expires <= now {
+            if let pending = self.pending, pending.needsExpiry, pending.ticket.expires <= now {
                 self.cancelPending()
             }
             self.scheduleExpiry()

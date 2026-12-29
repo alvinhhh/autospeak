@@ -265,6 +265,33 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         }
     }
 
+    @MainActor func testDetailsDoesNotReattachRedactedTextWhenItsLabelScrollsAway() async throws {
+        let chat = ChatFixture()
+        var config = AutospeakConfig(debounceSeconds: 0, minimumRequestIntervalSeconds: 0)
+        config.conversation.historyMinutes = 0
+        config.attachScreenshotForDetails = true
+        chat.isolatedImage = true
+        let label = ChatMessage("password:", author: .other, id: "1")
+        let value = ChatMessage("apricot", author: .other, id: "2")
+        let clean = ChatMessage("meet for lunch?", author: .other, id: "3")
+        let c = AutospeakCoordinator(config: config, backend: chat, capturer: chat, inserter: chat)
+        chat.page = .init(messages: [label, value, clean])
+        await c.handleFocusUpdate(draftSnapshot(nil, id: UUID()))
+        await c.handleKeyEvent(.keyD(modifiers: .option))
+        chat.page = .init(messages: [value, clean])
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        await c.submitSteeringPrompt("shorter")
+        XCTAssertEqual(chat.requests.map(\.mode), [.moreDetails, .moreDetails, .steerOrAsk])
+        for request in chat.requests {
+            XCTAssertTrue(request.ocrTranscript.contains("[REDACTED]"))
+            XCTAssertFalse(request.ocrTranscript.contains(value.text))
+            XCTAssertNil(request.screenshotPNGData)
+        }
+        chat.page = .init(messages: [clean])
+        await c.handleKeyEvent(.keyR(modifiers: .option))
+        XCTAssertEqual(chat.requests.last?.screenshotPNGData, Data([1]))
+    }
+
     @MainActor func testAnsweredConversationSuppressesAutomaticLocalCachedAndModelReplies() async throws {
         for matching in [false, true] {
             for instant in [false, true] {

@@ -5,7 +5,6 @@ import ScreenCaptureKit
 import Vision
 
 final class ScreenCaptureService: WindowContextCapturing, Sendable {
-  private let privacy = PrivacyGuard()
   private let tracker: AccessibilityTracker
   @MainActor var onFirstComposerCapture: ((FocusedComposerSnapshot) -> Void)?
 
@@ -67,25 +66,43 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     // Bare OCR has no sender boundaries. On a supported messenger, wait
     // for a verified transcript instead of guessing that its last line is incoming.
     let page = reading.page ?? (requiresSender ? ConversationPage(messages: []) : nil)
-    let allowed = wantsImage && reading.pane != nil && page?.reachedReadLimit == false
-      ? reading.regions.allowed : []
-    let attach = !allowed.isEmpty
-    if let page, !needsPatch, !attach {
+    let details = wantsImage && reading.pane != nil
+      ? DetailsSource(page: reading.page, regions: reading.regions) : nil
+    if let page, !needsPatch, details == nil {
       return CapturedWindowContext(transcript: "", page: page)
     }
 
     let shot: WindowImage
-    if page != nil, let cropped = try await appearance {
-      shot = cropped
-    } else {
-      shot = try await capture(snapshot, windowID: windowID, composerOnly: requiresSender && !attach)
+    do {
+      if page != nil, let cropped = try await appearance {
+        shot = cropped
+      } else {
+        shot = try await capture(snapshot, windowID: windowID, composerOnly: requiresSender && details == nil)
+      }
+    } catch where wantsImage {
+      try Task.checkCancellation()
+      let fresh = try reader.read()
+      return CapturedWindowContext(transcript: "", page: fresh.page ?? ConversationPage(messages: []))
     }
     try Task.checkCancellation()
     let image = shot.image
     let patch = Self.detachedPatch(from: image, crop: shot.crop, empty: snapshot.isEmpty)
-    // A screenshot cannot obey a time window when the visible page also contains
-    // older messages. Restrict opt-in Details images to visible-only mode.
-    if let page, !attach {
+    if let details {
+      // Repeat the AX read with the same clock. Even a small shift tolerated
+      // for the composer swatch can put other pixels inside a message body.
+      let fresh = try reader.read()
+      var png: Data?
+      if reading.matchesImageSource(fresh),
+         let pane = Self.conversationBounds(content: contentFrameAX, composer: snapshot.inputFrameAX, pane: fresh.pane) {
+        png = details.png(from: image, window: shot.frame, expectedWindow: snapshot.windowFrameAX,
+                          pane: pane, recognize: Self.recognizeText)
+      }
+      try Task.checkCancellation()
+      return CapturedWindowContext(transcript: "", page: fresh.page ?? ConversationPage(messages: []),
+                                   screenshotPNGData: png, screenshotIsIncomingOnly: png != nil,
+                                   composerBackgroundPatch: patch, composerCropOriginInWindowPixels: shot.origin)
+    }
+    if let page {
       switch anchor.app {
       case .messages: RuntimeDiagnostics.record("Capture", "Read Messages transcript")
       case .discord: RuntimeDiagnostics.record("Capture", "Read Discord channel messages")
@@ -96,106 +113,127 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
                                    composerCropOriginInWindowPixels: shot.origin)
     }
     guard let pane = Self.conversationBounds(content: contentFrameAX, composer: snapshot.inputFrameAX, pane: reading.pane),
-          let intersection = CoordinateConverter.windowRelativePixelRect(
-            forAXRect: pane, insideWindowAX: shot.frame,
-            imageWidthPixels: image.width, imageHeightPixels: image.height)
+          let crop = Self.paneCrop(pane, window: shot.frame, image: image),
+          let paneImage = image.cropping(to: crop)
     else { throw AutospeakError.captureUnavailable("Conversation pane unavailable.") }
+    let joined = try Self.recognizeText(paneImage).map(\.text).filter { !$0.isEmpty }.joined(separator: "\n")
+    RuntimeDiagnostics.record("Capture", joined.isEmpty ? "No text recognized above the composer." : "Window capture and OCR succeeded", issue: joined.isEmpty)
+    return CapturedWindowContext(transcript: joined, composerBackgroundPatch: patch,
+                                 composerCropOriginInWindowPixels: shot.origin)
+  }
 
-    let minX = ceil(intersection.minX)
-    let minY = ceil(intersection.minY)
-    let maxX = floor(intersection.maxX)
-    let maxY = floor(intersection.maxY)
-    let inwardRect = CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
+  struct RecognizedLine {
+    let text: String
+    let box: CGRect // Vision's normalized, bottom-left coordinates
+  }
 
-    guard !intersection.isNull,
-          inwardRect.width >= 40,
-          inwardRect.height >= 40,
-          let paneImage = image.cropping(to: inwardRect)
-    else {
-      throw AutospeakError.captureUnavailable("Conversation container above composer is empty or ambiguous")
-    }
-
-    let conversationImage: CGImage
-    if attach {
-      // The chat can move between the AX read and the window capture. Repeat
-      // the read with the same clock and reject a shifted or replaced layout.
-      let fresh = try reader.read()
-      let rects = allowed.compactMap { body -> CGRect? in
-        guard let pixels = CoordinateConverter.windowRelativePixelRect(
-          forAXRect: body, insideWindowAX: shot.frame,
-          imageWidthPixels: image.width, imageHeightPixels: image.height) else { return nil }
-        return pixels.offsetBy(dx: -inwardRect.minX, dy: -inwardRect.minY)
-      }
-      guard reading.matchesImageSource(fresh),
-            let isolated = Self.incomingImage(paneImage, topLeftRects: rects) else {
-        return CapturedWindowContext(transcript: "", page: fresh.page ?? ConversationPage(messages: []),
-                                     composerBackgroundPatch: patch, composerCropOriginInWindowPixels: shot.origin)
-      }
-      conversationImage = isolated
-    } else {
-      conversationImage = paneImage
-    }
+  private static func recognizeText(_ image: CGImage) throws -> [RecognizedLine] {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = true
-    try VNImageRequestHandler(cgImage: conversationImage).perform([request])
-    let observations = (request.results ?? []).sorted { $0.boundingBox.midY > $1.boundingBox.midY }
+    try VNImageRequestHandler(cgImage: image).perform([request])
+    return (request.results ?? []).sorted { $0.boundingBox.midY > $1.boundingBox.midY }.map {
+      RecognizedLine(text: $0.topCandidates(1).first?.string ?? "", box: $0.boundingBox)
+    }
+  }
 
-    var joined = ""
-    var indexedBoxes: [(range: NSRange, box: CGRect)] = []
-    for obs in observations {
-      guard let text = obs.topCandidates(1).first?.string, !text.isEmpty else { continue }
-      if !joined.isEmpty { joined.append("\n") }
-      let start = (joined as NSString).length
-      joined.append(text)
-      let len = (text as NSString).length
-      indexedBoxes.append((NSRange(location: start, length: len), obs.boundingBox))
+  private static func paneCrop(_ pane: CGRect, window: CGRect, image: CGImage) -> CGRect? {
+    guard let rect = CoordinateConverter.windowRelativePixelRect(
+      forAXRect: pane, insideWindowAX: window, imageWidthPixels: image.width, imageHeightPixels: image.height
+    ), let crop = wholePixels(rect), crop.width >= 40, crop.height >= 40 else { return nil }
+    return crop
+  }
+
+  private static func wholePixels(_ rect: CGRect) -> CGRect? {
+    guard rect.size.width > 0, rect.size.height > 0, !rect.isInfinite,
+          rect.minX.isFinite, rect.minY.isFinite, rect.maxX.isFinite, rect.maxY.isFinite else { return nil }
+    let x = ceil(rect.minX), y = ceil(rect.minY)
+    let right = floor(rect.maxX), bottom = floor(rect.maxY)
+    guard right > x, bottom > y else { return nil }
+    return CGRect(x: x, y: y, width: right - x, height: bottom - y)
+  }
+
+  struct DetailsSource {
+    // Text needs an exact OCR match. An attachment has its own verified
+    // element and message ID, but no accessible transcript of its pixels.
+    private let bodies: [(frame: CGRect, text: String?)]
+
+    init?(page: ConversationPage?, regions: MessageRegions) {
+      guard let page, !page.reachedReadLimit else { return nil }
+      let incoming = page.messages.filter { $0.visible && $0.author.isIncoming }
+      let allowed = regions.allowed
+      // Readers record bodies in page order. A missing or excluded body
+      // breaks that correspondence. A media label cannot verify its pixels.
+      guard !allowed.isEmpty, allowed.count == incoming.count else { return nil }
+      for (index, body) in allowed.enumerated() {
+        guard !allowed.prefix(index).contains(where: { !$0.frame.intersection(body.frame).isEmpty }) else { return nil }
+      }
+      let privacy = PrivacyGuard()
+      let raw = page.messages.map(\.text)
+      let clean = raw.map(PromptSanitizer.sanitizeSingleLinePreserveEmoji)
+      // Scan before filtering senders or visibility. The label of a secret
+      // may be in a different row, including one outside the pane.
+      guard !privacy.containsSensitivePatterns(in: raw.joined(separator: "\n")),
+            !privacy.containsSensitivePatterns(in: clean.joined(separator: "\n")) else { return nil }
+      bodies = zip(allowed, incoming).compactMap { body, message in
+        if message.media != nil {
+          guard let id = body.attachmentID, !id.isEmpty, message.id == id else { return nil }
+          return (body.frame, nil)
+        }
+        guard body.attachmentID == nil else { return nil }
+        let text = PromptSanitizer.sanitizeSingleLinePreserveEmoji(message.text)
+        return text.isEmpty ? nil : (body.frame, text)
+      }
+      guard !bodies.isEmpty,
+            !privacy.containsSensitivePatterns(in: bodies.compactMap(\.text).joined(separator: "\n")) else { return nil }
     }
 
-    var png: Data?
-    // Fail closed: never attach a screenshot when Vision recognized zero usable observations (cannot verify no secrets exist).
-    if attach, !indexedBoxes.isEmpty {
-      let sensitiveRanges = privacy.sensitiveRanges(in: joined)
-      let fullRect = CGRect(x: 0, y: 0, width: conversationImage.width, height: conversationImage.height)
-      var redactionRects: [CGRect] = []
-      var allRangesLocalized = true
-      for secretRange in sensitiveRanges {
-        var matchedAnyValidBox = false
-        for entry in indexedBoxes where NSIntersectionRange(entry.range, secretRange).length > 0 {
-          let pixelRect = CGRect(
-            x: entry.box.minX * CGFloat(conversationImage.width),
-            y: entry.box.minY * CGFloat(conversationImage.height),
-            width: entry.box.width * CGFloat(conversationImage.width),
-            height: entry.box.height * CGFloat(conversationImage.height)
-          ).insetBy(dx: -6, dy: -4).intersection(fullRect)
-          if !pixelRect.isNull && pixelRect.width >= 2 && pixelRect.height >= 2 {
-            redactionRects.append(pixelRect)
-            matchedAnyValidBox = true
-          }
-        }
-        if !matchedAnyValidBox {
-          allRangesLocalized = false
-          break
-        }
+    func png(from image: CGImage, window: CGRect, expectedWindow: CGRect, pane: CGRect,
+             recognize: (CGImage) throws -> [RecognizedLine]) -> Data? {
+      guard window == expectedWindow, let crop = ScreenCaptureService.paneCrop(pane, window: window, image: image),
+            let paneImage = image.cropping(to: crop) else { return nil }
+      var rects: [CGRect] = []
+      for body in bodies {
+        guard let pixels = CoordinateConverter.windowRelativePixelRect(
+          forAXRect: body.frame, insideWindowAX: window,
+          imageWidthPixels: image.width, imageHeightPixels: image.height
+        ), let part = ScreenCaptureService.wholePixels(pixels.intersection(crop)) else { return nil }
+        rects.append(part.offsetBy(dx: -crop.minX, dy: -crop.minY))
       }
-      if allRangesLocalized {
-        let redactedConversation = try renderRedactedPNGImage(
-          from: conversationImage,
-          redactionRects: redactionRects
-        )
-        png = try encodeScaledPNG(redactedConversation, maxDimension: 1600)
-      }
-    }
+      guard let isolated = ScreenCaptureService.incomingImage(paneImage, topLeftRects: rects),
+            let lines = try? recognize(isolated), !lines.isEmpty,
+            !PrivacyGuard().containsSensitivePatterns(in: lines.map(\.text).joined(separator: "\n")) else { return nil }
 
-    RuntimeDiagnostics.record("Capture", joined.isEmpty ? "No text recognized above the composer." : "Window capture and OCR succeeded", issue: joined.isEmpty)
-    return CapturedWindowContext(
-      transcript: joined,
-      page: reading.page,
-      screenshotPNGData: png,
-      screenshotIsIncomingOnly: attach && png != nil,
-      composerBackgroundPatch: patch,
-      composerCropOriginInWindowPixels: shot.origin
-    )
+      // A single recognized line cannot authorize the rest of a bubble.
+      // Require the complete AX text in each body, then copy only the pixels
+      // that also lie inside the corresponding recognized lines.
+      let width = CGFloat(isolated.width), height = CGFloat(isolated.height)
+      var recognized = Array(repeating: [String](), count: bodies.count)
+      var verified: [CGRect] = []
+      for line in lines {
+        let box = line.box
+        guard !PromptSanitizer.sanitizeSingleLinePreserveEmoji(line.text).isEmpty,
+              box.size.width > 0, box.size.height > 0,
+              CGRect(x: 0, y: 0, width: 1, height: 1).contains(box) else { return nil }
+        let pixels = CGRect(x: box.minX * width, y: (1 - box.maxY) * height,
+                            width: box.width * width, height: box.height * height)
+        guard let part = ScreenCaptureService.wholePixels(pixels),
+              let index = rects.firstIndex(where: { $0.contains(part) }) else { return nil }
+        recognized[index].append(line.text)
+        if bodies[index].text != nil { verified.append(part) }
+      }
+      for (index, lines) in recognized.enumerated() {
+        if let text = bodies[index].text {
+          guard PromptSanitizer.sanitizeSingleLinePreserveEmoji(lines.joined(separator: " ")) == text else { return nil }
+        } else if !lines.isEmpty {
+          // Never infer that an attachment is safe from a different bubble's OCR.
+          guard !PrivacyGuard().containsSensitivePatterns(in: lines.joined(separator: " ")) else { return nil }
+          verified.append(rects[index])
+        }
+      }
+      guard let result = ScreenCaptureService.incomingImage(isolated, topLeftRects: verified) else { return nil }
+      return try? ScreenCaptureService.encodeScaledPNG(result, maxDimension: 1600)
+    }
   }
 
   private struct WindowImage: Sendable {
@@ -299,14 +337,12 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
   /// approved bodies. Perform OCR and scaling on this result, never the raw pane.
   static func incomingImage(_ image: CGImage, topLeftRects: [CGRect]) -> CGImage? {
     let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-    let clips = topLeftRects.compactMap { rect -> CGRect? in
-      guard !rect.isEmpty, !rect.isInfinite, rect.origin.x.isFinite, rect.origin.y.isFinite,
-            rect.width.isFinite, rect.height.isFinite else { return nil }
-      let part = rect.intersection(full)
-      let x = ceil(part.minX), y = ceil(part.minY)
-      let right = floor(part.maxX), bottom = floor(part.maxY)
-      guard !part.isEmpty, right > x, bottom > y else { return nil }
-      return CGRect(x: x, y: full.height - bottom, width: right - x, height: bottom - y)
+    var clips: [CGRect] = []
+    for rect in topLeftRects {
+      guard let pixels = wholePixels(rect) else { return nil }
+      let part = pixels.intersection(full)
+      guard !part.isEmpty else { return nil }
+      clips.append(CGRect(x: part.minX, y: full.height - part.maxY, width: part.width, height: part.height))
     }
     guard !clips.isEmpty, let context = CGContext(
       data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -321,32 +357,7 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
     return context.makeImage()
   }
 
-  private func renderRedactedPNGImage(from image: CGImage, redactionRects: [CGRect]) throws -> CGImage {
-    guard !redactionRects.isEmpty else { return image }
-    guard let context = CGContext(
-      data: nil,
-      width: image.width,
-      height: image.height,
-      bitsPerComponent: 8,
-      bytesPerRow: 0,
-      space: CGColorSpaceCreateDeviceRGB(),
-      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-    ) else {
-      throw AutospeakError.captureUnavailable("Redaction bitmap allocation failed")
-    }
-    let fullRect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-    context.draw(image, in: fullRect)
-    context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
-    for rect in redactionRects {
-      context.fill(rect)
-    }
-    guard let redacted = context.makeImage() else {
-      throw AutospeakError.captureUnavailable("Redacted image creation failed")
-    }
-    return redacted
-  }
-
-  private func encodeScaledPNG(_ image: CGImage, maxDimension: CGFloat) throws -> Data {
+  private static func encodeScaledPNG(_ image: CGImage, maxDimension: CGFloat) throws -> Data {
     let ratio = min(1, maxDimension / CGFloat(max(image.width, image.height)))
     let width = max(1, Int(CGFloat(image.width) * ratio))
     let height = max(1, Int(CGFloat(image.height) * ratio))

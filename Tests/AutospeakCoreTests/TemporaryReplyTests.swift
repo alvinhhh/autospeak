@@ -25,12 +25,13 @@ import os
     func finish() { held = false; wait?.resume(); wait = nil }
 }
 
-@MainActor private final class ActiveChat: WindowContextCapturing, TextInserting {
-    let primary = TestProvider("primary")
-    let local = TestProvider("preview")
+@MainActor final class ActiveChat: WindowContextCapturing, TextInserting {
+    fileprivate let primary = TestProvider("primary")
+    fileprivate let local = TestProvider("preview")
     var messages = [ChatMessage("Which album is worth hearing?", author: .other, id: "1")]
     var inserted = [String]()
-    var checks = 0
+    var checkedEditors = [FocusedComposerSnapshot]()
+    var checks: Int { checkedEditors.count }
     var reads = 0
     let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 300))
     var slot: CheckedContinuation<Void, Never>?
@@ -54,7 +55,7 @@ import os
     }
     var recheck: CheckedContinuation<Void, Never>?
     var holdRecheck = false
-    enum ReadGap { case empty, unavailable, denied }
+    enum ReadGap { case empty, unavailable, denied, sent, page([ChatMessage]) }
     var gaps = [ReadGap]()
     let patch = CGContext(data: nil, width: 16, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
@@ -63,7 +64,7 @@ import os
         return .init(transcript: "", page: .init(messages: messages), composerBackgroundPatch: patch)
     }
     func recheckText(for snapshot: FocusedComposerSnapshot) async throws -> CapturedWindowContext {
-        checks += 1
+        checkedEditors.append(snapshot)
         if holdRecheck {
             holdRecheck = false
             await withCheckedContinuation { recheck = $0 }
@@ -73,6 +74,8 @@ import os
             case .empty: return .init(transcript: "", page: .init(messages: []))
             case .unavailable: throw AutospeakError.captureUnavailable("Transcript still loading")
             case .denied: throw AutospeakError.privacyBlocked("Permission denied")
+            case .sent: return .init(transcript: "", page: .init(messages: messages + [.init("Done", author: .me, id: "sent")]))
+            case .page(let rows): return .init(transcript: "", page: .init(messages: rows))
             }
         }
         return .init(transcript: "", page: .init(messages: messages))
@@ -141,6 +144,147 @@ import os
 }
 
 final class TemporaryReplyTests: XCTestCase {
+    @MainActor func testCycleAndTruncatedTabRecheckTemporaryReplyWhenTakingOverARead() async throws {
+        enum Read: CaseIterable { case notification, provider, slot }
+        enum Page: CaseIterable { case unchanged, answered, denied }
+        for read in Read.allCases {
+            for cycle in [false, true] {
+                for page in Page.allCases {
+                    let chat = ActiveChat()
+                    let c = read == .slot ? await chat.followUp() : chat.coordinator()
+                    let request = await chat.start(c)
+                    defer { chat.primary.finish(); chat.releaseSlot() }
+                    try await chat.waitFor {
+                        c.showingTemporaryReply && (read == .slot ? chat.slot != nil : chat.primary.wait != nil)
+                    }
+                    let token = try XCTUnwrap(c.displayedToken(forSuggestionAt: cycle ? 1 : 0))
+                    chat.holdRecheck = true
+                    var notification: Task<Void, Never>?
+                    switch read {
+                    case .notification: notification = Task { await c.checkIncomingWhileGenerating() }
+                    case .provider: chat.primary.finish()
+                    case .slot: chat.releaseSlot()
+                    }
+                    try await chat.waitFor { chat.recheck != nil }
+                    XCTAssertTrue(c.currentDisplayedTokens.isEmpty)
+                    switch page {
+                    case .unchanged: break
+                    case .answered: chat.messages.append(.init("Already sent", author: .me, id: "3"))
+                    case .denied: chat.gaps = [.denied]
+                    }
+                    let action = await c.handleKeyEvent(.tab(modifiers: cycle ? .option : []),
+                                                        expectedToken: token, isGhostTruncated: true)
+                    if page != .unchanged {
+                        XCTAssertEqual(action, .passThrough)
+                        XCTAssertNil(c.activeDisplayedToken)
+                        XCTAssertFalse(c.isDetailsOpen)
+                    }
+                    chat.recheck?.resume()
+                    chat.primary.finish()
+                    await notification?.value
+                    await request.value
+                    XCTAssertEqual(c.activeGhostText, page == .unchanged && cycle ? "preview 2" : nil)
+                    XCTAssertEqual(c.previewedTruncatedSuggestion?.text, page == .unchanged && !cycle ? "preview" : nil)
+                    XCTAssertEqual(c.isDetailsOpen, page == .unchanged && !cycle)
+                    XCTAssertFalse(c.isBusy)
+                    XCTAssertTrue(chat.inserted.isEmpty)
+                    XCTAssertEqual(chat.primary.calls, 1)
+                }
+            }
+        }
+    }
+
+    @MainActor func testFocusingSameEmptyComposerDuringFinalReadVerifiesFocusedPage() async throws {
+        enum Page: CaseIterable { case unchanged, detached, answered, sentThenHidden, denied }
+        for page in Page.allCases {
+            let chat = ActiveChat()
+            chat.current = chat.editor(focused: false)
+            let c = chat.coordinator()
+            let request = await chat.start(c)
+            defer { chat.primary.finish() }
+            try await chat.waitFor { c.showingTemporaryReply && chat.primary.wait != nil }
+            let epoch = c.memoryClearEpoch
+            chat.holdRecheck = true
+            chat.primary.finish()
+            try await chat.waitFor { chat.recheck != nil }
+            let checks = chat.checks
+            chat.current = chat.editor(focused: true)
+            XCTAssertTrue(c.canKeepPreview(whenFocusing: chat.current))
+            await c.handleFocusUpdate(chat.current)
+            XCTAssertTrue(c.isCapturing)
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertEqual(c.memoryClearEpoch, epoch)
+            switch page {
+            case .unchanged: break
+            case .detached: chat.gaps = [.unavailable]
+            case .answered: chat.messages.append(.init("Already sent", author: .me, id: "2"))
+            case .sentThenHidden: chat.gaps = [.sent]
+            case .denied: chat.gaps = [.denied]
+            }
+            chat.recheck?.resume()
+            await request.value
+            XCTAssertEqual(chat.checks - checks, page == .denied ? 0 : 1)
+            if page != .denied { XCTAssertEqual(chat.checkedEditors.last, chat.current) }
+            XCTAssertEqual(c.activeDisplayedToken?.text, page == .unchanged || page == .detached ? "primary" : nil)
+            if page == .sentThenHidden {
+                await c.pollCaptureIfNeeded()
+                XCTAssertNil(c.activeDisplayedToken)
+            }
+            XCTAssertFalse(c.isBusy)
+            XCTAssertEqual(chat.primary.calls, 1)
+            XCTAssertEqual(chat.local.calls, 1)
+            XCTAssertTrue(chat.inserted.isEmpty)
+        }
+    }
+
+    @MainActor func testOnlyTheInterceptedTabCanFinishItsCheck() async throws {
+        enum Event: CaseIterable { case cycle, cancelled, switched, escape }
+        for event in Event.allCases {
+            let chat = ActiveChat()
+            let c = chat.coordinator()
+            let request = await chat.start(c)
+            defer { chat.primary.finish() }
+            try await chat.waitFor { c.showingTemporaryReply && chat.primary.wait != nil }
+            let first = try XCTUnwrap(c.activeDisplayedToken)
+            let next = try XCTUnwrap(c.displayedToken(forSuggestionAt: 1))
+            chat.holdRecheck = true
+            let notification = Task { await c.checkIncomingWhileGenerating() }
+            try await chat.waitFor { chat.recheck != nil }
+            let oldRead = try XCTUnwrap(chat.recheck)
+            chat.recheck = nil
+            let wrongRow = await c.handleKeyEvent(.tab(modifiers: .option), expectedToken: first)
+            XCTAssertEqual(wrongRow, .passThrough)
+            XCTAssertTrue(c.isGenerating)
+            chat.holdRecheck = true
+            let tab = Task { await c.handleKeyEvent(.tab(modifiers: .option), expectedToken: next) }
+            try await chat.waitFor { chat.recheck != nil }
+            chat.holdRecheck = false
+            oldRead.resume()
+            chat.primary.finish()
+            await notification.value
+            await request.value
+            XCTAssertTrue(c.isCheckingPage)
+            XCTAssertTrue(c.currentDisplayedTokens.isEmpty)
+            let repeated = await c.handleKeyEvent(.tab(modifiers: []), expectedToken: first)
+            XCTAssertEqual(repeated, .passThrough)
+            switch event {
+            case .cycle: break
+            case .cancelled: tab.cancel()
+            case .switched:
+                chat.current = composerFixture(title: "Another chat")
+                await c.handleFocusUpdate(chat.current)
+                await c.pollCaptureIfNeeded()
+            case .escape: await c.handleKeyEvent(.escape)
+            }
+            chat.recheck?.resume()
+            let action = await tab.value
+            if event != .cycle { XCTAssertEqual(action, .passThrough) }
+            XCTAssertEqual(c.activeGhostText, event == .cycle ? "preview 2" : event == .switched ? "primary" : nil)
+            XCTAssertFalse(c.isBusy)
+            XCTAssertTrue(chat.inserted.isEmpty)
+        }
+    }
+
     @MainActor func testTabDuringSlotCheckChecksForANewPostAndStopsTheQueue() async throws {
         for changed in [false, true] {
             let chat = ActiveChat()
@@ -152,8 +296,10 @@ final class TemporaryReplyTests: XCTestCase {
             chat.holdRecheck = true
             chat.releaseSlot()
             try await chat.waitFor { chat.recheck != nil }
+            let checks = chat.checks
             if changed { chat.messages.append(.init("already decided", author: .other, id: "3")) }
             await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
+            XCTAssertEqual(chat.checks, checks + 1)
             chat.recheck?.resume()
             await task.value
             XCTAssertEqual(chat.inserted, changed ? [] : ["preview"])
@@ -208,24 +354,57 @@ final class TemporaryReplyTests: XCTestCase {
     }
 
     @MainActor func testFocusingDuringProviderSlotCheckKeepsTheSameChat() async throws {
-        let chat = ActiveChat()
-        chat.current = chat.editor(focused: false)
-        let c = await chat.followUp()
-        let task = Task { await c.pollCaptureIfNeeded(incomingHint: true) }
-        defer { chat.releaseSlot() }
-        try await chat.waitFor { chat.slot != nil && c.showingTemporaryReply }
-        let epoch = c.memoryClearEpoch
-        chat.holdRecheck = true
-        chat.releaseSlot()
-        try await chat.waitFor { chat.recheck != nil }
-        chat.current = chat.editor(focused: true)
-        await c.handleFocusUpdate(chat.current)
-        XCTAssertNil(c.activeDisplayedToken)
-        chat.recheck?.resume()
-        await task.value
-        XCTAssertEqual(c.activeDisplayedToken?.text, "primary")
-        XCTAssertEqual(chat.primary.calls, 2)
-        XCTAssertEqual(c.memoryClearEpoch, epoch)
+        enum Page: CaseIterable { case unchanged, detached, detachedChanged, changed, answered, sentThenHidden, denied, earlyWake }
+        for page in Page.allCases {
+            let chat = ActiveChat()
+            chat.current = chat.editor(focused: false)
+            let c = await chat.followUp()
+            let task = Task { await c.pollCaptureIfNeeded(incomingHint: true) }
+            defer { chat.releaseSlot() }
+            try await chat.waitFor { chat.slot != nil && c.showingTemporaryReply }
+            let epoch = c.memoryClearEpoch
+            XCTAssertEqual(chat.delay, .seconds(10))
+            chat.holdRecheck = true
+            chat.releaseSlot(after: page == .earlyWake ? 9 : 10)
+            try await chat.waitFor { chat.recheck != nil }
+            let oldRead = try XCTUnwrap(chat.recheck)
+            chat.recheck = nil
+            XCTAssertEqual(chat.checkedEditors.last, chat.current)
+            chat.current = chat.editor(focused: true)
+            await c.handleFocusUpdate(chat.current)
+            XCTAssertNil(c.activeDisplayedToken)
+            let oldRows = chat.messages
+            switch page {
+            case .unchanged, .earlyWake: break
+            case .detached: chat.gaps = [.unavailable]
+            case .changed, .detachedChanged, .answered:
+                chat.gaps = page == .detachedChanged ? [.unavailable] : [.page(oldRows)]
+                chat.messages.append(.init("Already decided", author: page == .answered ? .me : .other, id: "3"))
+            case .sentThenHidden: chat.gaps = [.sent]
+            case .denied: chat.gaps = [.page(oldRows), .denied]
+            }
+            chat.holdRecheck = true
+            oldRead.resume()
+            try await chat.waitFor { chat.recheck != nil || !c.isBusy }
+            XCTAssertEqual(chat.checkedEditors.last, chat.current)
+            XCTAssertTrue(c.isCheckingPage)
+            XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertEqual(chat.primary.calls, 1)
+            chat.recheck?.resume()
+            await task.value
+            let dispatched = page == .unchanged || page == .detached
+            XCTAssertEqual(c.activeDisplayedToken?.text, dispatched ? "primary" : nil)
+            XCTAssertEqual(chat.primary.calls, dispatched ? 2 : 1)
+            XCTAssertEqual(c.requestCount, chat.primary.calls)
+            XCTAssertFalse(c.isBusy)
+            if page == .denied { XCTAssertNil(c.activeSnapshot) }
+            else { XCTAssertEqual(c.memoryClearEpoch, epoch) }
+            if page == .sentThenHidden || page == .answered {
+                await c.pollCaptureIfNeeded()
+                XCTAssertNil(c.activeDisplayedToken)
+                XCTAssertEqual(chat.primary.calls, 1)
+            }
+        }
     }
 
     @MainActor func testUnavailableLocalFollowUpResumesPollingWithoutRepeatingTheModel() async throws {

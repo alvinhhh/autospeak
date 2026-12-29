@@ -38,6 +38,28 @@ func composerFixture(
 }
 
 final class PrivacyGuardTests: XCTestCase {
+    func testEligibilityCanOnlyBeReusedForTheSameFieldAndMetadata() {
+        let token = UUID()
+        let field = composerFixture(focusToken: token)
+        XCTAssertTrue(PrivacyGuard.sameEligibility(field, composerFixture(focusToken: token, empty: false)))
+        for other in [
+            composerFixture(), composerFixture("com.hnc.Discord", focusToken: token),
+            composerFixture(focusToken: token, title: "Other"),
+            composerFixture(focusToken: token, url: "https://example.com"),
+            composerFixture(focusToken: token, role: "AXTextField"),
+            composerFixture(focusToken: token, subrole: "AXSecureTextField"),
+            composerFixture(focusToken: token, description: "Search"),
+            composerFixture(focusToken: token, secure: true),
+            composerFixture(focusToken: token, privateWindow: true),
+            composerFixture(focusToken: token, placeholder: "Find")
+        ] {
+            XCTAssertFalse(PrivacyGuard.sameEligibility(field, other))
+        }
+        let title = composerFixture(focusToken: token, title: "café")
+        let differentBytes = composerFixture(focusToken: token, title: "cafe\u{301}")
+        XCTAssertFalse(PrivacyGuard.sameEligibility(title, differentBytes))
+    }
+
     func testClassificationAndExclusions() {
         let guardrail = PrivacyGuard()
         func decision(_ s: FocusedComposerSnapshot, config: AutospeakConfig = .init()) -> PrivacyGuard.Decision {
@@ -124,6 +146,77 @@ final class PrivacyGuardTests: XCTestCase {
         XCTAssertTrue(guarder.redactSensitivePatterns(in: multiline).contains("[REDACTED]"))
         XCTAssertFalse(guarder.redactSensitivePatterns(in: multiline).contains("948271"))
         XCTAssertFalse(guarder.containsSensitivePatterns(in: "yo wanna grab ramen tonight at 7?"))
+    }
+
+    func testSensitiveRangesCoverGroupedCodesAndSecretSeparators() {
+        for sensitive in [
+            "OTP # 123 456", "login code is:\n１２３‑４５６", "2FA code — 12 34 56",
+            "OTP: 12  34", "passcode: 123 - 456", "OTP: 123.456",
+            "one‑time code -> 1234", "one-time password: 1 2 3 4", "PIN 1234", "passcode: 1234 5678",
+            "١٢٣\u{202F}٤٥٦ is your verification code", "security code：１２３４",
+            "password -> alphabet", "password: \"alpha beta\"", "secret = 'alpha beta'",
+            "password is: alphabet", "api_key — alphabet", "secret → alphabet",
+            "access-token = alphabet", "Pwd IS alphabet", "BEARER alphabet",
+            "github_pat_example", "xoxb-abcdefghijk", "AIza" + String(repeating: "z", count: 35)
+        ] {
+            assertSensitiveSpan(sensitive)
+        }
+    }
+
+    func testSensitiveRangesRetainOriginalOffsetsAcrossInvisibleScalars() {
+        for sensitive in [
+            "O\u{200B}TP: 12\u{2060}34\u{FEFF}56",
+            "verifi\u{202E}cation code: ١٢\u{2069}٣٤",
+            "pass\u{200D}word i\u{200C}s alphabet",
+            "B\u{00AD}earer alphabet", "s\u{0}k-abcdefghijk",
+            "alice@exam\u{FE0F}ple.com", "otp 𝟙𝟚\u{200B}𝟛𝟜"
+        ] {
+            assertSensitiveSpan(sensitive)
+        }
+        // Joining the prefix and label erases the original word boundary.
+        assertSensitiveSpan("OTP 4321", prefix: "text\u{0}")
+        assertSensitiveSpan("OTP: 1234", prefix: "🔐", suffix: "👩🏾‍💻❤️")
+    }
+
+    func testOverlappingRulesUseOriginalTextAndMergeOnlyTheirCoverage() {
+        let guardrail = PrivacyGuard()
+        let first = "password: Bearer abcdefghijkl"
+        let second = "pin: 1234 5678"
+        let prefix = "👨‍👩‍👧‍👦 "
+        let middle = " and 👩🏾‍💻 "
+        let input = prefix + first + middle + second + " ❤️"
+        let expected = [NSRange(location: prefix.utf16.count, length: first.utf16.count),
+                        NSRange(location: (prefix + first + middle).utf16.count, length: second.utf16.count)]
+        XCTAssertEqual(guardrail.sensitiveRanges(in: input), expected)
+        XCTAssertTrue(guardrail.containsSensitivePatterns(in: input))
+        XCTAssertEqual(guardrail.redactSensitivePatterns(in: input), prefix + "[REDACTED]" + middle + "[REDACTED] ❤️")
+        assertSensitiveSpan("password: secret: alphabet")
+        assertSensitiveSpan("secret: api key = example")
+        assertSensitiveSpan("secret: sk-abcdefghijk")
+        assertSensitiveSpan("password: alice@example.com")
+    }
+
+    func testOrdinaryDraftsAndEmojiRemainUnchanged() {
+        let guardrail = PrivacyGuard()
+        for text in [
+            "", "What time is dinner?", "I have password issues", "pin island on the map",
+            "Let's try the secret ingredient", "login code 123", "OTP 123456789",
+            "the order is 123 456", "pin-point accuracy", "1234 is your score",
+            "see you at 7 👩🏾‍💻 ❤️ 🏳️‍🌈", "a\u{200B}b 👨‍👩‍👧‍👦 \u{2060} hi"
+        ] {
+            XCTAssertFalse(guardrail.containsSensitivePatterns(in: text), text)
+            XCTAssertEqual(guardrail.sensitiveRanges(in: text), [], text)
+            XCTAssertEqual(Array(guardrail.redactSensitivePatterns(in: text).utf8), Array(text.utf8), text)
+        }
+    }
+
+    private func assertSensitiveSpan(_ sensitive: String, prefix: String = "👩🏾‍💻 ❤️ ", suffix: String = " 👨‍👩‍👧‍👦") {
+        let guardrail = PrivacyGuard()
+        let input = prefix + sensitive + suffix
+        XCTAssertTrue(guardrail.containsSensitivePatterns(in: input), sensitive)
+        XCTAssertEqual(guardrail.sensitiveRanges(in: input),
+                       [NSRange(location: prefix.utf16.count, length: sensitive.utf16.count)], sensitive)
+        XCTAssertEqual(guardrail.redactSensitivePatterns(in: input), prefix + "[REDACTED]" + suffix, sensitive)
     }
 
     /// Fields that decide eligibility but are not part of the focus identity

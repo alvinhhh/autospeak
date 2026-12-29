@@ -12,6 +12,7 @@ import XCTest
     var waiting: CheckedContinuation<Void, Never>?
     var hold = false
     var willCapture: (() -> Void)?
+    var beforeReply: (@MainActor () -> Void)?
     let patch = CGContext(data: nil, width: 16, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
 
@@ -22,6 +23,7 @@ import XCTest
             hold = false
             await withCheckedContinuation { waiting = $0 }
         }
+        beforeReply?()
         if Task.isCancelled { cancelled += 1 }
         return .init(suggestions: [.init(text: (request.draftPrefix ?? "") + reply, tone: "casual")],
                      topicSummary: "summary stays in the foreground")
@@ -69,6 +71,132 @@ import XCTest
 }
 
 final class PreparedRepliesTests: XCTestCase {
+    private static var request: SuggestionRequest {
+        .init(generationID: 1, app: .messages, windowTitle: "", ocrTranscript: "Question?", mode: .ambientGhost)
+    }
+
+    @MainActor func testInterruptedStartNeverReachesProvider() async {
+        for path in ["departure", "permission", "notification"] {
+            let chat = ReturnChat()
+            let now = Date()
+            let replies = PreparedReplies(clock: { now })
+            let ticket = PreparedReplies.Ticket(chat: "a", revision: "1", expires: now.addingTimeInterval(30))
+            let task = replies.start(ticket, provider: chat, request: Self.request,
+                                     localDelay: path == "departure" ? nil : .zero,
+                                     permitsBackgroundStart: {
+                if path == "permission" { replies.clear() }
+                return true
+            }, didStart: {
+                if path == "notification" { replies.markAnswered(chat: "a", incoming: "1") }
+            })
+            if path == "departure" { replies.leave() }
+            do {
+                _ = try await task.value
+                XCTFail("Interrupted start returned a reply: \(path)")
+            } catch {
+                XCTAssertTrue(error is CancellationError)
+            }
+            XCTAssertTrue(chat.requests.isEmpty, path)
+            XCTAssertFalse(replies.mayRestore(chat: "a"))
+        }
+    }
+
+    @MainActor func testRejoiningKeepsOriginalExpiryThroughCompletionAndStorage() async throws {
+        for expireDuringRequest in [false, true] {
+            let now = OSAllocatedUnfairLock(initialState: Date())
+            let chat = ReturnChat()
+            let replies = PreparedReplies(clock: { now.withLock { $0 } })
+            let end = now.withLock { $0.addingTimeInterval(10) }
+            let original = PreparedReplies.Ticket(chat: "a", revision: "1", expires: end)
+            var lookup: PreparedReplies.Ticket? = .init(chat: "a", revision: "1", expires: end.addingTimeInterval(20))
+            chat.beforeReply = {
+                replies.leave()
+                XCTAssertNotNil(replies.rejoin(&lookup))
+                if expireDuringRequest { now.withLock { $0 = end } }
+            }
+            let task = replies.start(original, provider: chat, request: Self.request)
+            do {
+                let result = try await task.value
+                XCTAssertFalse(expireDuringRequest)
+                let ticket = try XCTUnwrap(lookup)
+                XCTAssertEqual(ticket.expires, end)
+                replies.store(result, for: ticket)
+                XCTAssertNotNil(replies.ready(for: ticket))
+                now.withLock { $0 = end }
+                XCTAssertNil(replies.ready(for: ticket))
+            } catch is CancellationError {
+                XCTAssertTrue(expireDuringRequest)
+            }
+            XCTAssertFalse(replies.mayRestore(chat: "a"))
+            XCTAssertEqual(chat.requests.count, 1)
+        }
+    }
+
+    @MainActor func testCancelledReturnCannotOverwriteReplacementForNextTurn() async throws {
+        let now = Date()
+        let replies = PreparedReplies(clock: { now })
+        let old = ReturnChat(), next = ReturnChat()
+        let first = PreparedReplies.Ticket(chat: "a", revision: "1", expires: now.addingTimeInterval(30))
+        let second = PreparedReplies.Ticket(chat: "a", revision: "2", expires: first.expires)
+        var replacement: Task<SuggestionBundle, Error>?
+        old.beforeReply = {
+            replies.leave()
+            replies.markAnswered(chat: "a", incoming: "1")
+            replacement = replies.start(second, provider: next, request: Self.request, localDelay: .zero,
+                                        permitsBackgroundStart: { true })
+        }
+        let task = replies.start(first, provider: old, request: Self.request)
+        do {
+            _ = try await task.value
+            XCTFail("The cancelled backend returned a stale reply")
+        } catch is CancellationError {}
+        let current = try XCTUnwrap(replacement)
+        _ = try await current.value
+        XCTAssertEqual(old.cancelled, 1)
+        XCTAssertEqual(next.requests.count, 1)
+        XCTAssertTrue(replies.isAnswered(chat: "a", incoming: "1"))
+        XCTAssertFalse(replies.isAnswered(chat: "a", incoming: "2"))
+        XCTAssertNil(replies.ready(for: first))
+        XCTAssertNotNil(replies.ready(for: second))
+    }
+
+    @MainActor func testExpiredEntriesDoNotDisplaceLiveRepliesOrAnswersBeforeTimerFires() {
+        let now = OSAllocatedUnfairLock(initialState: Date())
+        let replies = PreparedReplies(clock: { now.withLock { $0 } })
+        let first = now.withLock { $0 }
+        let bundle = SuggestionBundle(suggestions: [.init(text: "yes", tone: "casual")])
+        for i in 0...PreparedReplies.capacity {
+            if i == PreparedReplies.capacity { now.withLock { $0.addTimeInterval(3) } }
+            let end = first.addingTimeInterval(i == 1 ? 3 : 30)
+            replies.store(bundle, for: .init(chat: "chat \(i)", revision: "r", expires: end))
+            replies.markAnswered(chat: "answered", incoming: "\(i)", confirmBy: i == 1 ? end : nil)
+        }
+        XCTAssertTrue(replies.mayRestore(chat: "chat 0"))
+        XCTAssertFalse(replies.mayRestore(chat: "chat 1"))
+        XCTAssertTrue(replies.isAnswered(chat: "answered", incoming: "0"))
+        XCTAssertFalse(replies.isAnswered(chat: "answered", incoming: "1"))
+        replies.markAnswered(chat: "answered", incoming: "new")
+        XCTAssertFalse(replies.isAnswered(chat: "answered", incoming: "0"))
+        XCTAssertTrue(replies.isAnswered(chat: "answered", incoming: "2"))
+    }
+
+    @MainActor func testEarlierAnsweredTurnStaysQuietWhenChatRollsBack() async throws {
+        let chat = ReturnChat(), c = chat.coordinator()
+        let first = try XCTUnwrap(chat.page)
+        let sent = ChatMessage("done", author: .me, id: "mine")
+        for post in [first.messages, [ChatMessage("Second question?", author: .other, id: "two")]] {
+            chat.page = .init(messages: post + [sent])
+            await c.handleFocusUpdate(composerFixture())
+            await c.pollCaptureIfNeeded()
+            c.leaveForAnotherApp()
+        }
+        chat.page = first
+        await c.handleFocusUpdate(composerFixture())
+        await c.pollCaptureIfNeeded()
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertTrue(chat.requests.isEmpty)
+    }
+
     @MainActor func testInitialModelLoadRequiresAutomaticLocalRepliesAndReadsNoChat() {
         let chat = ReturnChat(), c = chat.coordinator(local: true)
         c.config.conversation.prepareRecentReplies = false
@@ -184,6 +312,36 @@ final class PreparedRepliesTests: XCTestCase {
             XCTAssertEqual(c.requestCount, 1)
             XCTAssertEqual(chat.requests.count, 1)
             XCTAssertEqual(c.preparedReplyCount, changed ? 0 : 1)
+        }
+    }
+
+    @MainActor func testReturningCannotRenewAnInFlightReplyOrDelayTheNextRequest() async throws {
+        for expiresDuringGeneration in [false, true] {
+            let start = Date()
+            let now = OSAllocatedUnfairLock(initialState: start)
+            let end = start.addingTimeInterval(PreparedReplies.lifetime)
+            let chat = ReturnChat(), c = chat.coordinator(clock: { now.withLock { $0 } })
+            let original = try await chat.startSlowRequest(c)
+            c.leaveForAnotherApp()
+            now.withLock { $0 = end.addingTimeInterval(-2) }
+            await c.handleFocusUpdate(composerFixture())
+            let returning = Task { await c.pollCaptureIfNeeded() }
+            for _ in 0..<500 where !c.isGenerating { try await Task.sleep(for: .milliseconds(2)) }
+            XCTAssertTrue(c.isGenerating)
+            if expiresDuringGeneration { now.withLock { $0 = end } }
+            chat.release()
+            await original.value
+            await returning.value
+            XCTAssertEqual(c.activeGhostText, expiresDuringGeneration ? nil : "choice 1")
+            XCTAssertNil(c.lastErrorMessage)
+            XCTAssertFalse(c.isBusy)
+            XCTAssertEqual(chat.requests.count, 1)
+            c.leaveForAnotherApp()
+            now.withLock { $0 = end }
+            await c.handleFocusUpdate(composerFixture())
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(c.activeGhostText, "choice 2")
+            XCTAssertEqual(chat.requests.count, 2)
         }
     }
 

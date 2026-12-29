@@ -106,6 +106,139 @@ final class ConversationHistoryTests: XCTestCase {
         XCTAssertTrue(read([], key: "second").isEmpty)
     }
 
+    func testOverlapCannotRestoreAReclassifiedOrDeletedMessage() {
+        var settings = ConversationPreferences()
+        settings.matchMyStyle = false
+        let original = ChatMessage("my own words", author: .other, sentAt: now, id: "1")
+        let next = ChatMessage("what time?", author: .other, sentAt: now, id: "2")
+        for correction in [
+            ChatMessage(original.text, author: .me, sentAt: now, id: "1"),
+            ChatMessage(original.text, author: .unknown, sentAt: now, id: "1"),
+            ChatMessage("", author: .other, sentAt: now, id: "1")
+        ] {
+            var history = ConversationHistory()
+            func read(_ messages: [ChatMessage]) -> String {
+                history.read(.init(transcript: "", page: .init(messages: messages)), identity: "chat",
+                             now: now, settings: settings).text
+            }
+            XCTAssertTrue(read([original, next]).contains(original.text))
+            XCTAssertEqual(read([correction, next]), "[Other] what time?")
+            XCTAssertEqual(read([next]), "[Other] what time?")
+            XCTAssertEqual(history.turns.map(\.text), ["what time?"])
+            XCTAssertEqual(history.voice.sampleCount, 0)
+        }
+    }
+
+    func testAnonymousOverlapIncludesOmittedRowsButCannotResurrectTheirContent() {
+        var settings = ConversationPreferences()
+        settings.matchMyStyle = false
+        let ok = ChatMessage("ok", author: .other, sentAt: now)
+        let wrong = ChatMessage("private", author: .other, sentAt: now)
+        let mine = ChatMessage("private", author: .me, sentAt: now)
+        let first = ChatMessage("how was the show?", author: .other, sentAt: now)
+        let last = ChatMessage("hi", author: .other, sentAt: now)
+        var history = ConversationHistory()
+        func read(_ messages: [ChatMessage], in chat: String = "A") -> String {
+            history.read(.init(transcript: "", page: .init(messages: messages)), identity: chat,
+                         now: now, settings: settings).text
+        }
+        _ = read([ok, wrong, ok])
+        XCTAssertEqual(read([ok, mine, ok]), "[Other] ok\n[Other] ok")
+        XCTAssertEqual(history.turns.map(\.text), ["ok", "ok"])
+        _ = read([first, mine, ok, last], in: "B")
+        XCTAssertEqual(read([mine, ok, last], in: "B"), "[Other] how was the show?\n[Other] ok\n[Other] hi")
+    }
+
+    func testSplitSecretStaysMaskedWhenItsLabelScrollsOffThePage() {
+        let label = ChatMessage("login code:", author: .other, sentAt: now, id: "1")
+        let next = ChatMessage("see you later", author: .other, sentAt: now, id: "3")
+        for id in ["2", nil] {
+            let code = ChatMessage("197234", author: .other, sentAt: now, id: id)
+            var history = ConversationHistory()
+            func read(_ messages: [ChatMessage], in chat: String = "a") -> String {
+                history.read(.init(transcript: "", page: .init(messages: messages)), identity: chat,
+                             now: now, settings: .init()).text
+            }
+            XCTAssertFalse(read([label, code, next]).contains(code.text))
+            XCTAssertFalse(read([next]).contains(code.text))
+            for _ in 0..<2 {
+                let afterScroll = read([code, next])
+                XCTAssertFalse(afterScroll.contains(code.text))
+                XCTAssertTrue(afterScroll.contains("[REDACTED]"))
+                XCTAssertTrue(afterScroll.hasSuffix(next.text))
+                XCTAssertNil(history.checkedPage)
+            }
+            let amended = ChatMessage(code.text + "!", author: .other, sentAt: nil, id: id)
+            XCTAssertFalse(read([amended, next]).contains(code.text))
+            XCTAssertNil(history.checkedPage)
+            let edited = ChatMessage("Thursday?", author: .other, sentAt: now, id: id)
+            XCTAssertTrue(read([edited, next]).contains(edited.text))
+            XCTAssertTrue(read([code, next], in: "b").contains(code.text))
+        }
+    }
+
+    func testStandaloneCodesAtClippedEdgesDoNotRequireReadingHiddenMessages() {
+        var options = ConversationPreferences()
+        options.historyMinutes = 0
+        let next = ChatMessage("see you later", author: .other)
+        for value in ["197234", "60 91 21", "６５４３", "098-765!", "1\u{200B}23456"] {
+            var history = ConversationHistory()
+            let capture = CapturedWindowContext(transcript: "", page: .init(messages: [
+                .init(value, author: .other), next
+            ]))
+            let result = history.read(capture, identity: "chat", now: now, settings: options)
+            XCTAssertEqual(result.text, "[Other] [REDACTED]\n[Other] see you later")
+            XCTAssertNil(history.checkedPage)
+        }
+        for value in ["5", "123", "2027 works", "3.14", "12:45", "meet at 11", "on 12/24"] {
+            var history = ConversationHistory()
+            let capture = CapturedWindowContext(transcript: "", page: .init(messages: [.init(value, author: .other)]))
+            XCTAssertEqual(history.read(capture, identity: "chat", now: now, settings: options).text, "[Other] " + value)
+        }
+    }
+
+    func testExpiredSentRowStopsSettingDirectionEvenWithStyleOff() {
+        var settings = ConversationPreferences()
+        settings.matchMyStyle = false
+        settings.historyMinutes = 1
+        var history = ConversationHistory()
+        let page = ConversationPage(messages: [
+            .init("coming?", author: .other),
+            .init("later", author: .me, sentAt: now.addingTimeInterval(-59))
+        ])
+        let input = CapturedWindowContext(transcript: "", page: page)
+        _ = history.read(input, identity: "A", now: now, settings: settings)
+        XCTAssertTrue(history.latestIsOutgoing)
+        _ = history.read(input, identity: "A", now: now.addingTimeInterval(2), settings: settings)
+        XCTAssertFalse(history.latestIsOutgoing)
+        XCTAssertEqual(history.turns.map(\.text), ["coming?"])
+    }
+
+    func testSensitiveLabelJustBeyondRowLimitIsUsedOnlyForRedaction() {
+        var history = ConversationHistory()
+        var rows = [ChatMessage("login code:", author: .other, id: "0"), ChatMessage("197234", author: .other, id: "1")]
+        for index in 2...ConversationHistory.rowLimit {
+            rows.append(.init("message", author: .other, id: String(index)))
+        }
+        let page = ConversationPage(messages: rows)
+        let result = history.read(.init(transcript: "", page: page), identity: "chat", now: now, settings: .init())
+        XCTAssertTrue(result.text.hasPrefix("[Other] [REDACTED]"))
+        XCTAssertFalse(result.text.contains("197234"))
+        XCTAssertFalse(result.text.contains("login code"))
+        XCTAssertEqual(result.summary.messageCount, ConversationHistory.rowLimit)
+        XCTAssertTrue(result.summary.limited)
+    }
+
+    func testIncompletePagesDoNotCertifyAbsenceOfSensitiveText() {
+        let message = ChatMessage("tomorrow?", author: .other, sentAt: now, id: "x")
+        var history = ConversationHistory()
+        let page = ConversationPage(messages: [message], reachedReadLimit: true)
+        let result = history.read(.init(transcript: "", page: page), identity: "chat", now: now, settings: .init())
+        XCTAssertEqual(result.text, "[Other] tomorrow?")
+        XCTAssertTrue(result.summary.limited)
+        XCTAssertNil(history.checkedPage)
+    }
+
     func testUndatedScreenTextExpiresWithoutChangingLastSeenOnEveryPoll() {
         var settings = ConversationPreferences()
         settings.historyMinutes = 1

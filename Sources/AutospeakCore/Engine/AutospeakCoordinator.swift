@@ -46,7 +46,7 @@ import Foundation
 
     /// An unchanged page check should not invalidate the overlay or wake
     /// observers twice. Tab still waits for the authoritative check.
-    private enum PageCheck: Equatable { case idle, polling, pendingReply(focused: Bool) }
+    private enum PageCheck: Equatable { case idle, polling, pendingReply(focused: Bool), tab }
     private var pageCheck = PageCheck.idle
     public var isCheckingPage: Bool { isCapturing || pageCheck != .idle }
     public var isBusy: Bool { isCheckingPage || isGenerating || isInserting }
@@ -82,7 +82,10 @@ import Foundation
     }
 
     public var activeGhostText: String? {
-        guard isGhostVisible, canUseDisplayedReplies,
+        // Keep the existing unfocused preview drawable across a focus change.
+        // Its keyboard tokens still require a completed check.
+        guard isGhostVisible, canUseDisplayedReplies ||
+                (showingTemporaryReply && isCheckingPage && activeSnapshot?.hasKeyboardFocus == false),
               bundleGenerationID == currentGenerationID,
               activeSnapshot?.canSuggestInline == true,
               let suggestions = currentBundle?.suggestions,
@@ -98,8 +101,12 @@ import Foundation
     }
 
     public func displayedToken(forSuggestionAt index: Int) -> DisplayedSuggestionToken? {
-        guard canUseDisplayedReplies,
-              bundleGenerationID == currentGenerationID,
+        guard canUseDisplayedReplies else { return nil }
+        return bundleToken(at: index)
+    }
+
+    private func bundleToken(at index: Int) -> DisplayedSuggestionToken? {
+        guard bundleGenerationID == currentGenerationID,
               let snapshot = activeSnapshot,
               snapshot.hasKeyboardFocus,
               snapshot.canSuggestInline,
@@ -420,7 +427,7 @@ import Foundation
     }
 
     public func handleFocusUpdate(_ snapshot: FocusedComposerSnapshot?) async {
-        guard let snapshot, let app = allowedApp(for: snapshot) else {
+        guard let snapshot, let app = allowedApp(for: snapshot), safeDraft(snapshot.draft) else {
             clearMemory()
             return
         }
@@ -431,11 +438,11 @@ import Foundation
             self.interruptedReply = nil
         }
         if old == snapshot && activeApp == app { return }
-        if snapshot.focusesPreview(old), !isDetailsOpen, !isCapturing, isGenerating || awaitingDebounce {
+        if snapshot.focusesPreview(old), !isDetailsOpen, isGenerating || (awaitingDebounce && !isCapturing) {
             // Focusing the selected, empty chat doesn't change the model input.
             // Disarm an already visible local reply until the new focus and
             // transcript have been checked. Leave the primary request running.
-            let verifyPreview = showingTemporaryReply && isGhostVisible
+            let verifyPreview = showingTemporaryReply && isGhostVisible && !isCapturing
             // A notification for the unfocused editor cannot verify this one.
             if case .pendingReply = pageCheck { pageCheck = .idle }
             activeSnapshot = snapshot
@@ -557,20 +564,26 @@ import Foundation
                      checkedPage: checked)
     }
 
-    /// The active field was classified when it was adopted, and any settings
-    /// change clears it. The same field with every property equal, including its
-    /// title, address, labels and security flags, keeps that decision. Anything
-    /// else is classified again.
+    /// Settings changes clear the active field. Each live read must still
+    /// establish the current target independently of this classification.
     private func allowedApp(for snapshot: FocusedComposerSnapshot) -> SupportedChatApp? {
-        if let activeApp, snapshot == activeSnapshot { return activeApp }
+        if let activeApp, let activeSnapshot, PrivacyGuard.sameEligibility(snapshot, activeSnapshot) { return activeApp }
         guard case .allow(let app) = privacy.evaluate(snapshot: snapshot, config: config) else { return nil }
         return app
     }
 
+    private func safeDraft(_ draft: String?) -> Bool {
+        guard let draft else { return true }
+        if let checked = activeSnapshot?.draft, checked.utf8.elementsEqual(draft.utf8) { return true }
+        return DraftCompletion.canComplete(draft)
+    }
+
     private func matchesLiveFocus(_ snapshot: FocusedComposerSnapshot, requireInlineTarget: Bool) -> Bool {
-        if let draft = snapshot.draft, !config.conversation.continueWhileTyping || !DraftCompletion.canComplete(draft) { return false }
+        // A nonempty editor still owns Return and the release of a rewritten
+        // Tab when draft completions are off. Gate the request, not the focus.
+        guard snapshot.draft == nil || config.conversation.continueWhileTyping && safeDraft(snapshot.draft) else { return false }
         guard let revalidator = focusRevalidator else { return true }
-        guard let live = revalidator(), allowedApp(for: live) != nil else { return false }
+        guard let live = revalidator(), allowedApp(for: live) != nil, safeDraft(live.draft) else { return false }
         if requireInlineTarget && !live.canSuggestInline { return false }
         return live.matchesFocusTarget(snapshot)
     }
@@ -604,6 +617,7 @@ import Foundation
     /// manually requested reply. Read the list once more only for the same
     /// verified editor. A changed post, including a sent reply, never waits.
     private func recheckInlineText(for snapshot: FocusedComposerSnapshot, generation: UInt64) async throws -> CapturedWindowContext {
+        let check = pageCheck
         let missing: Result<CapturedWindowContext, AutospeakError>
         do {
             let fresh = try await capturer.recheckText(for: snapshot)
@@ -613,11 +627,13 @@ import Foundation
             guard case .captureUnavailable = error else { throw error }
             missing = .failure(error)
         }
-        guard !Task.isCancelled, generation == detector.generationID, bundleGenerationID == generation,
+        guard !Task.isCancelled, pageCheck == check, snapshot.matchesComposer(activeSnapshot),
+              generation == detector.generationID, bundleGenerationID == generation,
               isGhostVisible, !isDetailsOpen, let ticket = ticket(for: snapshot, restoringEditor: true),
               matchesLiveFocus(snapshot, requireInlineTarget: true) else { return try missing.get() }
         try await Task.sleep(for: .milliseconds(45))
-        guard generation == detector.generationID, bundleGenerationID == generation, isGhostVisible,
+        guard pageCheck == check, snapshot.matchesComposer(activeSnapshot),
+              generation == detector.generationID, bundleGenerationID == generation, isGhostVisible,
               !isDetailsOpen, clock() < ticket.expires, matchesLiveFocus(snapshot, requireInlineTarget: true)
         else { return try missing.get() }
         return try await capturer.recheckText(for: snapshot)
@@ -863,7 +879,7 @@ import Foundation
                 normalizedFingerprint = ingest(capture, for: snapshot)
                 // An unfiltered image must not reintroduce outgoing messages
                 // that have already been removed from the text transcript.
-                if png, config.conversation.window == 0, let page = capture.page, !page.reachedReadLimit,
+                if png, history.permitsDetailsImage, let page = capture.page,
                    page.messages.contains(where: { $0.visible && $0.author.isIncoming }),
                    capture.screenshotIsIncomingOnly || page.containsOnlyIncomingMessages {
                     screenshot = capture.screenshotPNGData
@@ -958,7 +974,7 @@ import Foundation
                     display(bundle, for: snapshot, hash: normalizedFingerprint, local: true)
                     return
                 }
-                resumed = ticket.flatMap { prepared.rejoin($0) }
+                resumed = prepared.rejoin(&ticket)
                 guard resumed != nil || now >= automaticRetryDate else { updateStatus(); return }
                 let convKey = key(snapshot)
                 let screenText = contextSummary?.isScreenText == true && snapshot.draft == nil
@@ -1050,7 +1066,15 @@ import Foundation
             }
             let generated: SuggestionBundle
             if let resumed {
-                generated = try await resumed.value
+                do {
+                    generated = try await resumed.value
+                } catch is CancellationError {
+                    // A prepared job can age out while the user is back in
+                    // the chat. Its expiry isn't a provider outage.
+                    guard generation == detector.generationID, !Task.isCancelled else { return }
+                    resumePolling()
+                    return
+                }
             } else if let ticket {
                 generated = try await prepared.start(ticket, provider: provider, request: request).value
             } else {
@@ -1073,18 +1097,41 @@ import Foundation
             // A model request can outlive the message it answers. Use the same
             // row and content check as Tab when the field already has a patch.
             isCapturing = true
-            let fresh: CapturedWindowContext?
-            if latestComposerPatch == nil {
-                fresh = try await capturer.captureContext(for: snapshot, includePNGData: false)
-            } else if await samePage(as: generation) {
+            var fresh: CapturedWindowContext?
+            do {
+                if latestComposerPatch == nil {
+                    fresh = try await capturer.captureContext(for: snapshot, includePNGData: false)
+                } else if await samePage(as: generation) {
+                    fresh = nil
+                } else {
+                    guard generation == detector.generationID, !Task.isCancelled else { return }
+                    if requireInlineTarget, let focused = activeSnapshot, focused.focusesPreview(snapshot) {
+                        snapshot = focused
+                    }
+                    guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
+                        clearMemory()
+                        return
+                    }
+                    fresh = try await recheckInlineText(for: snapshot, generation: generation)
+                }
+            } catch AutospeakError.captureUnavailable where requireInlineTarget && activeSnapshot?.focusesPreview(snapshot) == true {
+                // Gaining focus can detach the old message list during the read.
                 fresh = nil
-            } else {
-                guard generation == detector.generationID, !Task.isCancelled else { return }
-                if verifyCurrentPage != nil, !matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) {
+            }
+            guard generation == detector.generationID, !Task.isCancelled else { return }
+            var changedBeforeFocus = false
+            if requireInlineTarget, let focused = activeSnapshot, focused.focusesPreview(snapshot) {
+                // An unfocused read (even a successful revision check) cannot
+                // authorize Tab. Keep the model result and verify the new field.
+                guard matchesLiveFocus(focused, requireInlineTarget: true) else {
                     clearMemory()
                     return
                 }
-                fresh = try await recheckInlineText(for: snapshot, generation: generation)
+                changedBeforeFocus = recordBeforeFocus(fresh, for: snapshot, fingerprint: normalizedFingerprint)
+                snapshot = focused
+                fresh = try await (latestComposerPatch == nil
+                    ? capturer.captureContext(for: snapshot, includePNGData: false)
+                    : recheckInlineText(for: snapshot, generation: generation))
             }
             guard generation == detector.generationID, !Task.isCancelled else { return }
             guard matchesLiveFocus(snapshot, requireInlineTarget: requireInlineTarget) else {
@@ -1102,7 +1149,11 @@ import Foundation
                 retryBackendAt = .distantPast
             }
             let currentFingerprint = fresh.map { ingest($0, for: snapshot) } ?? fingerprint(snapshot)
-            guard currentFingerprint == normalizedFingerprint else {
+            if resumed != nil, let ticket, ticket.expires <= clock() {
+                resumePolling()
+                return
+            }
+            guard !changedBeforeFocus, currentFingerprint == normalizedFingerprint else {
                 RuntimeDiagnostics.record("Coordinator", "Conversation changed during generation")
                 revokeCurrentBundle()
                 detector.restartDebounce()
@@ -1126,7 +1177,9 @@ import Foundation
             if mode == .ambientGhost {
                 if let ticket { prepared.store(bundle, for: ticket) }
                 if resumed != nil { preparedReplyCount += 1 }
-                storeCachedBundle(bundle, for: cacheKey, snapshot: snapshot)
+                // The prepared cache already owns a rejoined result and its
+                // original deadline. A second entry would extend its life.
+                if resumed == nil { storeCachedBundle(bundle, for: cacheKey, snapshot: snapshot) }
             }
             if config.conversation.continueWhileTyping && mode == .ambientGhost {
                 typingCandidates = (snapshot.focusToken, baseHash, response, clock().addingTimeInterval(30))
@@ -1171,6 +1224,16 @@ import Foundation
         }
     }
 
+    /// A sent row can disappear when focus rebuilds the list. Retain that
+    /// evidence, but never reuse the old field's verifier for the focused one.
+    private func recordBeforeFocus(_ read: CapturedWindowContext?, for field: FocusedComposerSnapshot,
+                                   fingerprint hash: String) -> Bool {
+        guard let read, read.page?.messages.isEmpty == false else { return false }
+        let changed = ingest(read, for: field) != hash
+        verifyCurrentPage = nil
+        return changed
+    }
+
     /// Tab, Escape, an edit or a chat switch can cancel the wait without
     /// starting a CLI. Never dispatch from a transcript captured before it.
     private func revalidateDelayedRequest(_ snapshot: FocusedComposerSnapshot, generation: UInt64,
@@ -1180,29 +1243,42 @@ import Foundation
         if remaining > 0 { try await waitForProviderSlot(.seconds(remaining)) }
         guard generation == currentGenerationID, !Task.isCancelled else { return nil }
         waitingForProvider = false
-        guard let field = activeSnapshot, field.matchesComposer(snapshot) || field.focusesPreview(snapshot),
+        guard var field = activeSnapshot, field.matchesComposer(snapshot) || field.focusesPreview(snapshot),
               matchesLiveFocus(field, requireInlineTarget: true) else { clearMemory(); return nil }
         pageCheck = .polling
-        let fresh: CapturedWindowContext
-        do {
-            fresh = try await recheckInlineText(for: field, generation: generation)
-        } catch AutospeakError.privacyBlocked {
-            if generation == currentGenerationID, !Task.isCancelled { clearMemory() }
-            return nil
+        var changedBeforeFocus = false
+        while true {
+            let fresh: CapturedWindowContext?
+            do {
+                fresh = try await recheckInlineText(for: field, generation: generation)
+            } catch AutospeakError.captureUnavailable where activeSnapshot?.focusesPreview(field) == true {
+                fresh = nil
+            } catch AutospeakError.privacyBlocked {
+                if generation == currentGenerationID, !Task.isCancelled { clearMemory() }
+                return nil
+            }
+            guard generation == currentGenerationID, !Task.isCancelled else { return nil }
+            guard let current = activeSnapshot, current.matchesComposer(field) || current.focusesPreview(field),
+                  matchesLiveFocus(current, requireInlineTarget: true) else {
+                clearMemory()
+                return nil
+            }
+            // Only the unfocused-to-focused transition can repeat this read.
+            // Keep Tab disarmed until the focused list has been checked.
+            if current.focusesPreview(field) {
+                changedBeforeFocus = recordBeforeFocus(fresh, for: field, fingerprint: hash)
+                field = current
+                continue
+            }
+            guard clock() >= deadline, let fresh, fresh.page != nil, ingest(fresh, for: current) == hash,
+                  !changedBeforeFocus, !waitingForIncoming(current) else {
+                detector.restartDebounce()
+                resumePolling()
+                return nil
+            }
+            endCapture()
+            return current
         }
-        guard generation == currentGenerationID, !Task.isCancelled else { return nil }
-        guard let current = activeSnapshot, current.matchesComposer(field) || current.focusesPreview(field),
-              matchesLiveFocus(current, requireInlineTarget: true) else {
-            clearMemory()
-            return nil
-        }
-        endCapture()
-        guard clock() >= deadline, fresh.page != nil, ingest(fresh, for: current) == hash, !waitingForIncoming(current) else {
-            detector.restartDebounce()
-            resumePolling()
-            return nil
-        }
-        return current
     }
 
     /// Without a usable preview, resume ordinary page polling until the
@@ -1221,13 +1297,14 @@ import Foundation
 
     /// Once a person accepts, cycles or expands a local reply, an arriving
     /// CLI response must not switch the text under their fingers.
-    private func keepTemporaryReply() {
+    private func keepTemporaryReply(check: PageCheck = .idle) {
         guard showingTemporaryReply else { return }
         stopLocalPreview()
         prepared.interruptForeground()
         activeOperationTask?.cancel()
         activeOperationTask = nil
-        endCapture()
+        pageCheck = check
+        if isCapturing { isCapturing = false }
         isGenerating = false
         showingTemporaryReply = false
         updateStatus()
@@ -1333,6 +1410,11 @@ import Foundation
 
     @discardableResult
     public func acceptDisplayedSuggestion(_ token: DisplayedSuggestionToken, via edit: (any TextInserting)? = nil) async -> Bool {
+        await acceptDisplayedSuggestion(token, via: edit, pageVerified: false)
+    }
+
+    private func acceptDisplayedSuggestion(_ token: DisplayedSuggestionToken, via edit: (any TextInserting)?,
+                                           pageVerified: Bool) async -> Bool {
         guard !Task.isCancelled, canUseDisplayedReplies,
               token.generationID == currentGenerationID,
               token.generationID == bundleGenerationID,
@@ -1349,6 +1431,7 @@ import Foundation
         keepTemporaryReply()
         isInserting = true
         defer { isInserting = false }
+        if pageVerified { return await insert(token.text, into: snapshot, via: edit ?? inserter) }
         if await samePage(as: token.generationID) {
             guard matchesLiveFocus(snapshot, requireInlineTarget: true) else { return false }
             return await insert(token.text, into: snapshot, via: edit ?? inserter)
@@ -1401,6 +1484,7 @@ import Foundation
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         // Preserve the exact displayed text if this editor does not confirm the edit.
         isGhostVisible = false
+        let generation = currentGenerationID
         let result = await edit.insertAndCheck(text, into: snapshot)
         if result == .editorChanged, let app = activeApp {
             guard let current = activeSnapshot, current.matchesFocusTarget(snapshot, allowInputReflow: true) else { return false }
@@ -1418,8 +1502,11 @@ import Foundation
             return false
         }
         let ok = result == .verified
-        guard activeSnapshot?.focusToken == snapshot.focusToken,
-              matchesLiveFocus(snapshot, requireInlineTarget: false)
+        // Sending or deleting the inserted text can leave the same empty
+        // editor behind before readback completes. Respect that dismissal.
+        guard generation == currentGenerationID, !Task.isCancelled,
+              activeSnapshot?.focusToken == snapshot.focusToken,
+              matchesLiveFocus(snapshot, requireInlineTarget: !ok)
         else { return ok }
         if ok {
             dismiss()
@@ -1439,6 +1526,11 @@ import Foundation
     }
 
     public func keyAction(for event: KeyboardStateMachine.KeyEvent, isGhostTruncated: Bool = false) -> KeyboardStateMachine.KeyAction {
+        keyAction(for: event, isGhostTruncated: isGhostTruncated, canUseDisplayedReplies: canUseDisplayedReplies)
+    }
+
+    private func keyAction(for event: KeyboardStateMachine.KeyEvent, isGhostTruncated: Bool,
+                           canUseDisplayedReplies: Bool) -> KeyboardStateMachine.KeyAction {
         // Page checks suppress acceptance tokens, but Escape must still apply
         // to the reply the user sees, including one currently being replaced.
         if event == .escape, activeApp != nil, !isInserting,
@@ -1454,6 +1546,33 @@ import Foundation
         machine.selectedSuggestionIndex = selectedSuggestionIndex
         machine.suggestions = (bundleGenerationID == currentGenerationID && canUseDisplayedReplies) ? (currentBundle?.suggestions.map(\.text) ?? []) : []
         return machine.handle(event)
+    }
+
+    /// The event tap can still hold the token for the visible preview while
+    /// another read has disabled new tokens. Only its exact action can take over.
+    private func verifyTemporaryTab(_ event: KeyboardStateMachine.KeyEvent, token: DisplayedSuggestionToken,
+                                    truncated: Bool) async -> Bool {
+        let index: Int
+        switch keyAction(for: event, isGhostTruncated: truncated, canUseDisplayedReplies: true) {
+        case .consumeAndAcceptSuggestion(let target, _), .consumeAndPreviewTruncated(let target, _),
+             .consumeAndCycleSuggestion(let target, _): index = target
+        default: return false
+        }
+        guard bundleToken(at: index) == token, let snapshot = activeSnapshot,
+              matchesLiveFocus(snapshot, requireInlineTarget: true), !Task.isCancelled else { return false }
+        // Cancel the replacement, but keep Tab disarmed until our own check
+        // finishes. A late notification must not complete this check for us.
+        keepTemporaryReply(check: .tab)
+        let verified = await verifyPendingReply(snapshot, generation: token.generationID, check: .tab)
+        guard token.generationID == currentGenerationID, pageCheck == .tab else { return false }
+        pageCheck = .idle
+        guard verified, !Task.isCancelled, bundleToken(at: index) == token, !waitingForIncoming(snapshot) else {
+            revokeCurrentBundle()
+            updateStatus()
+            return false
+        }
+        updateStatus()
+        return true
     }
 
     @discardableResult
@@ -1482,23 +1601,25 @@ import Foundation
             pendingSend = (history.incomingID, confirmBy)
             typingCandidates = nil
         }
+        var verifiedTab = false
         if case .tab = event, let expectedToken {
-            if showingTemporaryReply, isGhostVisible, expectedToken.generationID == bundleGenerationID,
-               expectedToken.focusToken == activeSnapshot?.focusToken,
-               currentBundle?.suggestions.contains(where: { $0.id == expectedToken.suggestionID && $0.text == expectedToken.text }) == true {
-                // Stop the replacement before it can supersede the approved edit.
-                // Acceptance will independently verify the field and page.
-                keepTemporaryReply()
+            if isCheckingPage && isGhostVisible {
+                if showingTemporaryReply {
+                    guard await verifyTemporaryTab(event, token: expectedToken, truncated: isGhostTruncated)
+                    else { return .passThrough }
+                    verifiedTab = true
+                } else {
+                    await activeOperationTask?.value
+                }
             }
-            if isCheckingPage && isGhostVisible { await activeOperationTask?.value }
-            guard isGhostVisible, currentDisplayedTokens.contains(expectedToken) else { return .passThrough }
+            guard !Task.isCancelled, isGhostVisible, currentDisplayedTokens.contains(expectedToken) else { return .passThrough }
         }
         let action = keyAction(for: event, isGhostTruncated: isGhostTruncated)
         switch action {
         case .consumeAndAcceptSuggestion(let index, let text):
             if let expectedToken {
                 guard expectedToken.text == text, displayedToken(forSuggestionAt: index) == expectedToken else { return .passThrough }
-                _ = await acceptDisplayedSuggestion(expectedToken, via: edit)
+                _ = await acceptDisplayedSuggestion(expectedToken, via: edit, pageVerified: verifiedTab)
             } else if let token = displayedToken(forSuggestionAt: index), token.text == text {
                 _ = await acceptDisplayedSuggestion(token, via: edit)
             }
