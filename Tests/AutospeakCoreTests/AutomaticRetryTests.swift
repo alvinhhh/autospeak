@@ -344,6 +344,37 @@ final class AutomaticRetryTests: XCTestCase {
         }
     }
 
+    @MainActor func testTabRechecksTheConversationAfterRecoveringAReply() async throws {
+        enum Change: CaseIterable { case unchanged, edited, incoming, sent, unavailable }
+        for local in [false, true] {
+            for change in Change.allCases {
+                let s = RetryScenario(localModel: local)
+                let c = s.coordinator
+                s.backend.onResult = { [chat = s.chat] in chat.unavailableReads = 2 }
+                await s.begin()
+                XCTAssertNil(c.activeDisplayedToken)
+                s.backend.onResult = nil
+                await s.poll(at: 6)
+                let token = try XCTUnwrap(c.activeDisplayedToken)
+                XCTAssertEqual(token.text, "the art museum")
+                // The list can change after the reply reappears but before the key reaches us.
+                switch change {
+                case .unchanged: break
+                case .edited: s.chat.messages = [.init("What time should we leave?", author: .other, id: "one")]
+                case .incoming: s.chat.messages.append(.init("How about the park?", author: .other, id: "two"))
+                case .sent: s.chat.messages.append(.init("I already booked it", author: .me, id: "two"))
+                case .unavailable: s.chat.unavailableReads = 3
+                }
+                let editor = ActiveChat()
+                for _ in 0..<2 {
+                    await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token, via: editor)
+                    XCTAssertEqual(editor.inserted, change == .unchanged ? [token.text] : [], "\(change)")
+                }
+                XCTAssertEqual(s.backend.requests.count, 1)
+            }
+        }
+    }
+
     @MainActor func testDraftRecoveryKeepsOnlyASuffixForTheSameDraft() async {
         for edited in [false, true] {
             let s = RetryScenario(localModel: true)

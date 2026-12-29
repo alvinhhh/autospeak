@@ -1727,6 +1727,12 @@ final class ChangeDetectorAndCoordinatorTests: XCTestCase {
         await c.handleKeyEvent(.tab(modifiers: []), expectedToken: old)
         XCTAssertTrue(chat.inserts.isEmpty)
         XCTAssertEqual(c.activeGhostText, " instead?")
+        let corrected = try XCTUnwrap(c.activeDisplayedToken)
+        for _ in 0..<2 {
+            await c.handleKeyEvent(.tab(modifiers: []), expectedToken: corrected)
+            XCTAssertEqual(chat.inserts, [" instead?"])
+        }
+        XCTAssertEqual(chat.requests.count, 2)
     }
 
     @MainActor func testEarlierDraftEndingsCannotCrossInvalidationBoundaries() async throws {

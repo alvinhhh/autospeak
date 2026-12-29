@@ -25,6 +25,26 @@ import os
     }
 }
 
+// Record only explicitly tested Tab events. All other writes still fail in Chat.
+@MainActor private final class DraftEdit: TextInserting {
+    private var writes = [(String, FocusedComposerSnapshot)]()
+
+    func insertText(_ text: String, into snapshot: FocusedComposerSnapshot) async -> Bool {
+        writes.append((text, snapshot))
+        return true
+    }
+
+    static func acceptsOnce(_ token: DisplayedSuggestionToken, in field: FocusedComposerSnapshot,
+                            using coordinator: AutospeakCoordinator) async -> Bool {
+        let edit = DraftEdit()
+        await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: token, via: edit)
+        guard edit.writes.count == 1, edit.writes[0].0.utf8.elementsEqual(token.text.utf8),
+              edit.writes[0].1 == field else { return false }
+        await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: token, via: edit)
+        return edit.writes.count == 1
+    }
+}
+
 // Detach the simulated list only after the first actual model response.
 @MainActor private final class InterruptedChat: SuggestionBackend {
     let worker: LocalSuggestionBackend
@@ -46,6 +66,8 @@ import os
 }
 
 @main private struct LocalBenchmark {
+    private static let editors: [SupportedChatApp] = [.discord, .messages, .instagram]
+
     static func field(_ id: UUID, app: SupportedChatApp, draft: String? = nil) -> FocusedComposerSnapshot {
         let bundle = app == .messages ? "com.apple.MobileSMS" : (app == .discord ? "com.hnc.Discord" : "com.google.Chrome")
         return .init(focusToken: id, bundleIdentifier: bundle, appName: app.displayName, windowTitle: "Example",
@@ -198,7 +220,7 @@ import os
         func millis(_ start: UInt64) -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 }
         var model = [Double](), cache = [Double](), drafts = [Double](), partialWords = [Double]()
         var shown = 0, answered = 0, hits = 0, completed = 0, words = 0
-        for client in [SupportedChatApp.discord, .messages, .instagram] {
+        for client in editors {
             let focus = UUID()
             let empty = field(focus, app: client)
             for (i, prompt) in samples.enumerated() {
@@ -433,8 +455,8 @@ import os
         var total = DraftQualityCounts()
         var requests = 0, setupRequests = 0, draftRequests = 0
         var errors = 0, attributionFailures = 0, quietAfterSendFailures = 0, tokenFailures = 0
-        var corrections = [Double](), recovered = 0, typoRequests = 0, correctionRequests = 0
-        for client in [SupportedChatApp.discord, .messages, .instagram] {
+        var corrections = [Double](), recovered = 0, accepted = 0, typoRequests = 0, correctionRequests = 0
+        for client in editors {
             for sample in samples {
                 let focus = UUID()
                 chat.rows = [.init(sample.incoming, author: .other, id: "incoming")]
@@ -487,12 +509,16 @@ import os
                     if coordinator.activeDisplayedToken != nil { tokenFailures += 1 }
                     await coordinator.pollCaptureIfNeeded()
                     corrections.append(Double(DispatchTime.now().uptimeNanoseconds - correctionStart) / 1e6)
-                    correctionRequests += coordinator.localModelRequestCount - beforeCorrection
                     if coordinator.lastErrorMessage != nil { errors += 1 }
-                    if let result = coordinator.activeDisplayedToken, result.focusToken == focus,
-                       result != token, result.text == coordinator.activeGhostText,
-                       result.text.utf8.elementsEqual(suffix.dropFirst().utf8) { recovered += 1 }
+                    let restored = coordinator.activeDisplayedToken
                     await coordinator.handleKeyEvent(.tab(modifiers: []), expectedToken: token)
+                    if let result = restored, result.focusToken == focus,
+                       result != token, result == coordinator.activeDisplayedToken,
+                       result.text == coordinator.activeGhostText, result.text.utf8.elementsEqual(suffix.dropFirst().utf8) {
+                        recovered += 1
+                        if await DraftEdit.acceptsOnce(result, in: corrected, using: coordinator) { accepted += 1 }
+                    }
+                    correctionRequests += coordinator.localModelRequestCount - beforeCorrection
                 }
             }
         }
@@ -520,7 +546,8 @@ import os
         let correctionStats: [String: Any] = [
             "scenario": "local/quality/correction", "attempts": corrections.count,
             "onDeviceRequests": typoRequests + correctionRequests,
-            "recovered": recovered, "typoRequests": typoRequests, "correctionRequests": correctionRequests,
+            "recovered": recovered, "acceptedOnce": accepted, "typoRequests": typoRequests,
+            "correctionRequests": correctionRequests,
             "medianMs": percentile(corrections, 50), "p95Ms": percentile(corrections, 95)
         ]
         if let bytes = try? JSONSerialization.data(withJSONObject: correctionStats, options: [.sortedKeys]) {
@@ -529,8 +556,8 @@ import os
         // Allow varied wording, but a silent editor cannot pass the benchmark.
         if CommandLine.arguments.contains("--check"),
            total.completions < 6 || total.structuralMistakes > 0 ||
-            corrections.isEmpty || recovered != corrections.count || typoRequests != corrections.count ||
-            correctionRequests != 0 ||
+            corrections.count != editors.count || recovered != editors.count || accepted != editors.count ||
+            typoRequests != corrections.count || correctionRequests != 0 ||
             DraftQualityKind.allCases.contains(where: { groups[$0, default: .init()].completions == 0 }) {
             return false
         }
@@ -542,10 +569,9 @@ import os
         var config = config
         config.conversation.localEmptyDelay = 0
         config.minimumRequestIntervalSeconds = 0
-        let clients: [SupportedChatApp] = [.discord, .messages, .instagram]
-        var recovered = 0, calls = 0, premature = 0, unexpected = 0
+        var recovered = 0, accepted = 0, calls = 0, premature = 0, unexpected = 0
         var latency: [Double] = []
-        for client in clients {
+        for client in editors {
             let model = InterruptedChat(worker)
             let chat = model.chat
             chat.rows = [.init("What should I add to a grilled cheese sandwich?", author: .other, id: "target")]
@@ -553,7 +579,8 @@ import os
             let c = AutospeakCoordinator(config: config, backend: chat, localBackend: model, capturer: chat,
                                          inserter: chat, clock: { clock.withLock { $0 } })
             let focus = UUID()
-            await c.handleFocusUpdate(field(focus, app: client))
+            let composer = field(focus, app: client)
+            await c.handleFocusUpdate(composer)
             for _ in 0..<2 {
                 await c.pollCaptureIfNeeded()
                 if !chat.missingPage || c.currentBundle != nil || c.activeGhostText != nil ||
@@ -566,15 +593,18 @@ import os
             let start = DispatchTime.now().uptimeNanoseconds
             await c.pollCaptureIfNeeded()
             latency.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
-            calls += model.calls
             if let first = model.first, let text = first.first?.text, c.currentBundle?.suggestions == first,
-               c.activeDisplayedToken?.focusToken == focus, c.activeGhostText == text, c.lastErrorMessage == nil {
+               let token = c.activeDisplayedToken, token.focusToken == focus, token.text == text,
+               c.activeGhostText == text, c.lastErrorMessage == nil {
                 recovered += 1
+                if await DraftEdit.acceptsOnce(token, in: composer, using: c) { accepted += 1 }
             }
+            calls += model.calls
             unexpected += chat.unexpectedCalls + chat.unexpectedInsertions
         }
         let stats: [String: Any] = [
-            "scenario": "local/quality/interruption", "attempts": clients.count, "recovered": recovered,
+            "scenario": "local/quality/interruption", "attempts": editors.count, "recovered": recovered,
+            "acceptedOnce": accepted,
             "onDeviceRequests": calls, "prematureReplies": premature, "unexpectedCallsOrInsertions": unexpected,
             "medianMs": percentile(latency, 50), "p95Ms": percentile(latency, 95)
         ]
@@ -582,7 +612,7 @@ import os
             print(String(decoding: bytes, as: UTF8.self))
         }
         return premature == 0 && unexpected == 0 && (!CommandLine.arguments.contains("--check") ||
-            (recovered == clients.count && calls == clients.count))
+            (recovered == editors.count && accepted == editors.count && calls == editors.count))
     }
 
     @MainActor private static func runQuality(config: AutospeakConfig, worker: LocalSuggestionBackend) async {
@@ -613,7 +643,7 @@ import os
         var groups: [QualityKind: QualityCounts] = [:]
         var latency: [Double] = [], ideaCoverage = Set<Int>()
         var errors = 0, attributionFailures = 0, requests = 0
-        for client in [SupportedChatApp.discord, .messages, .instagram] {
+        for client in editors {
             for (index, sample) in samples.enumerated() {
                 // Only the other speaker supplies personal facts. New histories
                 // prevent a preceding fixture or a cached reply from helping.
