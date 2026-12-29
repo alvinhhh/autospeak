@@ -148,6 +148,7 @@ import Foundation
     /// previously verified turn may start after leaving the foreground.
     func start(_ ticket: Ticket, provider: any SuggestionBackend, request: SuggestionRequest,
                localDelay: Duration? = nil, permitsBackgroundStart: (@MainActor () -> Bool)? = nil,
+               onAwayFailure: (@MainActor (Error) -> Void)? = nil,
                didStart: (@MainActor () -> Void)? = nil) -> Task<SuggestionBundle, Error> {
         cancelPending()
         nextID &+= 1
@@ -165,7 +166,17 @@ import Foundation
                 guard self?.canStart(id) == true else { throw CancellationError() }
             }
             self?.pending?.started = true
-            let result = try await provider.generateSuggestions(for: request)
+            let result: SuggestionBundle
+            do {
+                result = try await provider.generateSuggestions(for: request)
+            } catch {
+                // A rejoined job has a foreground caller to handle its error.
+                // Expired or cancelled work no longer owns the original input.
+                if !(error is CancellationError), self?.canStart(id) == true, self?.pending?.away == true {
+                    onAwayFailure?(error)
+                }
+                throw error
+            }
             try Task.checkCancellation()
             guard let self, let current = self.pending, current.id == id,
                   !current.needsExpiry || current.ticket.expires > self.clock() else { throw CancellationError() }

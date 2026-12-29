@@ -37,6 +37,8 @@ With **Temporary local replies** on, Autospeak can reuse an unseen local choice 
 
 Autospeak keeps prepared replies and message fingerprints for up to eight unanswered chats. They expire after five minutes or when the history window closes, whichever comes first. Autospeak checks the conversation again before showing a reply. A pending request may keep its input until it finishes or is cancelled.
 
-**Clear Memory** removes cached replies. It can’t retract data already sent to a provider. Preferences such as custom style instructions and Discord nicknames remain on the Mac.
+To limit retries across app switches, builds after v0.7.1 keep fingerprints for up to eight failed inputs in memory. These records contain no chat text, draft text or provider output. Switching apps does not start another request for a stopped input.
+
+**Clear Memory** removes cached replies and retry records. It can’t retract data already sent to a provider. Preferences such as custom style instructions and Discord nicknames remain on the Mac.
 
 [Settings and shortcuts](guide.md) · [Install Autospeak](../README.md#setup)

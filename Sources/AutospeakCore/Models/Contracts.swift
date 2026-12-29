@@ -527,6 +527,16 @@ public struct AutospeakConfig: Equatable, Codable, Sendable {
     public var codexTimeoutSeconds: TimeInterval
     /// Inline preview budget in grapheme clusters. Longer replies open in Details.
     public var maxGhostTextCharacters: Int
+
+    /// Changing a positive preview width only affects rendering and Tab's
+    /// expansion behavior. A change to or from zero also affects generation.
+    public func changesOnlyPreviewLength(from previous: Self) -> Bool {
+        guard maxGhostTextCharacters > 0, previous.maxGhostTextCharacters > 0,
+              maxGhostTextCharacters != previous.maxGhostTextCharacters else { return false }
+        var updated = previous
+        updated.maxGhostTextCharacters = maxGhostTextCharacters
+        return updated == self
+    }
     // An absent key in pre-history preferences preserves all existing app and privacy settings.
     private var conversationPreferences: ConversationPreferences?
     public var conversation: ConversationPreferences {

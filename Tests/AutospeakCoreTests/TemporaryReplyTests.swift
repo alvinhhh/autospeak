@@ -1258,9 +1258,20 @@ final class TemporaryReplyTests: XCTestCase {
             chat.primary.finish()
             await task.value
             XCTAssertEqual(c.activeGhostText, fails ? "preview" : "primary")
+            XCTAssertEqual(c.showingLocalFallback, fails)
+            if fails {
+                let message = try XCTUnwrap(c.lastErrorMessage)
+                await c.pollCaptureIfNeeded()
+                XCTAssertEqual(c.status, .error(message))
+                XCTAssertTrue(c.showingLocalFallback)
+                XCTAssertEqual(c.activeDisplayedToken, preview)
+            }
             chat.messages.append(.init("just answered", author: .me, id: "2"))
             await c.pollCaptureIfNeeded()
             XCTAssertNil(c.activeDisplayedToken)
+            XCTAssertNil(c.lastErrorMessage)
+            XCTAssertFalse(c.showingLocalFallback)
+            XCTAssertTrue(chat.inserted.isEmpty)
             XCTAssertEqual(chat.primary.calls, 1)
             XCTAssertEqual(chat.local.calls, 1)
         }

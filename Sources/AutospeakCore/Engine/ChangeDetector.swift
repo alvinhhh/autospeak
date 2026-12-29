@@ -44,13 +44,20 @@ public struct ChangeDetector: Sendable {
             candidate = ""
             invalidate()
         }
-        let normalized = Self.normalizedTranscript(rawTranscript)
+        let normalized = stableScreenText(rawTranscript)
         guard !normalized.isEmpty else { candidate = ""; readyAt = .distantFuture; return .waiting }
-        if normalized != candidate && !(candidate.count >= 12 && Self.oneEdit(candidate, normalized)) {
+        if normalized != candidate {
             candidate = normalized
             since = now
         }
         return decision(hash: Self.fingerprint(candidate), key: hashedKey, now: now, config: config)
+    }
+
+    /// Retry decisions and debounce must agree on which OCR changes are real.
+    func stableScreenText(_ rawTranscript: String) -> String {
+        let normalized = Self.normalizedTranscript(rawTranscript)
+        if normalized != candidate, candidate.count >= 12, Self.oneEdit(candidate, normalized) { return candidate }
+        return normalized
     }
 
     /// Accessibility text and drafts have exact boundaries, so even a one-character edit matters.

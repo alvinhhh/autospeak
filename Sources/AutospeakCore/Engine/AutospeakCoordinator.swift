@@ -5,7 +5,7 @@ import Foundation
 @MainActor public final class AutospeakCoordinator: ObservableObject {
     @Published public var config: AutospeakConfig {
         didSet {
-            if oldValue != config {
+            if oldValue != config, !config.changesOnlyPreviewLength(from: oldValue) {
                 preparationEnabled = Self.canPrepare(config)
                 consecutiveFailures = 0
                 retryBackendAt = .distantPast
@@ -196,6 +196,11 @@ import Foundation
     private var incomingTail: IncomingTail?
     private var isInserting = false
     private var consecutiveFailures = 0
+    private var inlineFailures = AutomaticReplyFailures()
+    private var failedInput: AutomaticReplyFailures.Key?
+    public var showingLocalFallback: Bool {
+        failedInput?.onDevice == false && lastErrorMessage != nil && isGhostVisible && !isGenerating && !showingTemporaryReply
+    }
     private var retryBackendAt = Date.distantPast
     private var retryLocalAt = Date.distantPast
     private var automaticRetryDate: Date { config.usesLocalModel ? retryLocalAt : retryBackendAt }
@@ -366,6 +371,7 @@ import Foundation
     }
 
     private func dismiss(conversationKey: String? = nil) {
+        failedInput = nil
         invalidate(conversationKey: conversationKey)
         transcript = ""
         revokeCurrentBundle()
@@ -376,9 +382,38 @@ import Foundation
     }
 
     public func clearMemory() {
+        inlineFailures = AutomaticReplyFailures()
         interruptedReply = nil
         prepared.clear()
         clearActiveConversation()
+    }
+
+    /// A successful repair lets the ordinary foreground poll try again.
+    /// Never start inference or revive a dismissed suggestion from Settings.
+    public func localModelVerified() {
+        unavailablePreviewHash = nil
+        resumeAfterRepair(.localModel)
+    }
+
+    public func providerVerified(_ checked: AutospeakConfig, signedIn: Bool) {
+        guard checked.provider == config.provider, checked.providerExecutable == config.providerExecutable else { return }
+        resumeAfterRepair(signedIn ? .signIn : .executable)
+    }
+
+    private func resumeAfterRepair(_ repair: AutomaticReplyFailures.Repair) {
+        let recovered = inlineFailures.recover(repair)
+        guard !recovered.isEmpty else { return }
+        if repair == .localModel {
+            retryLocalAt = .distantPast
+        } else {
+            retryBackendAt = .distantPast
+            consecutiveFailures = 0
+        }
+        if let failedInput, recovered.contains(failedInput), !isDetailsOpen {
+            self.failedInput = nil
+            lastErrorMessage = nil
+            if !isBusy { updateStatus() }
+        }
     }
 
     /// A brief accessibility gap still revokes the panel, keyboard tokens,
@@ -401,6 +436,7 @@ import Foundation
     /// A private or excluded window may appear between the old app's
     /// deactivation and the first focus notification from the next app.
     public func discardPreparedReplies() {
+        inlineFailures = AutomaticReplyFailures()
         localAlternatives = nil
         interruptedReply = nil
         incomingTail = nil
@@ -423,8 +459,7 @@ import Foundation
     /// pause, explicit clear or loss of the verified target still clears all.
     public func leaveForAnotherApp() {
         interruptedReply = nil
-        guard preparationEnabled else { clearMemory(); return }
-        prepareOnDeparture()
+        if preparationEnabled { prepareOnDeparture() } else { prepared.clear() }
         clearActiveConversation()
     }
 
@@ -441,6 +476,7 @@ import Foundation
         // The selected cloud backend is never called by this path.
         guard config.usesLocalModel, let localBackend, awaitingDebounce, !isBusy, !isDetailsOpen,
               let snapshot = activeSnapshot, let app = activeApp, let entry = ticket(for: snapshot),
+              !inlineFailures.stopped(.init(chat: entry.chat, input: history.textFingerprint, onDevice: true)),
               !prepared.mayRestore(chat: entry.chat), currentBundle == nil, dismissedFingerprint == nil,
               nextDeadline < entry.expires, allowsLocalPreparation() else { return }
         let delay = nextRequestDelay
@@ -451,8 +487,10 @@ import Foundation
             personaStyle: config.personaStyle, voice: config.conversation.matchMyStyle ? history.voice : nil,
             hasSpeakerLabels: true, targetMedia: history.turns.last?.media
         )
+        let attempt = AutomaticReplyFailures.Key(chat: entry.chat, input: entry.revision, onDevice: true)
         _ = prepared.start(entry, provider: localBackend, request: request, localDelay: .seconds(delay),
-                           permitsBackgroundStart: { [weak self] in self?.allowsLocalPreparation() == true }) { [weak self] in
+                           permitsBackgroundStart: { [weak self] in self?.allowsLocalPreparation() == true },
+                           onAwayFailure: { [weak self] in self?.recordAwayFailure($0, for: attempt) }) { [weak self] in
             self?.localModelRequestCount += 1
         }
     }
@@ -837,6 +875,25 @@ import Foundation
         return ChangeDetector.fingerprint(history.textFingerprint + "\u{0}" + draft)
     }
 
+    private func retryFingerprint(_ snapshot: FocusedComposerSnapshot, exact: String) -> String {
+        guard contextSummary?.isScreenText == true, snapshot.draft == nil else { return exact }
+        return ChangeDetector.fingerprint(detector.stableScreenText(transcript))
+    }
+
+    private func delayRetry(onDevice: Bool) {
+        if onDevice {
+            retryLocalAt = clock().addingTimeInterval(5)
+        } else {
+            consecutiveFailures = min(consecutiveFailures + 1, 7)
+            retryBackendAt = clock().addingTimeInterval(min(300, 5 * pow(2, Double(consecutiveFailures - 1))))
+        }
+    }
+
+    private func recordAwayFailure(_ error: Error, for attempt: AutomaticReplyFailures.Key) {
+        inlineFailures.failed(attempt, error: error)
+        delayRetry(onDevice: attempt.onDevice)
+    }
+
     private func waitingForIncoming(_ snapshot: FocusedComposerSnapshot) -> Bool {
         guard snapshot.isEmpty, snapshot.draft == nil else { return false }
         if history.latestIsOutgoing { return true }
@@ -916,6 +973,10 @@ import Foundation
             }
         }
         let hash = fingerprint(snapshot)
+        if let failedInput, failedInput.input != retryFingerprint(snapshot, exact: hash) || waitingForIncoming(snapshot) {
+            self.failedInput = nil
+            lastErrorMessage = nil
+        }
         if preparationEnabled {
             prepared.observe(chat: chat, revision: history.latestIsOutgoing || history.checkedPage == nil ? nil : history.textFingerprint)
         }
@@ -942,6 +1003,7 @@ import Foundation
             currentGenerationID = detector.generationID
             localSuggestionCount += 1
         }
+        failedInput = nil
         if lastErrorMessage != nil { lastErrorMessage = nil }
         markDisplayed(bundle.suggestions.first)
         currentBundle = bundle
@@ -1012,6 +1074,7 @@ import Foundation
         let onDevice = requireInlineTarget && (force ? config.refreshesOnDevice : config.usesLocalModel)
         var generation = detector.generationID
         var dispatchedHash: String?
+        var attempt: AutomaticReplyFailures.Key?
         do {
             try Task.checkCancellation()
             // The visible bundle already owns its patch. A successful revision
@@ -1162,6 +1225,21 @@ import Foundation
                 guard resumed != nil || now >= automaticRetryDate else { updateStatus(); return }
                 let convKey = key(snapshot)
                 let screenText = contextSummary?.isScreenText == true && snapshot.draft == nil
+                if resumed == nil, !inlineFailures.isEmpty {
+                    let input = retryFingerprint(snapshot, exact: normalizedFingerprint)
+                    let key = AutomaticReplyFailures.Key(chat: cacheKey.chat, input: input, onDevice: onDevice)
+                    if inlineFailures.stopped(key) {
+                        if awaitingDebounce { awaitingDebounce = false }
+                        if failedInput != key || lastErrorMessage == nil {
+                            lastErrorMessage = onDevice && !config.refreshesOnDevice
+                                ? "Local replies stopped. Check the model in Settings."
+                                : "Press ⌥R to retry."
+                        }
+                        failedInput = key
+                        updateStatus()
+                        return
+                    }
+                }
                 func evaluate() -> ChangeDecision {
                     let schedule = automaticTiming(at: now, fingerprint: normalizedFingerprint)
                     providerDeadline = schedule.providerDeadline
@@ -1249,6 +1327,10 @@ import Foundation
                 ticket = self.ticket(for: snapshot)
             }
             let startedAt = clock()
+            if requireInlineTarget {
+                attempt = .init(chat: cacheKey.chat, input: force ? retryFingerprint(snapshot, exact: hash) : hash,
+                                onDevice: onDevice)
+            }
             let provider: any SuggestionBackend
             if onDevice {
                 // Never fall back to a network request when local inference fails.
@@ -1274,7 +1356,10 @@ import Foundation
                     return
                 }
             } else if let ticket {
-                generated = try await prepared.start(ticket, provider: provider, request: request).value
+                generated = try await prepared.start(ticket, provider: provider, request: request,
+                    onAwayFailure: { [weak self, attempt] error in
+                        if let attempt { self?.recordAwayFailure(error, for: attempt) }
+                    }).value
             } else {
                 prepared.cancelPending()
                 generated = try await provider.generateSuggestions(for: request)
@@ -1337,10 +1422,15 @@ import Foundation
                 clearMemory()
                 return
             }
+            if requireInlineTarget, !transcript.isEmpty, let fresh,
+               fresh.page?.messages.isEmpty ?? fresh.transcript.isEmpty {
+                throw AutospeakError.captureUnavailable("Couldn’t verify the latest message.")
+            }
             endCapture()
             activeOperationTask = nil
             isGenerating = false
             lastErrorMessage = nil
+            failedInput = nil
             if onDevice {
                 retryLocalAt = .distantPast
             } else {
@@ -1365,6 +1455,7 @@ import Foundation
                 // The model's runtime already counts toward the minimum interval.
                 detector.markRequestDispatched(transcriptHash: dispatchedHash, now: startedAt, applyCooldown: !onDevice)
             }
+            if let attempt { inlineFailures.succeeded(attempt) }
             if showingTemporaryReply && bundle.suggestions.isEmpty {
                 // A model can return full sentences that don't extend the draft.
                 // Keep the valid completion in that case.
@@ -1413,11 +1504,13 @@ import Foundation
                 draftAppearance = nil
                 revokeCurrentBundle()
                 nextAllowedCaptureAt = clock().addingTimeInterval(config.minimumRequestIntervalSeconds)
-            } else if onDevice {
-                retryLocalAt = clock().addingTimeInterval(5)
-            } else {
-                consecutiveFailures = min(consecutiveFailures + 1, 7)
-                retryBackendAt = clock().addingTimeInterval(min(300, 5 * pow(2, Double(consecutiveFailures - 1))))
+            }
+            // Only an initial capture is free. Final verification can fail
+            // after the provider has already generated and billed a reply.
+            if !wasCapturing || attempt != nil { delayRetry(onDevice: onDevice) }
+            if let attempt, !(error is CancellationError) {
+                inlineFailures.failed(attempt, error: error)
+                failedInput = attempt
             }
             if !onDevice { detector.markRequestFailed(now: clock()) }
             if wasCapturing {
@@ -1602,7 +1695,9 @@ import Foundation
 
     private func updateStatus() {
         let next: AutospeakStatus
-        if let app = activeApp {
+        if activeApp != nil, failedInput != nil, let message = lastErrorMessage, !isGenerating, !isDetailsOpen {
+            next = .error(message)
+        } else if let app = activeApp {
             next = activeGhostText != nil
                 ? .showingGhost(app: app, suggestionIndex: selectedSuggestionIndex, total: currentBundle?.suggestions.count ?? 0)
                 : .watching(app)

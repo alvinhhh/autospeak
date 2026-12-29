@@ -69,12 +69,15 @@ enum LocalAvailability {
   let demo: () -> Void
   let clear: () -> Void
   let setup: () -> Void
+  let localModelVerified: () -> Void
+  let signedIn: (AutospeakConfig) -> Void
 
   init(config: AutospeakConfig, page: SettingsPage, access: SystemAccess, local: LocalAvailability,
        models: [CodexModel]?, requestAccessibility: @escaping () -> Void = {},
        requestRecording: @escaping () -> Void = {}, showPermissionGuide: @escaping (MacPermission) -> Void = { _ in },
        demo: @escaping () -> Void = {},
-       clear: @escaping () -> Void = {}, setup: @escaping () -> Void = {}) {
+       clear: @escaping () -> Void = {}, setup: @escaping () -> Void = {},
+       localModelVerified: @escaping () -> Void = {}, signedIn: @escaping (AutospeakConfig) -> Void = { _ in }) {
     self.page = page
     self.access = access
     self.local = local
@@ -87,6 +90,8 @@ enum LocalAvailability {
     self.demo = demo
     self.clear = clear
     self.setup = setup
+    self.localModelVerified = localModelVerified
+    self.signedIn = signedIn
   }
 
   /// First run and permission repair need no model catalog. Load it off the
@@ -116,7 +121,9 @@ enum LocalAvailability {
       defer { self?.downloadTask = nil; self?.downloadProgress = nil }
       do {
         try await check()
-        if !Task.isCancelled { self?.modelVerified = true }
+        guard !Task.isCancelled else { return }
+        self?.modelVerified = true
+        self?.localModelVerified()
       } catch {
         if Task.isCancelled { return }
         self?.needsRepair = true
@@ -149,9 +156,11 @@ enum LocalAvailability {
       }
       do {
         try await install(report)
+        guard !Task.isCancelled else { return }
         self?.modelVerified = true
         self?.needsRepair = false
         self?.local = .ready
+        self?.localModelVerified()
       } catch {
         guard !Task.isCancelled else { return }
         switch error {
@@ -174,13 +183,15 @@ enum LocalAvailability {
     check = .unchecked
   }
 
-  func checkSignIn(_ config: AutospeakConfig) {
+  func checkSignIn(_ config: AutospeakConfig,
+                   verify: @escaping @Sendable (AutospeakConfig) async -> Bool = { await CLIBackend.checkSignIn($0) }) {
     resetCheck()
     check = .checking
     loginTask = Task { [weak self] in
-      let ok = await CLIBackend.checkSignIn(config)
+      let ok = await verify(config)
       guard !Task.isCancelled, let self else { return }
       check = ok ? .signedIn : .unavailable
+      if ok { signedIn(config) }
       if config.provider == .codex {
         catalogLoaded = false
         await loadCatalog(ifUnchangedFrom: config)

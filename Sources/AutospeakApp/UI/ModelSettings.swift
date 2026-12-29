@@ -85,19 +85,26 @@ struct ModelSettings: View {
   @State private var pathShown = false
   @State private var found: URL?
   @State private var resolved: Lookup?
+  @State private var lookupRevision = 0
 
   private struct Lookup: Equatable {
     let provider: ReplyProvider
     let path: String?
+    let revision: Int
   }
 
   private var selection: CLISelection { session.selection }
-  private var lookup: Lookup { Lookup(provider: selection.provider, path: selection.customPath) }
+  private var lookup: Lookup {
+    Lookup(provider: selection.provider, path: selection.customPath, revision: lookupRevision)
+  }
   private var proposed: AutospeakConfig { selection.applying(to: c.config) }
   private var changed: Bool { proposed != c.config }
   private var ready: Bool { resolved == lookup && found != nil && selection.canApply(in: session.models, for: c.config) }
   private var canUseLocal: Bool { session.local == .ready }
   private var providerName: String { c.config.provider.title }
+  private var showsSignIn: Bool {
+    ready && !changed && (selection.provider == .codex || selection.provider == .claude)
+  }
 
   private var provider: Binding<ReplyProvider> {
     Binding(get: { selection.provider }, set: { next in
@@ -204,10 +211,23 @@ struct ModelSettings: View {
           ProgressView().controlSize(.small).accessibilityLabel("Checking executable")
         }
         Spacer(minLength: 0)
-        if ready, !changed, selection.provider == .codex || selection.provider == .claude {
+        if resolved == lookup, found == nil {
+          Button("Check Again") {
+            session.resetCheck()
+            lookupRevision &+= 1
+          }
+          .keyboardShortcut("r", modifiers: .command)
+          .accessibilityIdentifier("models.executable.checkAgain")
+          .help("Check for the installed \(selection.provider.command) executable")
+        }
+        if showsSignIn {
           signIn
         }
       }.padding(.vertical, 12)
+      if showsSignIn, session.check == .unavailable {
+        SettingsHint("Sign in with \(selection.provider.title), then select Check Sign-In.")
+          .padding(.bottom, 12)
+      }
       if pathShown {
         HStack {
           TextField("Executable path", text: $session.selection.path, prompt: Text("Auto-detect \(selection.provider.command)"))
@@ -218,7 +238,7 @@ struct ModelSettings: View {
         if let found, resolved == lookup {
           Text(found.path).font(.caption).foregroundStyle(Color.autospeakSecondary).textSelection(.enabled)
             .lineLimit(2).truncationMode(.middle).padding(.vertical, 10)
-        } else {
+        } else if resolved == lookup {
           SettingsHint("Install \(selection.provider.title) or choose a trusted \(selection.provider.command) executable.")
             .padding(.vertical, 10)
         }
@@ -247,6 +267,7 @@ struct ModelSettings: View {
       found = result
       if result == nil { pathShown = true }
       resolved = target
+      if result != nil, !changed { c.providerVerified(c.config, signedIn: false) }
     }
   }
 
@@ -305,7 +326,8 @@ struct ModelSettings: View {
 
   private var device: some View {
     SettingsCard("On-device model") {
-      SettingRow("LiquidAI \(LocalModel.name)", session.local == .unsupported ? "Requires the bundled on-device helper." : nil) {
+      SettingRow("LiquidAI \(LocalModel.name)", session.local == .unsupported
+                 ? "Bundled helper missing. Reinstall and reopen Autospeak." : nil) {
         if session.downloadTask != nil {
           ModelProgress(session: session)
         } else {

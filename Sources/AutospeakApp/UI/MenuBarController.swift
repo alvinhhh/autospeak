@@ -308,14 +308,16 @@ struct MenuTickSchedule {
 
     // Single authoritative owner for config synchronization & persistence.
     c.$config.dropFirst().sink { [weak self] value in
+      let previewOnly = value.changesOnlyPreviewLength(from: activeConfigBox)
       activeConfigBox = value
       self?.cliBackend?.updateConfig(value)
       self?.localBackend?.updateConfig(value)
-      self?.nextPoll = .distantPast
       ConfigStore.save(value)
+      if previewOnly { return }
+      self?.nextPoll = .distantPast
       // Published properties call their subscribers before the new value is installed.
       DispatchQueue.main.async { [weak self] in
-        guard let self, self.c.config == value else { return }
+        guard let self, self.c.config == value || self.c.config.changesOnlyPreviewLength(from: value) else { return }
         self.applyPreferences()
       }
     }.store(in: &subscriptions)
@@ -664,6 +666,8 @@ struct MenuTickSchedule {
       status = "Setup needed"
     } else if c.showingTemporaryReply {
       status = "Local reply · Waiting for \(c.config.provider.title)"
+    } else if c.showingLocalFallback {
+      status = "Local reply · \(c.config.provider.title) failed"
     } else {
       switch c.status {
       case .paused: status = "Paused"
@@ -677,6 +681,7 @@ struct MenuTickSchedule {
       }
     }
     label(cliBackend == nil ? "Simulation · " + status : status)
+    if c.showingLocalFallback, let message = c.lastErrorMessage { label(message) }
     if needsSetup {
       action("Set Up Autospeak…", #selector(openSetup), "slider.horizontal.3", key: ",")
       menu.addItem(.separator())
@@ -821,7 +826,9 @@ struct MenuTickSchedule {
       requestRecording: { [weak self] in self?.capture.requestScreenRecordingPermission() },
       showPermissionGuide: { [weak self] in self?.showPermissionGuide($0, app: Bundle.main.bundleURL) },
       demo: { [weak self] in self?.demo() }, clear: { [weak self] in self?.clear() },
-      setup: { [weak self] in self?.openSetup() })
+      setup: { [weak self] in self?.openSetup() },
+      localModelVerified: { [weak self] in self?.c.localModelVerified() },
+      signedIn: { [weak self] in self?.c.providerVerified($0, signedIn: true) })
     session = state
     SettingsWindow.installCommands(target: self)
     return state

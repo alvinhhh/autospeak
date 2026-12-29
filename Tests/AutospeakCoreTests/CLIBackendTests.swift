@@ -122,9 +122,9 @@ import XCTest
         esac
         case "$body" in
           *"topicSummary"*) reply='{"suggestions":[{"text":"let’s try it","tone":"friendly"}],"topicSummary":"food","terms":[{"term":"brunch","explanation":"late breakfast"}],"answerToUserQuestion":"a meal"}' ;;
-          *) reply='{"suggestions":["sure 🙂","let’s try it"]}' ;;
+          *) reply='{"suggestions":["sure 🙂","let’s try it","did you try to sign in again?"]}' ;;
         esac
-        echo 'diagnostic ignored' >&2
+        echo 'Not authenticated. Sign in again. fixture-private-diagnostic' >&2
         escaped=$(printf %s "$reply" | sed 's/"/\\"/g')
         case "$1" in
           --output-format)
@@ -147,7 +147,11 @@ import XCTest
                 do {
                     let result = try await backend.generateSuggestions(for: request(mode))
                     XCTAssertEqual(result.suggestions.first?.text, mode == .ambientGhost ? "sure 🙂" : "let’s try it")
-                    if mode != .ambientGhost { XCTAssertEqual(result.terms.first?.term, "brunch") }
+                    if mode == .ambientGhost {
+                        XCTAssertEqual(result.suggestions.last?.text, "did you try to sign in again?", p.rawValue)
+                    } else {
+                        XCTAssertEqual(result.terms.first?.term, "brunch")
+                    }
                 } catch { XCTFail("\(p) \(mode) · \(error)") }
             }
         }
@@ -250,6 +254,33 @@ import XCTest
         backend.updateConfig(config)
         do { _ = try await backend.generateSuggestions(for: request()); XCTFail() }
         catch CLIError.chooseModel(.ollama) {}
+    }
+
+    func testNonzeroAuthenticationWordsRemainGenericAndPrivate() async throws {
+        for status in [1, 7, 23] {
+            let cli = try fixture(#"""
+            if [ "$1" = show ]; then exit 0; fi
+            cat >/dev/null
+            echo '{"suggestions":["fixture-private-reply: not logged in, HTTP 401"]}'
+            echo 'fixture-private-diagnostic: authentication failed; sign in again' >&2
+            exit
+            """# + " \(status)")
+            for provider in textProviders {
+                var config = AutospeakConfig()
+                config.provider = provider
+                config.providerModel = "sample"
+                config.providerExecutable = cli.path
+                do {
+                    _ = try await CLIBackend(config: config).generateSuggestions(for: request())
+                    XCTFail("Accepted a nonzero exit status for \(provider.rawValue)")
+                } catch {
+                    XCTAssertEqual(error as? CLIError, .failed(provider))
+                    XCTAssertEqual(error.localizedDescription, CLIError.failed(provider).localizedDescription)
+                    XCTAssertFalse(error.localizedDescription.contains("fixture-private"))
+                    XCTAssertFalse(String(describing: error).contains("fixture-private"))
+                }
+            }
+        }
     }
 
     func testCancellationAndTimeoutDrainBothStreams() async throws {

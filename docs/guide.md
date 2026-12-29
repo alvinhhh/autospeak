@@ -49,6 +49,12 @@ Under **Local context**, **Recent messages** includes up to six earlier messages
 
 To keep **Option–R** local, choose **On this Mac** for both **Inline replies** and **Refresh (⌥R)**. In v0.7.1, turn off **Use Codex for ⌥R** or the equivalent switch for your tool. The menu bar will show **Refresh Locally**. **More Details (⌥D)** uses the command-line tool.
 
+### When a request fails
+
+In builds after v0.7.1, Autospeak retries a temporary failure at most once for the same message and draft. A new message or an edit can trigger a new request. If you already see a local reply when the command-line tool fails, you can still use it.
+
+Open **Settings → Models**. After installing a tool, click **Check Again**. After signing in to Codex or Claude Code, click **Check Sign-In**. For the on-device model, click **Verify** and use **Repair** if verification fails. **Option–R** uses the model selected for **Refresh**.
+
 ### Command-line tools
 
 Install the tool and sign in if required. In **Settings → Models**, select **Command-line tool**, choose a model, and click **Apply**. Autospeak remembers each tool’s model and executable separately.

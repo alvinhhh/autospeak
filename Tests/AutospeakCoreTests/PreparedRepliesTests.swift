@@ -12,6 +12,9 @@ import XCTest
     var inserted: [String] = []
     var waiting: CheckedContinuation<Void, Never>?
     var hold = false
+    var failuresRemaining = 0
+    var failure: Error = URLError(.timedOut)
+    var didBeginRequest: (() -> Void)?
     var willCapture: (() -> Void)?
     var beforeReply: (@MainActor () -> Void)?
     let patch = CGContext(data: nil, width: 16, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
@@ -22,10 +25,19 @@ import XCTest
         let reply = "\(replyPrefix) \(requests.count)"
         if hold {
             hold = false
-            await withCheckedContinuation { waiting = $0 }
+            await withCheckedContinuation {
+                waiting = $0
+                didBeginRequest?()
+            }
+        } else {
+            didBeginRequest?()
         }
         beforeReply?()
         if Task.isCancelled { cancelled += 1 }
+        if failuresRemaining > 0 {
+            failuresRemaining -= 1
+            throw failure
+        }
         return .init(suggestions: [.init(text: (request.draftPrefix ?? "") + reply, tone: "casual")],
                      topicSummary: "summary stays in the foreground")
     }
@@ -481,6 +493,171 @@ final class PreparedRepliesTests: XCTestCase {
             XCTAssertTrue(chat.requests.isEmpty, path)
             XCTAssertFalse(replies.mayRestore(chat: "a"))
         }
+    }
+
+    @MainActor func testOnlyUncancelledAwayProviderFailuresAreReported() async {
+        for path in ["foreground", "departure", "delayed", "cancelled", "providerCancellation"] {
+            let chat = ReturnChat()
+            chat.failuresRemaining = 1
+            if path == "providerCancellation" { chat.failure = CancellationError() }
+            let now = Date(timeIntervalSince1970: 0)
+            let replies = PreparedReplies(clock: { now })
+            defer { replies.clear() }
+            let ticket = PreparedReplies.Ticket(chat: "a", revision: "1", expires: now.addingTimeInterval(30))
+            var failures: [Error] = []
+            chat.beforeReply = {
+                if path == "departure" || path == "cancelled" { replies.leave() }
+                if path == "cancelled" { replies.cancelPending() }
+            }
+            let task = replies.start(ticket, provider: chat, request: Self.request,
+                                     localDelay: path == "delayed" || path == "providerCancellation" ? .zero : nil,
+                                     permitsBackgroundStart: { true },
+                                     onAwayFailure: { failures.append($0) })
+            do {
+                _ = try await task.value
+                XCTFail("The failing provider returned a reply: \(path)")
+            } catch {
+                if path == "providerCancellation" {
+                    XCTAssertTrue(error is CancellationError)
+                } else {
+                    XCTAssertEqual((error as? URLError)?.code, .timedOut, path)
+                }
+            }
+            XCTAssertEqual(chat.requests.count, 1, path)
+            XCTAssertEqual(failures.count, path == "departure" || path == "delayed" ? 1 : 0, path)
+            if let failure = failures.first { XCTAssertEqual((failure as? URLError)?.code, .timedOut, path) }
+            XCTAssertFalse(replies.mayRestore(chat: "a"), path)
+        }
+    }
+
+    @MainActor func testTwoForegroundFailuresWhileAwayStopAutomaticReturnsForTheSameTurn() async {
+        let now = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 0))
+        let chat = ReturnChat(), c = chat.coordinator(clock: { now.withLock { $0 } })
+        chat.failuresRemaining = 2
+        let a = composerFixture(), b = composerFixture(title: "Another conversation")
+        var operations: [ReturnChatCapture] = []
+        defer {
+            c.clearMemory()
+            chat.release()
+            operations.forEach { $0.task.cancel() }
+        }
+        for attempt in 1...2 {
+            let started = XCTestExpectation(description: "Foreground attempt \(attempt) started")
+            chat.didBeginRequest = { started.fulfill() }
+            chat.hold = true
+            await c.handleFocusUpdate(a)
+            let capture = ReturnChatCapture(c, name: "Detached foreground attempt \(attempt) finished")
+            operations.append(capture)
+            let began = await XCTWaiter.fulfillment(of: [started], timeout: 2)
+            XCTAssertEqual(began, .completed)
+            guard began == .completed else { return }
+            XCTAssertEqual(chat.requests.count, attempt)
+            let reads = chat.captures + chat.rechecks
+            await c.handleFocusUpdate(b)
+            XCTAssertEqual(chat.captures + chat.rechecks, reads)
+            XCTAssertEqual(c.activeSnapshot?.focusToken, b.focusToken)
+            chat.release()
+            let finished = await XCTWaiter.fulfillment(of: [capture.finished], timeout: 2)
+            XCTAssertEqual(finished, .completed)
+            guard finished == .completed else { return }
+            XCTAssertEqual(chat.cancelled, 0, "Preparation must let A's foreground request finish while B is active")
+            XCTAssertNil(c.lastErrorMessage, "A's failure must not appear in B")
+            XCTAssertNil(c.currentBundle)
+            XCTAssertFalse(c.isBusy)
+            now.withLock { $0.addTimeInterval(10) }
+        }
+        chat.didBeginRequest = nil
+        for _ in 0..<3 {
+            await c.handleFocusUpdate(a)
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, 2, "An unchanged return must respect the exhausted retry limit")
+            XCTAssertNil(c.activeGhostText)
+            c.leaveForAnotherApp()
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, 2, "Departure must not restart the exhausted turn")
+            now.withLock { $0.addTimeInterval(10) }
+        }
+        chat.page = .init(messages: [.init("Which film should we watch?", author: .other, id: "two")])
+        await c.handleFocusUpdate(a)
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 3, "A genuinely new incoming message gets a fresh retry limit")
+        XCTAssertEqual(c.activeGhostText, "choice 3")
+        XCTAssertNil(c.lastErrorMessage)
+    }
+
+    @MainActor func testTwoDelayedLocalPreparationFailuresStopAutomaticReturnsAndDeparture() async {
+        let now = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 0))
+        let chat = ReturnChat(), c = chat.coordinator(local: true, clock: { now.withLock { $0 } })
+        chat.failuresRemaining = 2
+        c.allowsLocalPreparation = { true }
+        c.config.conversation.localEmptyDelay = 0.5
+        let a = composerFixture(), b = composerFixture(title: "Another conversation")
+        var operations: [ReturnChatCapture] = []
+        defer {
+            c.clearMemory()
+            chat.release()
+            operations.forEach { $0.task.cancel() }
+        }
+        for attempt in 1...2 {
+            await c.handleFocusUpdate(a)
+            await c.pollCaptureIfNeeded()
+            XCTAssertTrue(c.awaitingDebounce)
+            XCTAssertEqual(chat.requests.count, attempt - 1, "The local request must begin only after departure")
+            let reads = chat.captures + chat.rechecks
+            now.withLock { $0.addTimeInterval(0.6) }
+            let started = XCTestExpectation(description: "Delayed local attempt \(attempt) started")
+            chat.didBeginRequest = { started.fulfill() }
+            chat.hold = true
+            c.leaveForAnotherApp()
+            let began = await XCTWaiter.fulfillment(of: [started], timeout: 2)
+            XCTAssertEqual(began, .completed)
+            guard began == .completed else { return }
+            XCTAssertNil(c.activeSnapshot)
+            XCTAssertEqual(chat.captures + chat.rechecks, reads, "Preparation must use the already verified page")
+            XCTAssertEqual(chat.requests.count, attempt)
+
+            await c.handleFocusUpdate(a)
+            let capture = ReturnChatCapture(c, name: "Rejoined local attempt \(attempt) finished")
+            operations.append(capture)
+            let rejoined = await waitFor("The return rejoined local attempt \(attempt)") {
+                c.isGenerating && chat.captures + chat.rechecks > reads
+            }
+            guard rejoined else { return }
+            XCTAssertEqual(chat.requests.count, attempt, "Returning must rejoin the delayed local request")
+            await c.handleFocusUpdate(b)
+            chat.release()
+            let finished = await XCTWaiter.fulfillment(of: [capture.finished], timeout: 2)
+            XCTAssertEqual(finished, .completed)
+            guard finished == .completed else { return }
+            XCTAssertEqual(c.activeSnapshot?.focusToken, b.focusToken)
+            XCTAssertNil(c.lastErrorMessage, "A's local preparation failure must not appear in B")
+            XCTAssertNil(c.currentBundle)
+            XCTAssertFalse(c.isBusy)
+            XCTAssertEqual(chat.cancelled, 0)
+            now.withLock { $0.addTimeInterval(10) }
+        }
+        chat.didBeginRequest = nil
+        for _ in 0..<3 {
+            await c.handleFocusUpdate(a)
+            await c.pollCaptureIfNeeded()
+            XCTAssertFalse(c.awaitingDebounce, "An exhausted turn must not schedule another local request")
+            now.withLock { $0.addTimeInterval(0.6) }
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, 2)
+            c.leaveForAnotherApp()
+            await c.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, 2, "Departure must not prepare the exhausted turn again")
+            now.withLock { $0.addTimeInterval(10) }
+        }
+        chat.page = .init(messages: [.init("Which film should we watch?", author: .other, id: "two")])
+        await c.handleFocusUpdate(a)
+        await c.pollCaptureIfNeeded()
+        XCTAssertTrue(c.awaitingDebounce, "A genuinely new message may schedule local generation")
+        now.withLock { $0.addTimeInterval(0.6) }
+        await c.pollCaptureIfNeeded()
+        XCTAssertEqual(chat.requests.count, 3)
+        XCTAssertEqual(c.activeGhostText, "choice 3")
+        XCTAssertNil(c.lastErrorMessage)
     }
 
     @MainActor func testRejoiningKeepsOriginalExpiryThroughCompletionAndStorage() async throws {

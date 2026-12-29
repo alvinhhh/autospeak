@@ -166,9 +166,13 @@ final class InterfaceTests: XCTestCase {
         _ = NSApplication.shared
         let farEdge = (NSScreen.screens.map(\.frame.maxX).max() ?? 0) + 3_000
         func render(_ window: NSWindow, _ name: String, appearance: NSAppearance.Name = .aqua) async throws {
+            if window.isVisible { window.orderOut(nil) }
             window.appearance = NSAppearance(named: appearance)
             window.setFrameOrigin(CGPoint(x: farEdge, y: 0))
-            XCTAssertFalse(NSScreen.screens.contains(where: { $0.frame.intersects(window.frame) }))
+            guard !NSScreen.screens.contains(where: { $0.frame.intersects(window.frame) }) else {
+                XCTFail("Could not place \(name) offscreen")
+                throw CocoaError(.featureUnsupported)
+            }
             window.orderFrontRegardless()
             defer { window.orderOut(nil) }
             let view = try XCTUnwrap(window.contentView)
@@ -322,6 +326,47 @@ final class InterfaceTests: XCTestCase {
             inputFrameAX: CGRect(x: 100, y: 400, width: 620, height: 40),
             caretFrameAX: CGRect(x: 150, y: 410, width: 1, height: 17),
             axRole: "AXTextArea", isSecureField: false, isEmpty: true, placeholderValue: "Message #general", processID: 42)
+        // Install a harmless file while the Models screen is open. Only
+        // discovery runs here, never the file or a sign-in command.
+        let toolDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: toolDirectory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: toolDirectory) }
+        let executable = toolDirectory.appendingPathComponent("claude")
+        var missing = AutospeakConfig(debounceSeconds: 0)
+        missing.provider = .claude
+        missing.providerExecutable = executable.path
+        missing.conversation.instantSuggestions = false
+        let unavailable = MockSuggestionBackend { _ in throw CLIError.unavailable(.claude) }
+        let offline = AutospeakCoordinator(config: missing, backend: unavailable, capturer: fixture, inserter: fixture)
+        await offline.handleFocusUpdate(field)
+        await offline.pollCaptureIfNeeded()
+        XCTAssertNotNil(offline.lastErrorMessage)
+        let repairState = SettingsSession(config: missing, page: .models, access: state.access, local: .unsupported, models: [])
+        let repair = SettingsWindow.make(offline, session: repairState, restoreFrame: false)
+        defer { repair.close() }
+        repair.setContentSize(SettingsView.minimum)
+        try await render(repair, "models-missing", appearance: .darkAqua)
+        let retry = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+            timestamp: 1, windowNumber: repair.windowNumber, context: nil, characters: "r",
+            charactersIgnoringModifiers: "r", isARepeat: false, keyCode: 15))
+        try Data().write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        repair.orderFrontRegardless()
+        XCTAssertTrue(repair.performKeyEquivalent(with: retry))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while offline.lastErrorMessage != nil && .now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(offline.lastErrorMessage)
+        XCTAssertNil(repairState.loginTask)
+        XCTAssertFalse(repair.isKeyWindow)
+        XCTAssertEqual(offline.requestCount, 1)
+        repair.orderOut(nil)
+        repair.setContentSize(SettingsView.size)
+        repairState.check = .unavailable
+        try await render(repair, "models-sign-in")
+        XCTAssertEqual(offline.config, missing)
         await c.handleFocusUpdate(field)
         await c.handleKeyEvent(.keyD(modifiers: .option))
         XCTAssertTrue(c.isDetailsOpen)
