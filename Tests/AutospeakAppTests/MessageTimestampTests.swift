@@ -119,7 +119,7 @@ final class MessageTimestampTests: XCTestCase {
     let parser = MessageTimestamps(now: try date(2026, 11, 1, 10, 15, in: utc), calendar: local)
     let yesterday = parser.messageDay(after: "Yesterday 23:50", inheriting: .unspecified)
     let today = parser.messageDay(after: "Today 01:30", inheriting: yesterday)
-    let bubble = try XCTUnwrap(MessageTimestamps.bubble("Alice, hello, 02:05 AM"))
+    let bubble = try XCTUnwrap(parser.bubble("Alice, hello, 02:05 AM"))
     XCTAssertNil(parser.parse("01:30", inheriting: today))
     XCTAssertEqual(parser.parse(bubble.clock, inheriting: today), try date(2026, 11, 1, 10, 5, in: utc))
     let spring = MessageTimestamps(now: try date(2026, 3, 8, 12, in: utc), calendar: local)
@@ -240,12 +240,12 @@ final class MessageTimestampTests: XCTestCase {
   }
 
   func testBubblePreservesBodyCommasAndNormalizesClockWhitespace() throws {
-    let bubble = try XCTUnwrap(MessageTimestamps.bubble("Your iMessage, yes, after lunch, 12:30\u{202f}PM"))
+    let calendar = try calendar()
+    let parser = MessageTimestamps(now: try date(2026, 12, 28, 13, in: calendar), calendar: calendar)
+    let bubble = try XCTUnwrap(parser.bubble("Your iMessage, yes, after lunch, 12:30\u{202f}PM"))
     XCTAssertEqual(bubble.text, "yes, after lunch")
     XCTAssertEqual(bubble.author, .me)
     XCTAssertEqual(bubble.clock, "12:30 PM")
-    let calendar = try calendar()
-    let parser = MessageTimestamps(now: try date(2026, 12, 28, 13, in: calendar), calendar: calendar)
     XCTAssertEqual(parser.parse(bubble.clock), try date(2026, 12, 28, 12, 30, in: calendar))
   }
 }

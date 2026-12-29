@@ -112,25 +112,31 @@ private struct Node: ConversationElement {
 private extension ConversationElement {
   var isContainer: Bool { ["AXGroup", "AXList", "AXScrollArea", "AXTable", "AXRow"].contains(role) }
 
+  var isQuotedContainer: Bool {
+    role == "AXBlockQuote" || subrole == "AXBlockQuote" || role == "AXArticle" ||
+      subrole == "AXArticle" || subrole == "AXDocumentArticle"
+  }
+
   var isDiscordPreview: Bool {
-    subrole == "AXDocumentArticle" || subrole == "AXBlockQuote" || role == "AXBlockQuote" || role == "AXHeading" ||
+    isQuotedContainer || role == "AXHeading" ||
       identifier.hasPrefix("message-reply-") || identifier.hasPrefix("message-username-") ||
       identifier.hasPrefix("message-content-") || identifier.hasPrefix("message-accessories-")
   }
 
-  func text(depth: Int = 5, valueRequested: Bool = false, discord: Bool = false) -> String? {
-    guard depth > 0, !Task.isCancelled else { return discord ? nil : "" }
+  func discordText(depth: Int = 5, remaining: inout Int) -> String? {
+    guard depth > 0, !Task.isCancelled else { return nil }
     switch role {
-    case "AXStaticText": return valueRequested ? extra : string("AXValue")
+    case "AXStaticText": return string("AXValue")
     case "AXImage": return string("AXDescription")
-    case "AXLink", "AXGroup", "AXHeading":
-      if discord && children.count > 32 { return nil }
+    case "AXLink", "AXGroup":
+      guard children.count <= 32, children.count <= remaining else { return nil }
+      remaining -= children.count
       var words: [String] = []
-      for child in children.prefix(32) {
-        let part = Self(child, reading: "AXValue")
+      for child in children {
+        let part = Self(child, reading: nil)
         // A nested preview also makes the enclosing rectangle unsafe for OCR.
-        if discord && part.isDiscordPreview { return nil }
-        guard let value = part.text(depth: depth - 1, valueRequested: true, discord: discord) else { return nil }
+        guard !part.isDiscordPreview,
+              let value = part.discordText(depth: depth - 1, remaining: &remaining) else { return nil }
         if !value.isEmpty { words.append(value) }
       }
       return words.joined(separator: " ")
@@ -152,6 +158,7 @@ struct DiscordPost<Element: ConversationElement> {
   let text: String
   let media: ChatMessage.Media?
   let bodyFrame: CGRect?
+  let checkMetadata: Bool
 
   /// Sender label only, for a row above the page. Its body and attachments are never requested.
   static func label(of node: Element, id: String) -> ConversationReader.DiscordLabel? {
@@ -164,6 +171,7 @@ struct DiscordPost<Element: ConversationElement> {
     identifier = node.identifier
     self.id = id
     label = parts.label
+    checkMetadata = parts.checkMetadata
     let body = parts.readBody()
     text = body.text
     media = body.media
@@ -192,7 +200,7 @@ struct DiscordSource<Element: ConversationElement> {
     // A failed parse still replaces this ID in history. No direct check can
     // bind that row, so discard the whole verification table for this page.
     if let post {
-      if post.media != nil || post.text.isEmpty { direct.insert(messages.count) }
+      if post.media != nil || post.text.isEmpty || post.checkMetadata { direct.insert(messages.count) }
       posts?.append(post)
     } else {
       posts = nil
@@ -265,7 +273,7 @@ private struct TranscriptRevision: @unchecked Sendable {
   let element: AXUIElement
   let children: [AXUIElement]
   let digest: SHA256.Digest
-  let discord: DiscordRevision?
+  let discord: DiscordRevision
 
   private static func content(_ list: AXUIElement) -> String? {
     var range: CFTypeRef?
@@ -280,15 +288,9 @@ private struct TranscriptRevision: @unchecked Sendable {
     return string
   }
 
-  init?(_ list: Node, messages: [ChatMessage], source: DiscordSource<Node>?) {
-    guard let text = Self.content(list.element) else { return nil }
-    if let source {
-      guard source.messages == messages, let revision = DiscordRevision(source, text: text) else { return nil }
-      discord = revision
-    } else {
-      guard ConversationReader.coversMessages(text, messages: messages) else { return nil }
-      discord = nil
-    }
+  init?(_ list: Node, source: DiscordSource<Node>) {
+    guard let text = Self.content(list.element), let revision = DiscordRevision(source, text: text) else { return nil }
+    discord = revision
     element = list.element
     children = list.children
     digest = SHA256.hash(data: Data(text.utf8))
@@ -298,7 +300,7 @@ private struct TranscriptRevision: @unchecked Sendable {
     guard CFEqual(element, list.element), children.count == list.children.count,
           zip(children, list.children).allSatisfy({ CFEqual($0, $1) }),
           let text = Self.content(list.element) else { return false }
-    return SHA256.hash(data: Data(text.utf8)) == digest && (discord?.matches(profile: profile()) ?? true)
+    return SHA256.hash(data: Data(text.utf8)) == digest && discord.matches(profile: profile())
   }
 }
 
@@ -349,15 +351,27 @@ struct ConversationReader: Sendable {
     guard let list = Self.messagesList(in: parent, excluding: entry, same: { CFEqual($0, $1) }) else {
       return ConversationRead(page: nil, pane: pane)
     }
+    let result = Self.messages(in: list, dates: dates, pane: pane, limit: limit, collectRegions: collectRegions)
+    if Task.isCancelled { return unavailable }
+    return ConversationRead(page: result.page, pane: pane, watch: .init(element: list.element),
+                            regions: result.regions)
+  }
+
+  static func messages<Element: ConversationElement>(in list: Element, dates: MessageTimestamps,
+                                                    pane: CGRect, limit: Int, collectRegions: Bool = false)
+    -> (page: ConversationPage?, regions: MessageRegions) {
     var rows: [(MessageTimestamps.Bubble, MessageTimestamps.Day, Bool)] = []
     var regions = MessageRegions()
-    var day = MessageTimestamps.Day.unspecified
+    guard limit > 0 else { return (nil, regions) }
+    // A separator is identified by an empty row description. Looking behind the
+    // limit would also read old message bodies, so leave a truncated day unknown.
+    var day: MessageTimestamps.Day = list.children.count > limit ? .invalid : .unspecified
     for element in list.children.suffix(limit) {
-      if Task.isCancelled { return unavailable }
-      let row = Node(element, reading: "AXDescription")
+      if Task.isCancelled { return (nil, regions) }
+      let row = Element(element, reading: "AXDescription")
       guard row.role == "AXGroup" else { continue }
       let description = row.extra
-      let bubble = Self.messagesBubble(description, dates: dates)
+      let bubble = dates.bubble(description)
       let visible = row.frame.intersects(pane)
       if collectRegions, visible {
         regions.record(row: row.frame, body: row.frame, author: bubble?.author ?? .unknown)
@@ -365,7 +379,7 @@ struct ConversationReader: Sendable {
       if let bubble {
         rows.append((bubble, day, visible))
       } else if description.isEmpty, row.children.count == 1, let first = row.children.first {
-        let caption = Node(first, reading: "AXDescription")
+        let caption = Element(first, reading: "AXDescription")
         if caption.role == "AXStaticText" {
           day = dates.messageDay(after: caption.extra, inheriting: day)
         }
@@ -377,9 +391,8 @@ struct ConversationReader: Sendable {
       if let date { upper = date }
       return ChatMessage(bubble.text, author: bubble.author, sentAt: date, visible: visible)
     }
-    return ConversationRead(page: rows.isEmpty ? nil : ConversationPage(
-      messages: messages.reversed(), reachedReadLimit: list.children.count > limit), pane: pane,
-      watch: .init(element: list.element), regions: regions)
+    return (rows.isEmpty ? nil : ConversationPage(
+      messages: messages.reversed(), reachedReadLimit: list.children.count > limit), regions)
   }
 
   static func messagesList<Element: ConversationElement>(in parent: Element, excluding entry: Element,
@@ -475,9 +488,13 @@ struct ConversationReader: Sendable {
     let label: DiscordLabel
     let content: Element?
     let accessories: Element?
+    let checkMetadata: Bool
 
     func readBody() -> (text: String, media: ChatMessage.Media?, frame: CGRect?) {
-      if let content, let text = content.text(discord: true), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      // Limit the entire subtree, including wide runs of nested formatting.
+      var remaining = 256
+      if let content, let text = content.discordText(remaining: &remaining),
+         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         return (text, nil, content.frame)
       }
       if let accessories, let media = discordMedia(in: accessories) {
@@ -493,6 +510,9 @@ struct ConversationReader: Sendable {
     guard !id.isEmpty, !row.role.isEmpty, row.children.count <= 32 else { return nil }
     var match: DiscordParts<Element>?
     var articleCount = 0
+    // Limit extra metadata reads across all anonymous groups in this row.
+    var wrapperBudget = 12
+    var headingBudget = 48
     for child in row.children {
       let article = Element(child, reading: nil)
       guard article.subrole == "AXDocumentArticle" else { continue }
@@ -502,26 +522,61 @@ struct ConversationReader: Sendable {
       var accessories: Element?
       var username: Element?
       var canInherit = true
+      var checkMetadata = false
+      func readHeading(_ heading: Element) -> Bool {
+        canInherit = false
+        guard heading.children.count <= 32, heading.children.count <= headingBudget else { return false }
+        headingBudget -= heading.children.count
+        for handle in heading.children {
+          let user = Element(handle, reading: nil)
+          guard user.identifier == "message-username-" + id else { continue }
+          guard username == nil, user.role != "AXList", !user.isQuotedContainer else { return false }
+          username = user
+        }
+        return true
+      }
+
       for handle in article.children {
         let part = Element(handle, reading: nil)
         guard !part.role.isEmpty else { return nil }
         if part.identifier == "message-content-" + id {
-          guard content == nil, part.role != "AXHeading", part.subrole != "AXDocumentArticle" else { return nil }
+          guard content == nil, part.role != "AXHeading", !part.isQuotedContainer else { return nil }
           content = part
         } else if part.identifier == "message-accessories-" + id {
-          guard accessories == nil, part.role != "AXHeading", part.subrole != "AXDocumentArticle" else { return nil }
+          guard accessories == nil, part.role != "AXHeading", !part.isQuotedContainer else { return nil }
           accessories = part
-        } else if part.role == "AXHeading", !part.identifier.hasPrefix("message-reply-") {
-          canInherit = false
-          guard part.children.count <= 32 else { return nil }
+        } else if part.role == "AXHeading", !part.isQuotedContainer, !part.identifier.hasPrefix("message-reply-") {
+          guard readHeading(part) else { return nil }
+        } else if part.role == "AXGroup", part.identifier.isEmpty, part.subrole.isEmpty {
+          // Discord can group the reply context and sender heading together.
+          // Only inspect siblings here. Bodies and attachments stay article-scoped.
+          wrapperBudget -= part.children.count
+          guard wrapperBudget >= 0 else { return nil }
+          var heading: Element?
+          var ambiguous = false
           for handle in part.children {
-            let user = Element(handle, reading: nil)
-            guard user.identifier == "message-username-" + id else { continue }
-            guard username == nil else { return nil }
-            username = user
+            let metadata = Element(handle, reading: nil)
+            guard !metadata.role.isEmpty else { return nil }
+            if metadata.identifier == "message-reply-context-" + id {
+              canInherit = false
+              checkMetadata = true
+            } else if metadata.role == "AXHeading", metadata.subrole.isEmpty, metadata.identifier.isEmpty {
+              guard heading == nil else { return nil }
+              heading = metadata
+            } else if metadata.isDiscordPreview || (metadata.isContainer && !metadata.children.isEmpty) {
+              canInherit = false
+              checkMetadata = true
+              ambiguous = true
+            }
           }
-        } else if part.isDiscordPreview {
+          if let heading {
+            wrapperBudget -= heading.children.count
+            guard !ambiguous, wrapperBudget >= 0, readHeading(heading) else { return nil }
+            checkMetadata = true
+          }
+        } else if part.isDiscordPreview || part.role == "AXList" || (part.isContainer && !part.children.isEmpty) {
           canInherit = false
+          checkMetadata = true
         }
       }
       guard content != nil || accessories != nil || username != nil else { continue }
@@ -532,7 +587,7 @@ struct ConversationReader: Sendable {
       } else {
         label = canInherit ? .continuation : .sender("")
       }
-      match = DiscordParts(label: label, content: content, accessories: accessories)
+      match = DiscordParts(label: label, content: content, accessories: accessories, checkMetadata: checkMetadata)
     }
     // Two articles with no bound sender cannot prove a grouped continuation.
     if articleCount > 1, match?.label == .continuation { return nil }
@@ -551,20 +606,6 @@ struct ConversationReader: Sendable {
     }
     guard let name = button?.string("AXTitle"), validDiscordName(name) else { return nil }
     return name
-  }
-
-  /// A sent attachment can expose a clock and sender but no body. Keep that
-  /// direction so an earlier incoming message does not remain unanswered.
-  static func messagesBubble(_ description: String, dates: MessageTimestamps) -> MessageTimestamps.Bubble? {
-    if let bubble = MessageTimestamps.bubble(description) { return bubble }
-    guard let first = description.range(of: ", "),
-          let last = description.range(of: ", ", options: .backwards),
-          first == last || first.upperBound == last.lowerBound else { return nil }
-    var labelled = description
-    labelled.insert(contentsOf: first == last ? "[Attachment], " : "[Attachment]", at: first.upperBound)
-    guard let bubble = MessageTimestamps.bubble(labelled), bubble.author == .me,
-          dates.parse(bubble.clock) != nil else { return nil }
-    return .init(text: "", author: .me, clock: bubble.clock)
   }
 
   /// A row above the page, reduced to sender metadata.
@@ -644,13 +685,13 @@ struct ConversationReader: Sendable {
     var stack = [(accessories, 0)]
     for _ in 0..<24 {
       guard !Task.isCancelled, let (node, depth) = stack.popLast() else { break }
-      let description = depth == 0 && node.role == "AXButton" ? node.string("AXDescription") : node.extra
+      let description = node.role == "AXButton" ? node.string("AXDescription") : ""
       if let kind = Self.mediaType(role: node.role, description: description, width: node.frame.width) {
         return (kind, node.frame)
       }
       guard node.role == "AXGroup", depth < 6 else { continue }
       for child in node.children.prefix(6).reversed() {
-        let part = Element(child, reading: "AXDescription")
+        let part = Element(child, reading: nil)
         if !part.isDiscordPreview { stack.append((part, depth + 1)) }
       }
     }
@@ -719,10 +760,6 @@ struct ConversationReader: Sendable {
 
   // Chromium joins nested text nodes without consistently inserting a space.
   // For coverage only, ignore whitespace. The comparison digest uses the original UTF-8.
-  static func coversMessages(_ text: String, messages: [ChatMessage]) -> Bool {
-    markerGaps(text, messages: messages, media: [])?.isEmpty == true
-  }
-
   static func markerGaps(_ text: String, messages: [ChatMessage], media: IndexSet) -> IndexSet? {
     guard !messages.isEmpty, (media.last ?? -1) < messages.count, media.count <= 8 else { return nil }
     let content = text.filter { !$0.isWhitespace }
@@ -743,16 +780,17 @@ struct ConversationReader: Sendable {
     return gaps.count < messages.count ? gaps : nil
   }
 
-  private func webPage(_ rows: [ChatMessage], list: Node, source: DiscordSource<Node>? = nil) -> ConversationPage {
+  private func discordPage(_ source: DiscordSource<Node>, list: Node) -> ConversationPage {
+    let rows = source.messages
     let capped = list.children.count > limit
     guard !capped, rows.count >= 12, anchor.settings.window > 0,
           rows.allSatisfy({ $0.sentAt != nil }),
-          let revision = TranscriptRevision(list, messages: rows, source: source) else {
+          let revision = TranscriptRevision(list, source: source) else {
       return ConversationPage(messages: rows, reachedReadLimit: capped)
     }
     return ConversationPage(messages: rows) { [self, revision] in
       guard !Task.isCancelled, CGPreflightScreenCaptureAccess(),
-            let current = transcriptPane(discord: anchor.app == .discord) else { return false }
+            let current = transcriptPane(discord: true) else { return false }
       return revision.matches(current, profile: discordProfile)
     }
   }
@@ -848,41 +886,95 @@ struct ConversationReader: Sendable {
     if scan == .unmatched && list.children.suffix(12).contains(where: { Node($0).identifier.hasPrefix("chat-messages-") }) {
       return ConversationRead(page: .init(messages: []), pane: nil)
     }
-    return ConversationRead(page: scan == .matched ? webPage(source.messages, list: list, source: source) : nil,
+    return ConversationRead(page: scan == .matched ? discordPage(source, list: list) : nil,
                             pane: list.frame, watch: .init(element: list.element), regions: regions)
+  }
+
+  /// An article's title can include the entire quoted message. Only use
+  /// that title or its bounding box when every branch belongs to the body.
+  static func instagramBody<Element: ConversationElement>(_ article: Element) -> (text: String, frame: CGRect?) {
+    var leaves: [Element] = []
+    var hasPreview = false
+    var remaining = 96
+
+    func appendChildren(of parent: Element, depth: Int) -> Bool {
+      guard depth > 0, parent.children.count <= 32 else { return false }
+      for child in parent.children {
+        guard remaining > 0, !Task.isCancelled else { return false }
+        remaining -= 1
+        let node = Element(child, reading: nil)
+        switch node.subrole {
+        case "AXBlockQuote", "AXArticle", "AXDocumentArticle", "AXApplicationGroup", "AXHeading":
+          hasPreview = true
+          continue
+        default: break
+        }
+        switch node.role {
+        case "AXStaticText", "AXImage":
+          guard node.children.isEmpty else { hasPreview = true; continue }
+          leaves.append(node)
+        case "AXGroup", "AXLink":
+          guard appendChildren(of: node, depth: depth - 1) else { return false }
+        default:
+          hasPreview = true
+        }
+      }
+      return true
+    }
+
+    guard appendChildren(of: article, depth: 5) else { return ("", nil) }
+    let title = hasPreview ? "" : article.string("AXTitle")
+    if !title.isEmpty { return (title, article.frame) }
+    var words: [String] = []
+    for node in leaves {
+      guard !Task.isCancelled else { return ("", nil) }
+      let value = node.string(node.role == "AXStaticText" ? "AXValue" : "AXDescription")
+      if !value.isEmpty { words.append(value) }
+    }
+    let text = words.joined(separator: " ")
+    return (text, !hasPreview && !text.isEmpty ? article.frame : nil)
   }
 
   private func instagram() -> ConversationRead {
     guard let list = transcriptPane(discord: false) else { return unavailable }
+    guard let read = Self.instagram(in: list, dates: dates, limit: limit, collectRegions: collectRegions) else {
+      return unavailable
+    }
+    return ConversationRead(page: read.page, pane: list.frame, watch: .init(element: list.element), regions: read.regions)
+  }
+
+  // Instagram identifies senders by position. A reused row can have the same
+  // text and element handles but change sides, so re-read the article on Tab.
+  static func instagram<Element: ConversationElement>(
+    in list: Element, dates: MessageTimestamps, limit: Int, collectRegions: Bool
+  ) -> (page: ConversationPage, regions: MessageRegions)? {
     var rows: [ChatMessage] = []
     var regions = MessageRegions()
     var groupTime: Date?
     for element in list.children.suffix(limit) {
-      if Task.isCancelled { return unavailable }
-      let row = Node(element)
+      if Task.isCancelled { return nil }
+      let row = Element(element, reading: nil)
       if row.role == "AXStaticText", abs(row.frame.midX - list.frame.midX) < 50 {
         groupTime = dates.parse(row.string("AXValue"))
         continue
       }
       guard row.subrole == "AXApplicationGroup", row.frame.width > list.frame.width * 0.5 else { continue }
-      guard let article = Self.messageArticle(row.children.lazy.map(Node.init), subrole: { $0.subrole }) else {
+      guard let article = Self.messageArticle(row.children.lazy.map { Element($0, reading: nil) }, subrole: { $0.subrole }) else {
         if collectRegions { regions.record(row: row.frame, body: nil, author: .unknown) }
         continue
       }
       let visible = article.frame.height > 1 && article.frame.intersects(list.frame)
-      let title = article.string("AXTitle")
-      let value = title.isEmpty ? article.text() ?? "" : title
+      let body = Self.instagramBody(article)
       let author = Self.directAuthor(article: article.frame, list: list.frame)
       if collectRegions, visible {
-        regions.record(row: row.frame, body: value.isEmpty ? nil : article.frame, author: author)
+        regions.record(row: row.frame, body: body.frame, author: author)
       }
       // Sent media sometimes has no accessible caption. Retain its direction
       // so the previous incoming post stays answered.
-      guard !value.isEmpty || author == .me else { continue }
-      rows.append(ChatMessage(value, author: author, sentAt: groupTime, visible: visible))
+      guard !body.text.isEmpty || author == .me else { continue }
+      rows.append(ChatMessage(body.text, author: author, sentAt: groupTime, visible: visible))
     }
-    return ConversationRead(page: rows.isEmpty ? nil : webPage(rows, list: list),
-                            pane: list.frame, watch: .init(element: list.element), regions: regions)
+    return (ConversationPage(messages: rows, reachedReadLimit: list.children.count > limit), regions)
   }
 
   static func directAuthor(article: CGRect, list: CGRect) -> ChatMessage.Author {

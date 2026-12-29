@@ -152,6 +152,92 @@ final class ConversationReaderTests: XCTestCase {
     XCTAssertEqual(DiscordPost.label(of: hidden, id: "30"), .sender("Robin"))
   }
 
+  func testDiscordWrappedReplyStartsANewGroupBeforeAnIncomingImage() throws {
+    let reply = Part(id: "message-reply-context-12", children: [
+      .heading("12", "<unreadable>"), .content("11", "<unreadable>")
+    ])
+    let header = Part(children: [reply, .heading("12", "Robin")])
+    let attachment = Part(id: "message-accessories-14", children: [
+      Part("AXImage", frame: CGRect(x: 0, y: 0, width: 120, height: 70))
+    ])
+    let articles: [Part] = [
+      .article([.heading("11", "June"), .content("11", "Which trail?")]),
+      .article([header, .content("12", "north trail")]),
+      .article([.content("13", "meet at the gate")]),
+      .article([.heading("14", "Cedar"), attachment])
+    ]
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    var group = ConversationReader.DiscordGroup(profile: "Robin", settings: .init())
+    var source = DiscordSource<Part>(profile: nil)
+    for (index, article) in articles.enumerated() {
+      let id = String(11 + index)
+      let row = Part(children: [article])
+      let post = try XCTUnwrap(DiscordPost(row, id: id))
+      _ = source.append(post, id: id, index: index, sentAt: now, visible: true, group: &group)
+    }
+    XCTAssertEqual(source.messages.map(\.author), [.participant("June"), .me, .me, .participant("Cedar")])
+    XCTAssertEqual(source.messages.map(\.text), ["Which trail?", "north trail", "meet at the gate",
+                                                ChatMessage.Media.image.label])
+    XCTAssertEqual(source.directPosts(in: "Which trail? north trail meet at the gate")?.map(\.id), ["12", "14"])
+    let hidden = Part(children: [.article([header, .content("12", "<unreadable>")])])
+    XCTAssertEqual(DiscordPost.label(of: hidden, id: "12"), .sender("Robin"))
+  }
+
+  func testDiscordWrappedHeadingDoesNotReadThroughOtherContainers() {
+    let trap = Part.heading("12", "<unreadable>")
+    let body = Part.content("12", "north trail")
+    for container in [
+      Part(subrole: "AXBlockQuote", children: [trap]), Part.article([trap]),
+      Part("AXList", children: [trap]), Part(id: "message-accessories-11", children: [trap]),
+      Part(id: "message-content-11", children: [trap]), Part(children: [trap])
+    ] {
+      let row = Part(children: [.article([Part(children: [container]), body])])
+      XCTAssertEqual(DiscordPost.label(of: row, id: "12"), .sender(""))
+    }
+    let decoration = Part(children: [Part("AXStaticText", attributes: ["AXValue": "<unreadable>"])])
+    let grouped = Part(children: [.article([decoration, body])])
+    XCTAssertEqual(DiscordPost.label(of: grouped, id: "12"), .continuation)
+    let heading = Part(children: [.heading("12", "Robin")])
+    let labelled = Part(children: [.article([heading, body])])
+    XCTAssertEqual(DiscordPost.label(of: labelled, id: "12"), .sender("Robin"))
+  }
+
+  func testDiscordUnrecognizedHeaderDoesNotContinueAPreviousSender() throws {
+    let trap = Part.heading("12", "<unreadable>")
+    for header in [Part(subrole: "AXApplicationGroup", children: [trap]), Part(id: "header", children: [trap])] {
+      let row = Part(children: [.article([header, .content("12", "north trail")])])
+      let post = try XCTUnwrap(DiscordPost(row, id: "12"))
+      XCTAssertEqual(post.label, .sender(""))
+      XCTAssertTrue(post.checkMetadata)
+    }
+  }
+
+  func testDiscordQuoteCannotMasqueradeAsTheBodyOrAttachment() throws {
+    let hidden = Part("AXStaticText", attributes: ["AXValue": "<unreadable>", "AXDescription": "<unreadable>"])
+    for id in ["message-content-12", "message-accessories-12"] {
+      for subrole in ["AXBlockQuote", "AXArticle", "AXDocumentArticle"] {
+        let quote = Part(id: id, subrole: subrole, children: [hidden])
+        let row = Part(children: [.article([.heading("12", "June"), quote])])
+        XCTAssertNil(DiscordPost(row, id: "12"))
+        let nested = Part(id: id, children: [Part(subrole: subrole, children: [hidden])])
+        let post = try XCTUnwrap(DiscordPost(Part(children: [.article([nested])]), id: "12"))
+        XCTAssertTrue(post.text.isEmpty)
+        XCTAssertNil(post.media)
+        XCTAssertNil(post.bodyFrame)
+      }
+    }
+  }
+
+  func testDiscordLargeFormattedBodyDoesNotReadOrDisplayAPartialMessage() throws {
+    let leaf = Part("AXStaticText", attributes: ["AXValue": "hello"])
+    let run = Part(children: Array(repeating: leaf, count: 32))
+    let tail = Part("AXStaticText", attributes: ["AXValue": "<unreadable>"])
+    let content = Part(id: "message-content-12", children: Array(repeating: run, count: 8) + [tail])
+    let post = try XCTUnwrap(DiscordPost(Part(children: [.article([content])]), id: "12"))
+    XCTAssertTrue(post.text.isEmpty)
+    XCTAssertNil(post.bodyFrame)
+  }
+
   func testDiscordQuotedGroupReplyAndContinuationStayLocalBeforeIncomingImage() throws {
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let image = CGRect(x: 44, y: 320, width: 96, height: 70)
@@ -216,6 +302,14 @@ final class ConversationReaderTests: XCTestCase {
       [.article([duplicate, body])], [.article([.heading("23", "June"), .heading("23", "Robin"), body])],
       [.article([body, body])], [.article([.content("22", "quoted")])],
       [.article([Part(id: "message-reply-context-23"), body])],
+      [.article([Part(children: [Part(id: "message-reply-context-23")]), body])],
+      [.article([Part(children: [.heading("22", "June")]), body])],
+      [.article([Part(children: [missing]), body])],
+      [.article([.heading("23", "June"), Part(children: [.heading("23", "Robin")]), body])],
+      [.article([Part(children: [.heading("23", "<unreadable>"), .content("22", "quoted")]), body])],
+      [.article([Part(children: [Part(id: "message-reply-context-22"), .heading("23", "<unreadable>")]), body])],
+      [.article([Part("AXList", children: [.heading("23", "<unreadable>")]), body])],
+      [.article([Part(children: Array(repeating: Part("AXStaticText"), count: 16)), body])],
       [.article([body]), .article([body])], [.article(Array(repeating: body, count: 16))]
     ]
     for articles in unreadable {
@@ -415,15 +509,19 @@ final class ConversationReaderTests: XCTestCase {
     }
   }
 
+  private func coversMessages(_ text: String, messages: [ChatMessage]) -> Bool {
+    ConversationReader.markerGaps(text, messages: messages, media: [])?.isEmpty == true
+  }
+
   func testFastVerificationRequiresEveryMessageInOrderIncludingRepeats() {
     let rows = [ChatMessage("can we meet?"), ChatMessage("yes"), ChatMessage("yes"), ChatMessage("📚 tomorrow")]
-    XCTAssertTrue(ConversationReader.coversMessages("A 8:41 can we meet?B yes A yes B 📚tomorrow", messages: rows))
+    XCTAssertTrue(coversMessages("A 8:41 can we meet?B yes A yes B 📚tomorrow", messages: rows))
     for other in ["", "can we meet? yes 📚tomorrow", "can we meet? yes yes 📚today",
                   "can we meet? yes 📚tomorrow yes", "can we Meet? yes yes 📚tomorrow"] {
-      XCTAssertFalse(ConversationReader.coversMessages(other, messages: rows))
+      XCTAssertFalse(coversMessages(other, messages: rows))
     }
-    XCTAssertFalse(ConversationReader.coversMessages("metadata", messages: []))
-    XCTAssertFalse(ConversationReader.coversMessages("metadata", messages: [ChatMessage("  ")]))
+    XCTAssertFalse(coversMessages("metadata", messages: []))
+    XCTAssertFalse(coversMessages("metadata", messages: [ChatMessage("  ")]))
   }
 
   func testOnlyUnambiguousMissingPostsCanUseDirectVerification() {
@@ -433,7 +531,7 @@ final class ConversationReaderTests: XCTestCase {
     XCTAssertEqual(ConversationReader.markerGaps("first [Shared a GIF] final", messages: rows, media: media),
                    IndexSet([1, 2]))
     XCTAssertEqual(ConversationReader.markerGaps("first formatted 🎶 final", messages: rows, media: media), media)
-    XCTAssertTrue(ConversationReader.coversMessages("first [Shared a GIF] formatted 🎶 final", messages: rows))
+    XCTAssertTrue(coversMessages("first [Shared a GIF] formatted 🎶 final", messages: rows))
     XCTAssertNil(ConversationReader.markerGaps("final first", messages: rows, media: media))
     XCTAssertNil(ConversationReader.markerGaps("ok", messages: [.init("ok"), .init("ok")], media: []))
     XCTAssertNil(ConversationReader.markerGaps("first", messages: rows, media: IndexSet(integer: 4)))
@@ -456,30 +554,31 @@ final class ConversationReaderTests: XCTestCase {
   }
 
   func testMessageDescriptionLeavesCommasInBodyAndFindsSender() throws {
-    let outgoing = try XCTUnwrap(MessageTimestamps.bubble("Your iMessage, yeah, let's go, 18:13"))
+    let dates = MessageTimestamps(now: Date(timeIntervalSince1970: 1_800_000_000))
+    let outgoing = try XCTUnwrap(dates.bubble("Your iMessage, yeah, let's go, 18:13"))
     XCTAssertEqual(outgoing.author, .me)
     XCTAssertEqual(outgoing.text, "yeah, let's go")
     XCTAssertEqual(outgoing.clock, "18:13")
-    let incoming = try XCTUnwrap(MessageTimestamps.bubble("Friend, are you around?, 3:10 PM"))
+    let incoming = try XCTUnwrap(dates.bubble("Friend, are you around?, 3:10 PM"))
     XCTAssertEqual(incoming.author, .participant("friend"))
     XCTAssertEqual(incoming.text, "are you around?")
-    XCTAssertNil(MessageTimestamps.bubble("Typing…"))
-    XCTAssertNil(MessageTimestamps.bubble("Delivered, today"))
-    XCTAssertNil(MessageTimestamps.bubble("Name, message, more text"))
+    XCTAssertNil(dates.bubble("Typing…"))
+    XCTAssertNil(dates.bubble("Delivered, today"))
+    XCTAssertNil(dates.bubble("Name, message, more text"))
   }
 
   func testMessagesRetainsSentAttachmentDirectionOnlyWithAValidClock() throws {
     let dates = MessageTimestamps(now: Date(timeIntervalSince1970: 1_800_000_000))
     for row in ["Your iMessage, 18:13", "You, , 6:13 PM", "Your RCS, 18:13"] {
-      let sent = try XCTUnwrap(ConversationReader.messagesBubble(row, dates: dates))
+      let sent = try XCTUnwrap(dates.bubble(row))
       XCTAssertEqual(sent.author, .me)
       XCTAssertEqual(sent.text, "")
       XCTAssertNotNil(dates.parse(sent.clock))
     }
     for row in ["June, 18:13", "You, 99:99", "You, see you at 18:13", "Delivered, today"] {
-      XCTAssertNil(ConversationReader.messagesBubble(row, dates: dates))
+      XCTAssertNil(dates.bubble(row))
     }
-    let received = try XCTUnwrap(ConversationReader.messagesBubble("June, yes, come by, 18:14", dates: dates))
+    let received = try XCTUnwrap(dates.bubble("June, yes, come by, 18:14"))
     XCTAssertEqual(received.author, .participant("june"))
     XCTAssertEqual(received.text, "yes, come by")
   }

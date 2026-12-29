@@ -525,12 +525,17 @@ struct ConversationHistory {
         }
         // Inspect the host's ordering before filtering out our own messages,
         // limiting the style budget, or discarding rows without usable text.
-        let lastPost = pageRows.last { row in
-            // A visible sent bubble is enough to suppress suggestions even
-            // when its undated text isn't eligible for the selected history.
-            if row.author == .me, row.visible, row.sentAt == nil { return true }
+        var laterSentBubble: ChatMessage?
+        let lastEligible = pageRows.last { row in
+            // An undated sent bubble still answers an earlier eligible post in
+            // list order. This never admits its text or assigns it a timestamp.
+            if row.author == .me, row.sentAt == nil {
+                if row.visible { return true }
+                if !onlyVisible, laterSentBubble == nil { laterSentBubble = row }
+            }
             return (row.author == .me || row.author.isIncoming) && withinWindow(row)
         }
+        let lastPost = lastEligible.map { laterSentBubble ?? $0 }
         latestIsOutgoing = lastPost?.author == .me
         // A label may fall just outside the time window while its code is inside.
         // Find cross-row matches before filtering the page or adding speaker prefixes.
@@ -772,7 +777,7 @@ struct ConversationHistory {
         if onlyVisible || !pageRows.contains(where: { ($0.sentAt ?? now) > now.addingTimeInterval(60) }) {
             let oldest = eligible.lazy.map { $0.sentAt ?? $0.firstSeen }.min() ?? now
             // Direction can depend on a sent row even when style is disabled.
-            let firstExpiry = min(oldest, lastPost?.sentAt ?? oldest)
+            let firstExpiry = min(oldest, lastEligible?.sentAt ?? oldest)
             let until = onlyVisible ? Date.distantFuture : firstExpiry.addingTimeInterval(settings.window)
             let interval = now...max(now, until)
             pageCache = (digest, settings, interval, text, summary)
