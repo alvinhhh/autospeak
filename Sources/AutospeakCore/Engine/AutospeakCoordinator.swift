@@ -165,9 +165,27 @@ import Foundation
     private var history = ConversationHistory()
     private var verifyCurrentPage: (@Sendable () async -> Bool)?
     private var dismissedFingerprint: String?
-    // Some editors clear the draft before exposing the sent row. Once we
-    // observe the clear, keep that exact incoming turn quiet even on a slow sync.
-    private var pendingSend: (incoming: String?, confirmBy: Date?)?
+    // A Return is tentative until the draft clears or the sent row appears.
+    private var pendingSend: (incoming: String?, confirmBy: Date)?
+    // Confirmed answers stay quiet while the same editor remains active,
+    // even after the optional cross-app cache has expired.
+    private var activeAnswers: [String] = []
+    // A virtualized list can replace the last incoming row with just the
+    // sent bubble. Only the immediately preceding read can bridge this gap.
+    private struct IncomingTail {
+        let focus: UUID
+        let incoming: String
+        let sentAt: Date?
+        let seenIDs: Set<Int>
+        let expires: Date
+
+        func precedes(_ sent: ChatMessage) -> Bool {
+            if let sentAt, let date = sent.sentAt, date < sentAt { return false }
+            if let id = sent.id, seenIDs.contains(id.hashValue) { return false }
+            return true
+        }
+    }
+    private var incomingTail: IncomingTail?
     private var isInserting = false
     private var consecutiveFailures = 0
     private var retryBackendAt = Date.distantPast
@@ -314,6 +332,7 @@ import Foundation
     /// deactivation and the first focus notification from the next app.
     public func discardPreparedReplies() {
         interruptedReply = nil
+        incomingTail = nil
         prepared.clear()
     }
 
@@ -376,6 +395,8 @@ import Foundation
         draftAppearance = nil
         dismissedFingerprint = nil
         pendingSend = nil
+        activeAnswers.removeAll()
+        incomingTail = nil
         detector.reset()
         dismiss()
         memoryClearEpoch &+= 1
@@ -474,9 +495,11 @@ import Foundation
         let newConversation = changed && (old?.focusToken != snapshot.focusToken || old.map(key) != key(snapshot))
         if newConversation {
             if preparationEnabled, let old, key(old) != key(snapshot) { prepareOnDeparture() }
+            activeAnswers.removeAll()
             history = ConversationHistory()
             unavailablePreviewHash = nil
             pendingSend = nil
+            incomingTail = nil
             if personalMessageCount != 0 { personalMessageCount = 0 }
             if contextSummary != nil { contextSummary = nil }
             typingCandidates = nil
@@ -488,11 +511,11 @@ import Foundation
         if changed { verifyCurrentPage = nil }
         activeSnapshot = snapshot
         if activeApp != app { activeApp = app }
-        if let send = pendingSend, let deadline = send.confirmBy, snapshot.isEmpty {
-            if clock() >= deadline { pendingSend = nil }
+        if let send = pendingSend, snapshot.isEmpty {
+            if clock() >= send.confirmBy { pendingSend = nil }
             else if let incoming = send.incoming {
-                pendingSend?.confirmBy = nil
-                if preparationEnabled { prepared.markAnswered(chat: conversationID(for: snapshot), incoming: incoming) }
+                pendingSend = nil
+                confirmAnswer(incoming, chat: conversationID(for: snapshot))
             }
         }
         let edited = old?.isEmpty != snapshot.isEmpty || old?.draft != snapshot.draft
@@ -542,7 +565,7 @@ import Foundation
               !transcript.contains("[REDACTED]") else { return nil }
         if readingForDraft {
             guard config.conversation.continueWhileTyping, snapshot.draft != nil,
-                  let incoming = history.incomingID, !prepared.isAnswered(chat: conversationID(for: snapshot), incoming: incoming),
+                  let incoming = history.incomingID, !answered(incoming, in: snapshot),
                   pendingSend == nil else { return nil }
         } else {
             guard snapshot.isEmpty, snapshot.draft == nil, !waitingForIncoming(snapshot) else { return nil }
@@ -711,10 +734,53 @@ import Foundation
     private func waitingForIncoming(_ snapshot: FocusedComposerSnapshot) -> Bool {
         guard snapshot.isEmpty, snapshot.draft == nil else { return false }
         if history.latestIsOutgoing { return true }
-        if preparationEnabled, let incoming = history.incomingID,
-           prepared.isAnswered(chat: conversationID(for: snapshot), incoming: incoming) { return true }
-        guard let pendingSend, pendingSend.confirmBy.map({ $0 > clock() }) ?? true else { return false }
+        if let incoming = history.incomingID, answered(incoming, in: snapshot) { return true }
+        guard let pendingSend, pendingSend.confirmBy > clock() else { return false }
         return pendingSend.incoming == nil || pendingSend.incoming == history.incomingID
+    }
+
+    private func answered(_ incoming: String, in snapshot: FocusedComposerSnapshot) -> Bool {
+        activeAnswers.contains(incoming) ||
+            (preparationEnabled && prepared.isAnswered(chat: conversationID(for: snapshot), incoming: incoming))
+    }
+
+    private func confirmAnswer(_ incoming: String, chat: String) {
+        if !activeAnswers.contains(incoming) {
+            if activeAnswers.count == PreparedReplies.capacity { activeAnswers.removeFirst() }
+            activeAnswers.append(incoming)
+        }
+        if preparationEnabled { prepared.markAnswered(chat: chat, incoming: incoming) }
+    }
+
+    private func observeAnswer(on page: ConversationPage?, chat: String, focus: UUID, now: Date) {
+        let previous = incomingTail
+        incomingTail = nil
+        if let send = pendingSend, send.confirmBy <= now ||
+            (send.incoming != nil && history.incomingID != nil && history.incomingID != send.incoming) {
+            pendingSend = nil
+        }
+        guard let page else { return }
+        let rows = page.messages.suffix(ConversationHistory.rowLimit)
+        if history.latestIsOutgoing {
+            let answered: String
+            if let incoming = history.incomingID {
+                answered = incoming
+            } else {
+                guard let previous, previous.focus == focus, previous.expires > now,
+                      !rows.contains(where: { $0.author.isIncoming }),
+                      let sent = rows.last(where: { $0.author == .me }), previous.precedes(sent) else { return }
+                answered = previous.incoming
+            }
+            confirmAnswer(answered, chat: chat)
+            pendingSend = nil
+        } else if let incoming = history.incomingID,
+                  let last = rows.last(where: { $0.author == .me || $0.author.isIncoming }), last.author.isIncoming {
+            // Ignore trailing status rows. Scrolling can also bring back
+            // any older sent bubble, not just the one preceding this turn.
+            incomingTail = IncomingTail(focus: focus, incoming: incoming, sentAt: last.sentAt,
+                                        seenIDs: Set(rows.lazy.compactMap { $0.id?.hashValue }),
+                                        expires: now.addingTimeInterval(PreparedReplies.lifetime))
+        }
     }
 
     /// Apply the same time, size and redaction policy on first read, after generation and on Tab.
@@ -722,17 +788,10 @@ import Foundation
     private func ingest(_ capture: CapturedWindowContext, for snapshot: FocusedComposerSnapshot) -> String {
         let chat = conversationID(for: snapshot)
         let checked = preparationEnabled && contextSummary == nil ? prepared.checkedPage(for: chat) : nil
-        let result = history.read(capture, identity: chat, now: clock(), settings: config.conversation,
+        let now = clock()
+        let result = history.read(capture, identity: chat, now: now, settings: config.conversation,
                                   previouslyChecked: checked)
-        if history.latestIsOutgoing, let answered = history.incomingID {
-            // A virtualized list can briefly drop the sent bubble on its
-            // next read. The same incoming post is still answered.
-            pendingSend = (answered, nil)
-            if preparationEnabled { prepared.markAnswered(chat: chat, incoming: answered) }
-        } else if let send = pendingSend, (send.confirmBy.map { $0 <= clock() } ?? false) ||
-                    (send.incoming != nil && history.incomingID != nil && history.incomingID != send.incoming) {
-            pendingSend = nil
-        }
+        observeAnswer(on: capture.page, chat: chat, focus: snapshot.focusToken, now: now)
         if result.summary != contextSummary { contextSummary = result.summary }
         if personalMessageCount != history.voice.sampleCount { personalMessageCount = history.voice.sampleCount }
         transcript = result.text
@@ -1620,7 +1679,9 @@ import Foundation
         if event == .returnOrEnter, let field = activeSnapshot, field.hasKeyboardFocus, !field.isEmpty || sendOrigin != nil {
             let confirmed = field.isEmpty && history.incomingID != nil
             let confirmBy = confirmed ? nil : clock().addingTimeInterval(3)
-            if preparationEnabled {
+            if confirmed, let incoming = history.incomingID {
+                confirmAnswer(incoming, chat: conversationID(for: field))
+            } else if preparationEnabled {
                 let chat = conversationID(for: field)
                 if let incoming = history.incomingID {
                     // An immediate app switch can precede the sent bubble.
@@ -1630,7 +1691,7 @@ import Foundation
                     prepared.observe(chat: chat, revision: nil)
                 }
             }
-            pendingSend = (history.incomingID, confirmBy)
+            pendingSend = confirmBy.map { (history.incomingID, $0) }
             typingCandidates = nil
         }
         var verifiedTab = false
