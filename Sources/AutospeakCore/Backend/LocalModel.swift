@@ -44,7 +44,10 @@ public enum LocalModel {
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
-        config.timeoutIntervalForResource = 900
+        // Allow a slow but active connection to finish the 731 MB transfer.
+        // A stalled connection still times out after a minute without data.
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 4 * 60 * 60
         try await download(from: source, to: modelURL, bytes: size, digest: digest, config: config, report: report)
     }
 
@@ -238,25 +241,43 @@ private final class ModelTransfer: NSObject, URLSessionDataDelegate, @unchecked 
     let file: FileHandle
     let completion: CheckedContinuation<Void, Error>
     let report: @Sendable (LocalModel.DownloadProgress) -> Void
-    private var written = 0
+    private let start: Int
+    private var written: Int
     private var failure: Error?
 
-    init(bytes: Int, file: FileHandle, completion: CheckedContinuation<Void, Error>,
+    init(bytes: Int, file: FileHandle, start: Int, completion: CheckedContinuation<Void, Error>,
          report: @escaping @Sendable (LocalModel.DownloadProgress) -> Void) {
         self.bytes = bytes
         self.file = file
+        self.start = start
+        self.written = start
         self.completion = completion
         self.report = report
     }
 
     static func fetch(_ source: URL, config: URLSessionConfiguration, to file: FileHandle, bytes: Int,
                       report: @escaping @Sendable (LocalModel.DownloadProgress) -> Void) async throws {
+        do {
+            try await transfer(source, config: config, to: file, bytes: bytes, start: 0, report: report)
+        } catch let error as URLError where error.code == .networkConnectionLost || error.code == .timedOut {
+            // The previous delegate has finished. Continue once using the same
+            // open file and directory lock. Never reopen an old partial file.
+            try Task.checkCancellation()
+            let offset = try file.offset()
+            guard offset > 0, offset < UInt64(bytes) else { throw error }
+            try await transfer(source, config: config, to: file, bytes: bytes, start: Int(offset), report: report)
+        }
+    }
+
+    private static func transfer(_ source: URL, config: URLSessionConfiguration, to file: FileHandle,
+                                 bytes: Int, start: Int,
+                                 report: @escaping @Sendable (LocalModel.DownloadProgress) -> Void) async throws {
         let running = OSAllocatedUnfairLock<URLSessionDataTask?>(initialState: nil)
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { completion in
-                let delegate = ModelTransfer(bytes: bytes, file: file, completion: completion, report: report)
+                let delegate = ModelTransfer(bytes: bytes, file: file, start: start, completion: completion, report: report)
                 let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-                let task = session.dataTask(with: source)
+                let task = session.dataTask(with: delegate.requestForDownload(URLRequest(url: source)))
                 running.withLock { $0 = task }
                 if Task.isCancelled { task.cancel() } else { task.resume() }
                 session.finishTasksAndInvalidate()
@@ -266,21 +287,53 @@ private final class ModelTransfer: NSObject, URLSessionDataDelegate, @unchecked 
         }
     }
 
+    private func requestForDownload(_ request: URLRequest) -> URLRequest {
+        var request = request
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if start > 0 { request.setValue("bytes=\(start)-", forHTTPHeaderField: "Range") }
+        return request
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(request.url?.scheme == "https" ? request : nil)
+        guard request.url?.scheme == "https" else {
+            failure = URLError(.badServerResponse)
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        completionHandler(requestForDownload(request))
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              http.url?.scheme == "https", http.expectedContentLength <= bytes else {
-            failure = URLError(.badServerResponse)
+        do {
+            guard let http = response as? HTTPURLResponse, http.url?.scheme == "https" else {
+                throw URLError(.badServerResponse)
+            }
+            if http.statusCode == 206, start > 0 {
+                let range = http.value(forHTTPHeaderField: "Content-Range")?.lowercased()
+                guard range == "bytes \(start)-\(bytes - 1)/\(bytes)",
+                      http.expectedContentLength < 0 || http.expectedContentLength == bytes - start else {
+                    throw URLError(.badServerResponse)
+                }
+            } else {
+                guard http.statusCode == 200, http.expectedContentLength <= bytes else {
+                    throw URLError(.badServerResponse)
+                }
+                if start > 0 {
+                    // A server may ignore Range and return the entire file.
+                    try file.truncate(atOffset: 0)
+                    try file.seek(toOffset: 0)
+                    written = 0
+                }
+            }
+            completionHandler(.allow)
+        } catch {
+            failure = error
             completionHandler(.cancel)
-            return
         }
-        completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -288,7 +341,7 @@ private final class ModelTransfer: NSObject, URLSessionDataDelegate, @unchecked 
         do {
             guard data.count <= bytes - written else { throw URLError(.cannotDecodeContentData) }
             try file.write(contentsOf: data)
-            let previous = 100 * written / bytes
+            let previous = 100 * max(start, written) / bytes
             written += data.count
             let percent = 100 * written / bytes
             if percent > previous { report(.downloading(percent)) }
