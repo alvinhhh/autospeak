@@ -67,27 +67,28 @@ private final class Engine {
         for id in 0..<llama_vocab_n_tokens(vocab) where !llama_vocab_is_control(vocab, id) {
             let size = llama_token_to_piece(vocab, id, &buffer, Int32(buffer.count), 0, false)
             guard size > 0 else { continue }
-            let piece = String(decoding: buffer.prefix(Int(size)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            guard let key = Self.wordKey(piece) else { continue }
+            let bytes = buffer.prefix(Int(size)).lazy.map { UInt8(bitPattern: $0) }
+            guard let key = Self.wordKey(bytes) else { continue }
+            let piece = String(decoding: bytes, as: UTF8.self)
             result[key, default: []].append(Word(id: id, piece: piece))
         }
         return result
     }()
 
-    private static func wordKey(_ piece: String) -> UInt16? {
-        let space = piece.hasPrefix(" ")
-        let bytes = piece.utf8.dropFirst(space ? 1 : 0)
-        guard let first = bytes.first, bytes.allSatisfy({ (97...122).contains($0 | 32) }) else { return nil }
+    private static func wordKey<Bytes: Collection>(_ bytes: Bytes) -> UInt16? where Bytes.Element == UInt8 {
+        let space = bytes.first == 32
+        let letters = bytes.dropFirst(space ? 1 : 0)
+        guard let first = letters.first, letters.allSatisfy({ (97...122).contains($0 | 32) }) else { return nil }
         return UInt16(first) + (space ? 256 : 0)
     }
 
     // A partial word often tokenizes differently from the word the writer
     // means. Back up to its boundary and constrain the next token to words
     // that start with the exact bytes already typed.
-    private func wordChoices(_ draft: String) -> (fragment: String, choices: [Word])? {
+    private func wordChoices(_ draft: String) -> (fragment: String, choices: LazyFilterSequence<[Word]>)? {
         let fragment = String(draft[(draft.lastIndex(of: " ") ?? draft.startIndex)...])
-        guard fragment.utf8.count <= 32, let key = Self.wordKey(fragment), let candidates = words[key] else { return nil }
-        let matching = candidates.filter { $0.piece.hasPrefix(fragment) }
+        guard fragment.utf8.count <= 32, let key = Self.wordKey(fragment.utf8), let candidates = words[key] else { return nil }
+        let matching = candidates.lazy.filter { $0.piece.hasPrefix(fragment) }
         guard matching.contains(where: { $0.piece.count > fragment.count }) else { return nil }
         return (fragment, matching)
     }
@@ -115,8 +116,10 @@ private final class Engine {
     // The normal case only needs a small buffer. Grow for long histories.
     private func prepare(_ length: Int) throws -> OpaquePointer {
         if let context {
-            let capacity = llama_n_ctx_seq(context)
-            if capacity >= length && !(capacity > 2048 && length <= 512) { return context }
+            let capacity = Int(llama_n_ctx_seq(context))
+            // Keep a neighboring bucket warm. A large chat should not hold
+            // its full allocation through a series of medium-sized requests.
+            if capacity >= length, capacity < 2048 || length > capacity / 4 { return context }
         }
         if let context { llama_free(context); self.context = nil }
         var options = llama_context_default_params()
@@ -265,6 +268,7 @@ private final class Engine {
             if interrupted() { return [] }
             llama_batch_ext_clear(batch)
             var next = [Int]()
+            next.reserveCapacity(active.count)
             for i in active {
                 let token = llama_sampler_sample(samplers[i], ctx, indices[i])
                 guard token >= 0, token < llama_vocab_n_tokens(vocab) else { throw Failure.decode }
@@ -275,8 +279,15 @@ private final class Engine {
                 if llama_vocab_is_eog(vocab, token) { continue }
                 let size = llama_token_to_piece(vocab, token, &piece, Int32(piece.count), 0, false)
                 guard size > 0 else { output[i].removeAll(); continue }
-                output[i].append(contentsOf: piece.prefix(Int(size)).map { UInt8(bitPattern: $0) })
-                if output[i].contains(10) { continue }
+                // Only this piece can contain a new line break. Stop at the
+                // first one without copying or rescanning the earlier bytes.
+                let ended = piece.withUnsafeBytes { raw in
+                    let bytes = raw.prefix(Int(size))
+                    let end = bytes.firstIndex(of: 10) ?? bytes.endIndex
+                    output[i].append(contentsOf: bytes[..<end])
+                    return end != bytes.endIndex
+                }
+                if ended { continue }
                 if step >= 3, let last = output[i].last, [33, 46, 63].contains(last) { continue }
                 if step == maxNewTokens - 1 { output[i].removeAll(); continue }
                 indices[i] = try add(token, position: Int32(nextPosition + step), sequence: i, logits: true)
@@ -287,7 +298,7 @@ private final class Engine {
             try evaluate()
         }
         return output.enumerated().compactMap { index, bytes in
-            guard let text = String(data: bytes.prefix(while: { $0 != 10 }), encoding: .utf8) else { return nil }
+            guard let text = String(data: bytes, encoding: .utf8) else { return nil }
             guard isDraft else { return text }
             // Sampling alternative first letters within a partial word can
             // produce broken spellings. Keep the most likely join only.

@@ -73,8 +73,9 @@ import Darwin
             // Exercise resizing both ways using the real model. A short
             // question at the end of a long history remains the target.
             var pidStart: UInt64?
-            var footprints: [UInt64] = []
-            for count in [1, 45, 110, 275, 1] {
+            var initial: [Int: UInt64] = [:], peak: UInt64?
+            let check = CommandLine.arguments.contains("--check")
+            for (step, count) in [1, 45, 110, 275, 45, 1].enumerated() {
                 let earlier = String(repeating: "[Other] can you bring the blue blanket for the picnic at the lake?\n", count: count)
                 let request = SuggestionRequest(generationID: 1, app: .discord, windowTitle: "Sample",
                     ocrTranscript: earlier + "[Other] " + samples[5], contextCharacterLimit: 64_000,
@@ -85,16 +86,26 @@ import Darwin
                     guard !bundle.suggestions.isEmpty, let usage = WorkerUsage.memory(in: app) else { exit(1) }
                     if let pidStart, usage.ri_proc_start_abstime != pidStart { exit(1) }
                     pidStart = usage.ri_proc_start_abstime
-                    footprints.append(usage.ri_phys_footprint)
+                    let footprint = usage.ri_phys_footprint
                     let stats: [String: Any] = [
-                        "scenario": "local/growth", "priorMessages": count, "step": footprints.count,
+                        "scenario": "local/growth", "priorMessages": count, "step": step + 1,
                         "ms": Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6,
-                        "footprintBytes": usage.ri_phys_footprint, "replies": bundle.suggestions.count
+                        "footprintBytes": footprint, "replies": bundle.suggestions.count
                     ]
                     print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys]), as: UTF8.self))
+                    if let peak, check {
+                        guard let before = initial[count], footprint < peak,
+                              footprint <= before + 32 * 1_048_576 else {
+                            FileHandle.standardError.write(Data("Local context did not shrink after 275 messages.\n".utf8))
+                            exit(1)
+                        }
+                    } else {
+                        initial[count] = footprint
+                    }
                     if count == 275 {
+                        peak = footprint
                         // Break off a second long read, then require the original
-                        // worker to answer the final short question on this pipe.
+                        // worker to answer both shorter requests on this pipe.
                         let interrupted = SuggestionRequest(generationID: 2, app: .discord, windowTitle: "Sample",
                             ocrTranscript: earlier + "[Other] " + samples[2], contextCharacterLimit: 64_000,
                             mode: .ambientGhost, hasSpeakerLabels: true)
@@ -114,10 +125,6 @@ import Darwin
                     FileHandle.standardError.write(Data("Local context resize failed.\n".utf8))
                     exit(1)
                 }
-            }
-            if CommandLine.arguments.contains("--check") {
-                guard let first = footprints.first, let last = footprints.last, let peak = footprints.max(),
-                      last <= first + 32 * 1_048_576, last < peak else { exit(1) }
             }
             return
         }
