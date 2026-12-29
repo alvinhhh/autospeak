@@ -122,6 +122,7 @@ struct MenuTickSchedule {
     await self.c.handleKeyEvent(
       delivery.event,
       expectedToken: delivery.expectedToken,
+      expectedDetailsSession: delivery.expectedDetailsSession,
       isGhostTruncated: delivery.isGhostTruncated,
       sendOrigin: delivery.sendOrigin,
       via: edit
@@ -535,9 +536,11 @@ struct MenuTickSchedule {
       menu.addItem(withTitle: text, action: nil, keyEquivalent: "").isEnabled = false
     }
     func action(_ text: String, _ selector: Selector, _ icon: String? = nil, key: String = "",
-                modifiers: NSEvent.ModifierFlags = .command, enabled: Bool = true, checked: Bool? = nil) {
+                modifiers: NSEvent.ModifierFlags = .command, enabled: Bool = true, checked: Bool? = nil,
+                detailsSession: AutospeakCoordinator.DetailsSession? = nil) {
       let entry = menu.addItem(withTitle: text, action: selector, keyEquivalent: key)
       entry.target = self
+      entry.representedObject = detailsSession
       if let icon { entry.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil) }
       entry.keyEquivalentModifierMask = modifiers
       entry.isEnabled = enabled
@@ -584,10 +587,12 @@ struct MenuTickSchedule {
     let active = c.config.isEnabled && c.activeSnapshot != nil
     let provider = c.config.provider.title
     let refreshTitle = c.config.refreshesOnDevice ? "Refresh Locally" : "Refresh with " + provider
-    action(refreshTitle, #selector(refresh), "arrow.clockwise", key: "r", modifiers: .option,
-           enabled: active && (c.activeSnapshot?.canSuggestInline == true || c.isDetailsOpen && !c.config.refreshesOnDevice))
-    action(c.isDetailsOpen ? "Close Details" : "More Details", #selector(showDetails), "text.bubble",
-           key: "d", modifiers: .option, enabled: active)
+    let detailsSession = c.detailsSession
+    action(refreshTitle, #selector(refresh(_:)), "arrow.clockwise", key: "r", modifiers: .option,
+           enabled: active && (c.activeSnapshot?.canSuggestInline == true || detailsSession.isOpen && !c.config.refreshesOnDevice),
+           detailsSession: detailsSession)
+    action(detailsSession.isOpen ? "Close Details" : "More Details", #selector(showDetails(_:)), "text.bubble",
+           key: "d", modifiers: .option, enabled: active, detailsSession: detailsSession)
     if c.pendingManualCopyReply != nil && !c.isDetailsOpen {
       action("Copy Last Suggestion", #selector(copyLastSuggestion), "doc.on.doc")
     }
@@ -631,8 +636,16 @@ struct MenuTickSchedule {
     c.config.usesLocalModel.toggle()
   }
 
-  @objc func showDetails() { Task { await c.handleKeyEvent(.keyD(modifiers: .option)) } }
-  @objc func refresh() { Task { await c.handleKeyEvent(.keyR(modifiers: .option)) } }
+  @objc func showDetails(_ sender: NSMenuItem) {
+    guard let session = sender.representedObject as? AutospeakCoordinator.DetailsSession else { return }
+    if session.isOpen { c.closeDetails(in: session) }
+    else { Task { await c.handleKeyEvent(.keyD(modifiers: .option), expectedDetailsSession: session) } }
+  }
+
+  @objc func refresh(_ sender: NSMenuItem) {
+    guard let session = sender.representedObject as? AutospeakCoordinator.DetailsSession else { return }
+    Task { await c.handleKeyEvent(.keyR(modifiers: .option), expectedDetailsSession: session) }
+  }
 
   @objc func copyLastSuggestion() {
     guard let text = c.pendingManualCopyReply else { return }

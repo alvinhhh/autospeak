@@ -54,6 +54,18 @@ import SwiftUI
 
 private struct DetailsView: View {
   @ObservedObject var c: AutospeakCoordinator
+
+  var body: some View {
+    let session = c.detailsSession
+    if session.isOpen {
+      DetailsContent(c: c, session: session).id(session)
+    }
+  }
+}
+
+private struct DetailsContent: View {
+  @ObservedObject var c: AutospeakCoordinator
+  let session: AutospeakCoordinator.DetailsSession
   @State private var prompt = ""
   @State private var copied: String?
   @State private var confirmation: Task<Void, Never>?
@@ -62,6 +74,7 @@ private struct DetailsView: View {
   private var app: String { c.activeApp == .messages ? "Messages" : c.activeApp?.displayName ?? "Chat" }
 
   private func copy(_ text: String, key: String) {
+    guard session == c.detailsSession else { return }
     NSPasteboard.general.clearContents()
     guard NSPasteboard.general.setString(text, forType: .string) else { return }
     confirmation?.cancel()
@@ -72,18 +85,11 @@ private struct DetailsView: View {
     }
   }
 
-  private func reset() {
-    confirmation?.cancel()
-    confirmation = nil
-    copied = nil
-    prompt = ""
-  }
-
   private func ask() {
-    guard canAsk else { return }
+    guard canAsk, session == c.detailsSession else { return }
     let input = prompt
     prompt = ""
-    Task { await c.submitSteeringPrompt(input) }
+    Task { await c.submitSteeringPrompt(input, in: session) }
   }
 
   private var header: some View {
@@ -99,19 +105,19 @@ private struct DetailsView: View {
       Spacer(minLength: 0)
       if c.config.refreshesOnDevice {
         Button("Refresh local suggestion", systemImage: "desktopcomputer") {
-          Task { await c.handleKeyEvent(.keyR(modifiers: .option)) }
+          Task { await c.handleKeyEvent(.keyR(modifiers: .option), expectedDetailsSession: session) }
         }
         .labelStyle(.iconOnly).keyboardShortcut("r", modifiers: .option)
         .disabled(c.activeSnapshot?.canSuggestInline != true)
         .help("Refresh local suggestion (⌥R)")
       }
-      Button("Refresh", systemImage: "arrow.clockwise") { Task { await c.refreshDetails() } }
+      Button("Refresh", systemImage: "arrow.clockwise") { Task { await c.refreshDetails(in: session) } }
         .labelStyle(.iconOnly)
         .disabled(c.isBusy)
         .keyboardShortcut(c.config.refreshesOnDevice ? nil : KeyboardShortcut("r", modifiers: .option))
         .accessibilityLabel("Refresh details with \(provider)")
         .help("Refresh details with \(provider)" + (c.config.refreshesOnDevice ? "" : " (⌥R)"))
-      Button("Close", systemImage: "xmark") { Task { await c.handleKeyEvent(.keyD(modifiers: .option)) } }
+      Button("Close", systemImage: "xmark") { c.closeDetails(in: session) }
         .labelStyle(.iconOnly).keyboardShortcut("d", modifiers: .option)
         .help("Close Details (⌥D)")
     }
@@ -125,10 +131,13 @@ private struct DetailsView: View {
         Text(manual).textSelection(.enabled).padding(.vertical, 12)
         HStack {
           Button("Copy Reply") {
+            guard session == c.detailsSession, c.pendingManualCopyReply == manual else { return }
             copy(manual, key: "manual")
             if copied == "manual" { c.clearPendingManualCopy() }
           }
-          Button("Dismiss") { c.clearPendingManualCopy() }
+          Button("Dismiss") {
+            if session == c.detailsSession, c.pendingManualCopyReply == manual { c.clearPendingManualCopy() }
+          }
         }.padding(.bottom, 12)
       }
     }
@@ -144,7 +153,7 @@ private struct DetailsView: View {
           } else {
             Button("Insert Full Reply") {
               if let token, token.suggestionID == preview.id {
-                Task { _ = await c.acceptDisplayedSuggestion(token) }
+                Task { _ = await c.acceptDisplayedSuggestion(token, in: session) }
               }
             }.disabled(token?.suggestionID != preview.id)
           }
@@ -161,9 +170,9 @@ private struct DetailsView: View {
     let action = c.usesEditorInput ? "Preview" : "Insert"
     return HStack(spacing: 9) {
       Button {
-        guard let token else { return }
+        guard let token, session == c.detailsSession else { return }
         if c.usesEditorInput { c.previewInline(token, at: index) }
-        else { Task { _ = await c.acceptDisplayedSuggestion(token) } }
+        else { Task { _ = await c.acceptDisplayedSuggestion(token, in: session) } }
       } label: {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
           KeyLabel(key: String(index + 1)).foregroundStyle(Color.autospeak)
@@ -273,7 +282,6 @@ private struct DetailsView: View {
     .background(Color(nsColor: .windowBackgroundColor))
     .tint(Color.autospeakFill)
     .ignoresSafeArea()
-    .onChange(of: c.memoryClearEpoch) { _, _ in reset() }
-    .onChange(of: c.isDetailsOpen) { _, open in if !open { reset() } }
+    .onDisappear { confirmation?.cancel() }
   }
 }

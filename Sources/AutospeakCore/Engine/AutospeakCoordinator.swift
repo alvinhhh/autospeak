@@ -20,7 +20,9 @@ import Foundation
     @Published public private(set) var currentBundle: SuggestionBundle?
     @Published public private(set) var selectedSuggestionIndex = 0
     @Published public private(set) var isGhostVisible = false
-    @Published public private(set) var isDetailsOpen = false
+    @Published public private(set) var isDetailsOpen = false {
+        didSet { if oldValue != isDetailsOpen { detailsRevision &+= 1 } }
+    }
     @Published public private(set) var isCapturing = false
     @Published public private(set) var isGenerating = false
     @Published public private(set) var awaitingDebounce = false
@@ -1394,23 +1396,51 @@ import Foundation
         if next != status { status = next }
     }
 
-    public func refreshDetails() async {
-        guard isDetailsOpen else { return }
+    // Menu items also need to identify the closed state they were built for.
+    // Request generations change during a refresh, even while the panel stays open.
+    public struct DetailsSession: Hashable, Sendable {
+        fileprivate let focus: UUID?
+        fileprivate let epoch: UInt64
+        fileprivate let revision: UInt64
+        public let isOpen: Bool
+    }
+
+    private var detailsRevision: UInt64 = 0
+    public var detailsSession: DetailsSession {
+        DetailsSession(focus: activeSnapshot?.focusToken, epoch: memoryClearEpoch,
+                       revision: detailsRevision, isOpen: isDetailsOpen)
+    }
+
+    public func closeDetails(in session: DetailsSession) {
+        guard isDetailsOpen, session == detailsSession else { return }
+        isDetailsOpen = false
+        previewedTruncatedSuggestion = nil
+        pendingManualCopyReply = nil
+        invalidate()
+        revokeCurrentBundle()
+        updateStatus()
+    }
+
+    public func refreshDetails(in session: DetailsSession? = nil) async {
+        guard isDetailsOpen, session == nil || session == detailsSession else { return }
         previewedTruncatedSuggestion = nil
         pendingManualCopyReply = nil
         await runOperation(.moreDetails, force: true)
     }
 
-    public func submitSteeringPrompt(_ prompt: String) async {
-        guard isDetailsOpen, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    public func submitSteeringPrompt(_ prompt: String, in session: DetailsSession? = nil) async {
+        guard isDetailsOpen, session == nil || session == detailsSession,
+              !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         previewedTruncatedSuggestion = nil
         pendingManualCopyReply = nil
         await runOperation(.steerOrAsk, force: true, prompt: prompt)
     }
 
     @discardableResult
-    public func acceptDisplayedSuggestion(_ token: DisplayedSuggestionToken, via edit: (any TextInserting)? = nil) async -> Bool {
-        await acceptDisplayedSuggestion(token, via: edit, pageVerified: false)
+    public func acceptDisplayedSuggestion(_ token: DisplayedSuggestionToken, via edit: (any TextInserting)? = nil,
+                                          in session: DetailsSession? = nil) async -> Bool {
+        if let session, !isDetailsOpen || session != detailsSession { return false }
+        return await acceptDisplayedSuggestion(token, via: edit, pageVerified: false)
     }
 
     private func acceptDisplayedSuggestion(_ token: DisplayedSuggestionToken, via edit: (any TextInserting)?,
@@ -1579,10 +1609,12 @@ import Foundation
     public func handleKeyEvent(
         _ event: KeyboardStateMachine.KeyEvent,
         expectedToken: DisplayedSuggestionToken? = nil,
+        expectedDetailsSession: DetailsSession? = nil,
         isGhostTruncated: Bool = false,
         sendOrigin: SendOrigin? = nil,
         via edit: (any TextInserting)? = nil
     ) async -> KeyboardStateMachine.KeyAction {
+        if let expectedDetailsSession, expectedDetailsSession != detailsSession { return .passThrough }
         if let sendOrigin, sendOrigin.focus != activeSnapshot?.focusToken ||
             (sendOrigin.incoming != nil && sendOrigin.incoming != history.incomingID) { return .passThrough }
         if event == .returnOrEnter, let field = activeSnapshot, field.hasKeyboardFocus, !field.isEmpty || sendOrigin != nil {
@@ -1647,16 +1679,11 @@ import Foundation
             selectedSuggestionIndex = index
             updateStatus()
         case .consumeAndToggleDetails:
-            isDetailsOpen.toggle()
             if isDetailsOpen {
-                await refreshDetails()
+                closeDetails(in: detailsSession)
             } else {
-                // Closing Details cleanly clears stale state and returns to Watching (never "Ready" with nil activeGhostText).
-                previewedTruncatedSuggestion = nil
-                pendingManualCopyReply = nil
-                invalidate()
-                revokeCurrentBundle()
-                updateStatus()
+                isDetailsOpen = true
+                await refreshDetails()
             }
         case .consumeAndRefresh:
             // A truncated reply can open Details without contacting the selected provider.

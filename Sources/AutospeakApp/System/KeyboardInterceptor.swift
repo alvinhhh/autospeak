@@ -6,6 +6,7 @@ import os
 struct InterceptedKeyDelivery: Sendable {
   let event: KeyboardStateMachine.KeyEvent
   let expectedToken: DisplayedSuggestionToken?
+  let expectedDetailsSession: AutospeakCoordinator.DetailsSession?
   let isGhostTruncated: Bool
   let acceptedKey: AcceptedKeyText?
   var sendOrigin: AutospeakCoordinator.SendOrigin?
@@ -22,6 +23,7 @@ private struct LockedTapSnapshot: Sendable {
   weak var coordinator: AutospeakCoordinator?
   var expectedPID: Int32 = 0
   var focusToken: UUID?
+  var detailsSession: AutospeakCoordinator.DetailsSession?
   var awaitingSnapshot = false
   var frontmostPID: Int32 = 0
   var expectedBundle: String?
@@ -108,7 +110,8 @@ final class TapState: Sendable {
     m.canInsertInline = c.activeSnapshot?.canSuggestInline == true
     m.isGhostVisible = armed && ghostRendered && c.isGhostVisible && !tokens.isEmpty
     m.isGhostTruncated = isGhostTruncated
-    m.isDetailsOpen = c.isDetailsOpen
+    let detailsSession = c.detailsSession
+    m.isDetailsOpen = detailsSession.isOpen
     m.suggestions = tokens.map(\.text)
     m.selectedSuggestionIndex = c.selectedSuggestionIndex
     let machine = m
@@ -127,7 +130,9 @@ final class TapState: Sendable {
       let keepHeld = focused && sameEditor && frontmostPID == pid && (armed || pending != nil || snap.awaitingSnapshot)
       snap.awaitingSnapshot = !armed && keepHeld
       if !keepHeld { snap.heldShortcuts.removeAll() }
-      if !keepHeld || !armed || snap.approval?.generation != generation { snap.approval = nil }
+      if !keepHeld || !armed || snap.approval?.generation != generation || snap.detailsSession != detailsSession {
+        snap.approval = nil
+      }
       if !sameEditor || !focused {
         snap.readback = nil
         snap.pendingDismissal = nil
@@ -136,6 +141,7 @@ final class TapState: Sendable {
       snap.coordinator = c
       snap.expectedPID = pid
       snap.focusToken = field?.focusToken
+      snap.detailsSession = detailsSession
       snap.expectedBundle = expectedBundle
       snap.draftOrigin = draftOrigin
       snap.isBusy = isBusy
@@ -163,6 +169,7 @@ final class TapState: Sendable {
     // Both must still identify the editor that received this key.
     let coordinator = locked.withLock { $0.focusToken == focus ? $0.coordinator : nil }
     guard coordinator?.activeSnapshot?.focusToken == focus else { return }
+    if let session = delivery.expectedDetailsSession, coordinator?.detailsSession != session { return }
     await deliver(delivery)
   }
 
@@ -191,7 +198,8 @@ final class TapState: Sendable {
           try? await Task.sleep(until: check.deadline, clock: .continuous)
           continue
         }
-        await deliver(.init(event: key, expectedToken: nil, isGhostTruncated: false, acceptedKey: nil))
+        await deliver(.init(event: key, expectedToken: nil, expectedDetailsSession: nil,
+                            isGhostTruncated: false, acceptedKey: nil))
         let done = locked.withLock { snap in
           guard snap.pointerCheck?.id == ticket else { return true }
           guard snap.pointerCheck?.deadline == check.deadline else { return false }
@@ -358,6 +366,7 @@ func handleKeyboardEvent(
     let focus: UUID
     var truncated: Bool
     var token: DisplayedSuggestionToken?
+    var detailsSession: AutospeakCoordinator.DetailsSession?
     var acceptedKey: AcceptedKeyText?
     var dismissal: UUID?
     var sendOrigin: AutospeakCoordinator.SendOrigin?
@@ -389,6 +398,9 @@ func handleKeyboardEvent(
       let hadActiveWork = snap.machine.isGhostVisible || snap.isBusy || snap.readback != nil
       let action = snap.machine.handle(input)
       var decision = Decision(action: action, focus: focus, truncated: truncatedBefore, sendOrigin: sendOrigin)
+      // The machine can disarm rows during handle(). Keep the rendered session,
+      // including a closed panel, for shortcuts and Escape. Host edits still apply.
+      if action.consumesKey || input == .escape { decision.detailsSession = snap.detailsSession }
       switch action {
       case .consumeAndAcceptSuggestion(let index, let text),
            .consumeAndPreviewTruncated(let index, let text),
@@ -427,6 +439,7 @@ func handleKeyboardEvent(
   let delivery = InterceptedKeyDelivery(
     event: outcome.action.consumesKey || input == .escape || input == .returnOrEnter ? input : .otherPrintableOrEditingKey,
     expectedToken: outcome.token,
+    expectedDetailsSession: outcome.detailsSession,
     isGhostTruncated: outcome.truncated,
     acceptedKey: acceptedKey,
     sendOrigin: outcome.sendOrigin

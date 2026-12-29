@@ -183,6 +183,73 @@ final class KeyboardInterceptorTests: XCTestCase {
     for _ in 0..<100 where deliveries.count < 14 { try await Task.sleep(for: .milliseconds(2)) }
     XCTAssertEqual(deliveries.compactMap(\.expectedToken), [try XCTUnwrap(c.currentDisplayedTokens.first)])
     XCTAssertEqual(deliveries.filter { $0.event == .otherPrintableOrEditingKey }.count, 13)
+    XCTAssertTrue(deliveries.filter { $0.event == .otherPrintableOrEditingKey }
+      .allSatisfy { $0.expectedDetailsSession == nil })
+  }
+
+  @MainActor func testQueuedShortcutsCannotActOnReopenedDetailsInTheSameField() async throws {
+    try await checkQueuedDetailsShortcuts(initiallyOpen: true)
+  }
+
+  @MainActor func testQueuedShortcutsFromClosedDetailsCannotActOnANewPanel() async throws {
+    try await checkQueuedDetailsShortcuts(initiallyOpen: false)
+  }
+
+  @MainActor private func checkQueuedDetailsShortcuts(initiallyOpen: Bool) async throws {
+    let (c, editor, field) = try await Self.nativeComposer()
+    await c.handleKeyEvent(initiallyOpen ? .keyD(modifiers: .option) : .keyR(modifiers: .option))
+    let original = c.detailsSession
+    XCTAssertEqual(original.isOpen, initiallyOpen)
+    let token = try XCTUnwrap(initiallyOpen ? c.currentDisplayedTokens.first : c.activeDisplayedToken)
+    // Buffer the intercepted events until a different panel owns the same field.
+    let queued = XCTestExpectation(description: "Captured shortcuts and Escape")
+    queued.expectedFulfillmentCount = 4
+    var deliveries: [InterceptedKeyDelivery] = []
+    let state = TapState { delivery in
+      deliveries.append(delivery)
+      queued.fulfill()
+    }
+    func render() {
+      state.update(c, enabled: true, ghostRendered: !initiallyOpen, isGhostTruncated: !initiallyOpen,
+                   activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+    }
+    render()
+    for code: CGKeyCode in [2, 15] {
+      XCTAssertNil(try Self.key(state, code, flags: .maskAlternate))
+      XCTAssertNil(try Self.key(state, code, .keyUp))
+    }
+    let reply: CGKeyCode = initiallyOpen ? 18 : 48
+    XCTAssertNil(try Self.key(state, reply))
+    XCTAssertNil(try Self.key(state, reply, .keyUp))
+    render()
+    XCTAssertEqual(try Self.key(state, 53), 53)
+    let result = await XCTWaiter.fulfillment(of: [queued], timeout: 1)
+    XCTAssertEqual(result, .completed)
+    XCTAssertEqual(deliveries.compactMap(\.expectedToken), [token])
+    XCTAssertTrue(deliveries.allSatisfy { $0.expectedDetailsSession == original })
+
+    if initiallyOpen {
+      c.closeDetails(in: original)
+      await c.handleKeyEvent(.keyD(modifiers: .option))
+    } else {
+      // A separate preview opens Details without replacing the reply generation.
+      await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token, isGhostTruncated: true)
+      XCTAssertTrue(c.currentDisplayedTokens.contains(token))
+    }
+    let replacement = c.detailsSession
+    XCTAssertTrue(replacement.isOpen)
+    XCTAssertNotEqual(replacement, original)
+    XCTAssertEqual(c.activeSnapshot?.focusToken, field.focusToken)
+    let rows = c.currentDisplayedTokens
+    for delivery in deliveries {
+      let action = await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken,
+                                          expectedDetailsSession: delivery.expectedDetailsSession,
+                                          isGhostTruncated: delivery.isGhostTruncated)
+      XCTAssertEqual(action, .passThrough)
+      XCTAssertEqual(c.detailsSession, replacement)
+      XCTAssertEqual(c.currentDisplayedTokens, rows)
+    }
+    XCTAssertTrue(editor.inserts.isEmpty)
   }
 
   @MainActor func testQueuedShortcutsAndEditsStayInTheirOriginalEditor() async throws {
@@ -237,6 +304,7 @@ final class KeyboardInterceptorTests: XCTestCase {
     var origins: [AutospeakCoordinator.SendOrigin?] = []
     let state = TapState { delivery in
       XCTAssertEqual(delivery.event, .returnOrEnter)
+      XCTAssertNil(delivery.expectedDetailsSession)
       origins.append(delivery.sendOrigin)
       keys.fulfill()
     }
@@ -306,7 +374,8 @@ final class KeyboardInterceptorTests: XCTestCase {
     let finished = XCTestExpectation(description: "Editor reported an empty readback")
     let state = TapState { delivery in
       if let key = delivery.acceptedKey { editor.accepted = key }
-      await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken, via: editor)
+      await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken,
+                             expectedDetailsSession: delivery.expectedDetailsSession, via: editor)
       switch delivery.event {
       case .otherPrintableOrEditingKey: deleted.fulfill()
       case .tab: finished.fulfill()
@@ -332,6 +401,29 @@ final class KeyboardInterceptorTests: XCTestCase {
     XCTAssertFalse(c.isBusy)
     XCTAssertFalse(c.isDetailsOpen)
     XCTAssertNil(c.pendingManualCopyReply)
+  }
+
+  @MainActor func testStaleTabCannotReachEditorAfterDetailsOpensWithTheSameReply() async throws {
+    try XCTSkipIf(IsSecureEventInputEnabled(), "Secure input blocks keyboard handling.")
+    let field = Self.discordField()
+    let editor = TestComposer()
+    let c = AutospeakCoordinator(config: AutospeakConfig(debounceSeconds: 0), backend: MockSuggestionBackend(),
+                                 capturer: editor, inserter: editor)
+    await c.handleFocusUpdate(field)
+    await c.pollCaptureIfNeeded()
+    let token = try XCTUnwrap(c.activeDisplayedToken)
+    XCTAssertTrue(c.usesEditorInput)
+    let state = TapState { _ in XCTFail("Stale Tab reached the editor") }
+    state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
+                 activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
+    // Leave the old tap snapshot in place while the coordinator opens a preview.
+    await c.handleKeyEvent(.tab(modifiers: []), expectedToken: token, isGhostTruncated: true)
+    XCTAssertTrue(c.isDetailsOpen)
+    XCTAssertTrue(c.currentDisplayedTokens.contains(token))
+    let down = await Self.tab(state, target: 47)
+    XCTAssertNil(down)
+    XCTAssertNil(try Self.key(state, 48, .keyUp))
+    XCTAssertTrue(editor.inserts.isEmpty)
   }
 
   @MainActor func testLateTabApprovalCannotFollowAnotherChatInTheSameProcess() async throws {
@@ -407,7 +499,8 @@ final class KeyboardInterceptorTests: XCTestCase {
       let token = try XCTUnwrap(c.activeDisplayedToken)
       let state = TapState { delivery in
         editor.accepted = delivery.acceptedKey
-        await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken, via: editor)
+        await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken,
+                               expectedDetailsSession: delivery.expectedDetailsSession, via: editor)
       }
       func render(enabled: Bool, pending: FocusedComposerSnapshot? = nil) {
         state.update(c, enabled: enabled, ghostRendered: enabled, isGhostTruncated: false,
@@ -491,7 +584,8 @@ final class KeyboardInterceptorTests: XCTestCase {
       deliveries.append(delivery.event)
       editor.accepted = delivery.acceptedKey
       defer { delivery.acceptedKey?.cancel() }
-      await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken, via: editor)
+      await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken,
+                             expectedDetailsSession: delivery.expectedDetailsSession, via: editor)
     }
     state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
                  activeWorkspacePID: 47, frontmostBundle: field.bundleIdentifier)
@@ -611,6 +705,7 @@ final class KeyboardInterceptorTests: XCTestCase {
           editor.accepted = delivery.acceptedKey
           defer { delivery.acceptedKey?.cancel() }
           await c.handleKeyEvent(delivery.event, expectedToken: delivery.expectedToken,
+                                 expectedDetailsSession: delivery.expectedDetailsSession,
                                  isGhostTruncated: delivery.isGhostTruncated, via: editor)
         }
         state.update(c, enabled: true, ghostRendered: true, isGhostTruncated: false,
