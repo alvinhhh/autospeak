@@ -886,9 +886,11 @@ struct ConversationReader: Sendable {
 
   /// An article's title can include the entire quoted message. Only use
   /// that title or its bounding box when every branch belongs to the body.
-  static func instagramBody<Element: ConversationElement>(_ article: Element) -> (text: String, frame: CGRect?) {
+  static func instagramBody<Element: ConversationElement>(_ article: Element)
+    -> (text: String, frame: CGRect?, uncaptionedImage: CGRect?) {
     var leaves: [Element] = []
     var hasPreview = false
+    var hasLink = false
     var remaining = 96
 
     func appendChildren(of parent: Element, depth: Int) -> Bool {
@@ -908,6 +910,7 @@ struct ConversationReader: Sendable {
           guard node.children.isEmpty else { hasPreview = true; continue }
           leaves.append(node)
         case "AXGroup", "AXLink":
+          if node.role == "AXLink" { hasLink = true }
           guard appendChildren(of: node, depth: depth - 1) else { return false }
         default:
           hasPreview = true
@@ -916,17 +919,24 @@ struct ConversationReader: Sendable {
       return true
     }
 
-    guard appendChildren(of: article, depth: 5) else { return ("", nil) }
+    guard appendChildren(of: article, depth: 5) else { return ("", nil, nil) }
     let title = hasPreview ? "" : article.string("AXTitle")
-    if !title.isEmpty { return (title, article.frame) }
+    if !title.isEmpty { return (title, article.frame, nil) }
     var words: [String] = []
     for node in leaves {
-      guard !Task.isCancelled else { return ("", nil) }
+      guard !Task.isCancelled else { return ("", nil, nil) }
       let value = node.string(node.role == "AXStaticText" ? "AXValue" : "AXDescription")
       if !value.isEmpty { words.append(value) }
     }
+    // An image without alt text can be the whole post. Avatars, link cards
+    // and replies with a quoted preview cannot establish that on their own.
+    if words.isEmpty, !hasPreview, !hasLink, leaves.count == 1,
+       let image = leaves.first, image.role == "AXImage",
+       image.frame.size.width >= 48, image.frame.size.height >= 48, article.frame.contains(image.frame) {
+      return ("", nil, image.frame)
+    }
     let text = words.joined(separator: " ")
-    return (text, !hasPreview && !text.isEmpty ? article.frame : nil)
+    return (text, !hasPreview && !text.isEmpty ? article.frame : nil, nil)
   }
 
   private func instagram() -> ConversationRead {
@@ -962,6 +972,21 @@ struct ConversationReader: Sendable {
       let author = Self.directAuthor(article: article.frame, list: list.frame)
       if collectRegions, visible {
         regions.record(row: row.frame, body: body.frame, author: author)
+      }
+      // Direct exposes no verified attachment ID. Use the media label for
+      // reply targeting without authorizing a crop of these pixels.
+      if let image = body.uncaptionedImage, row.frame.contains(article.frame), image.intersects(list.frame) {
+        let side = Self.directAuthor(article: image, list: list.frame)
+        if author.isIncoming, side == author {
+          rows.append(ChatMessage("", author: author, sentAt: groupTime, visible: visible, media: .image))
+          continue
+        }
+        // A wide wrapper can straddle the center. Treat a right-aligned
+        // image as sent for suppression only, never as a style sample.
+        if side == .me {
+          rows.append(ChatMessage("", author: .me, sentAt: groupTime, visible: visible))
+          continue
+        }
       }
       // Sent media sometimes has no accessible caption. Retain its direction
       // so the previous incoming post stays answered.

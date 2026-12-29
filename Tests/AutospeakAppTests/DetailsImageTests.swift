@@ -63,6 +63,15 @@ final class DetailsImageTests: XCTestCase {
     XCTAssertNil(source([.init("4111 1111\n1111 1111", author: .other)], frames: [first]))
   }
 
+  func testAttachmentBetweenCodeAndLabelCannotAuthorizeAnImage() {
+    let attachment = ChatMessage("", author: .me, media: .image)
+    let label = ChatMessage("verification code:", author: .me, visible: false)
+    let digits = ChatMessage("123456", author: .other)
+    XCTAssertNil(source([label, attachment, digits], frames: [first]))
+    XCTAssertNil(source([digits, attachment, .init("is your login code", author: .me)], frames: [first]))
+    XCTAssertNotNil(source([attachment, .init("lunch at noon?", author: .other)], frames: [first]))
+  }
+
   func testUnverifiedBodiesCannotAuthorizeAnImage() {
     let message = ChatMessage("hello", author: .other)
     XCTAssertNil(source([message], frames: [first], limited: true))

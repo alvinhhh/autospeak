@@ -92,6 +92,10 @@ public struct ChatMessage: Equatable, Sendable {
     public let visible: Bool
     public let media: Media?
 
+    /// A generated attachment label must not separate a code from its label.
+    /// Keep the row break and treat identical user-written text normally.
+    public var textForPrivacyScan: String { media == nil ? text : "" }
+
     public init(_ text: String, author: Author = .unknown, sentAt: Date? = nil, id: String? = nil,
                 visible: Bool = true, media: Media? = nil) {
         self.text = media?.label ?? text
@@ -364,7 +368,7 @@ struct ConversationHistory {
     private var redactions = HistoryRedactions()
 
     // Length-prefix every field. A chat message can contain any separator.
-    private static func digest(_ page: ConversationPage) -> SHA256.Digest {
+    private static func digest(_ page: ConversationPage, precedingText: String?) -> SHA256.Digest {
         // Batch small fields but don't allocate another whole transcript for
         // a page of long messages. Keep the exact same bytes and boundaries.
         let blockSize = 64 * 1024
@@ -391,7 +395,8 @@ struct ConversationHistory {
         }
         data.append(page.reachedReadLimit ? 1 : 0)
         number(UInt64(page.messages.count))
-        for row in page.messages.suffix(rowLimit + 1) {
+        if page.messages.count > rowLimit { append(precedingText ?? "") }
+        for row in page.messages.suffix(rowLimit) {
             switch row.author {
             case .me: data.append(1)
             case .other: data.append(2)
@@ -509,7 +514,13 @@ struct ConversationHistory {
         }
 
         lastScreenText = nil
-        let digest = Self.digest(page)
+        let pageRows = page.messages.suffix(Self.rowLimit)
+        // Use only the nearest preceding text already in this page to
+        // protect split values. It never enters the reply or style history.
+        let precedingText = page.messages[..<pageRows.startIndex].last {
+            PrivacyGuard.hasVisibleText($0.textForPrivacyScan)
+        }?.text
+        let digest = Self.digest(page, precedingText: precedingText)
         if let cached = pageCache, cached.settings == settings, cached.valid.contains(now), cached.digest == digest {
             if page.verifyUnchanged != nil, !onlyVisible, page.messages.allSatisfy({ $0.sentAt != nil }) {
                 verifiedInterval = cached.valid
@@ -517,7 +528,6 @@ struct ConversationHistory {
             return (cached.text, cached.summary)
         }
         pageCache = nil
-        let pageRows = page.messages.suffix(Self.rowLimit)
         func withinWindow(_ row: ChatMessage) -> Bool {
             guard !onlyVisible else { return row.visible }
             if let date = row.sentAt { return date >= cutoff && date <= now.addingTimeInterval(60) }
@@ -539,11 +549,18 @@ struct ConversationHistory {
         latestIsOutgoing = lastPost?.author == .me
         // A label may fall just outside the time window while its code is inside.
         // Find cross-row matches before filtering the page or adding speaker prefixes.
-        let scanRows = page.messages.suffix(Self.rowLimit + 1)
-        let texts = scanRows.map { PromptSanitizer.sanitizeSingleLinePreserveEmoji($0.text) }
+        var texts = pageRows.map { message in
+            let text = PromptSanitizer.sanitizeSingleLinePreserveEmoji(message.textForPrivacyScan)
+            return PrivacyGuard.hasVisibleText(text) ? text : ""
+        }
+        if let precedingText {
+            texts.insert(PromptSanitizer.sanitizeSingleLinePreserveEmoji(precedingText), at: 0)
+        }
+        let pageTexts = texts.suffix(pageRows.count)
         var incoming: [Row] = []
         incoming.reserveCapacity(pageRows.count)
-        for (message, text) in zip(pageRows, texts.suffix(pageRows.count)) {
+        for (message, scanned) in zip(pageRows, pageTexts) {
+            let text = message.media?.label ?? scanned
             // Align the complete page, including rows omitted from the
             // transcript. An edited, removed or reattributed bubble is still
             // an observation at this position and replaces its former text.
@@ -560,9 +577,9 @@ struct ConversationHistory {
             }
             let concealedBody = message.id != nil && !include ? SHA256.hash(data: Data(text.utf8)) : nil
             incoming.append(.init(key: id, hasStableID: message.id != nil,
-                                  originalUTF16Length: text.utf16.count, text: include ? text : "",
+                                  originalUTF16Length: scanned.utf16.count, text: include ? text : "",
                                   concealedBody: concealedBody, author: author, sentAt: message.sentAt,
-                                  media: message.media, wasEmpty: text.isEmpty, firstSeen: now))
+                                  media: message.media, wasEmpty: scanned.isEmpty, firstSeen: now))
         }
         // Reconcile before scanning: an edit can put a new value immediately
         // after a label that has just scrolled off the visible page.
@@ -591,6 +608,9 @@ struct ConversationHistory {
             }
         }
         let clipped = onlyVisible || page.reachedReadLimit || page.messages.count > Self.rowLimit
+        // An attachment or an empty row at the read limit provides no
+        // evidence that the first number wasn't preceded by a hidden label.
+        let firstText = clipped ? texts.firstIndex(where: { !$0.isEmpty }) : nil
         let sensitive = previouslyChecked?.digest == digest && prefix.isEmpty && scan.count == texts.count
             ? [] : redactions.sensitiveRanges(in: scan, using: privacy.sensitiveRanges(in:))
         var remaining = sensitive[...]
@@ -617,7 +637,7 @@ struct ConversationHistory {
             prefix[index].hiddenLabel = PrivacyGuard.trailingLabel(in: text)
             prefix[index].redact(IndexSet(integersIn: part.location..<NSMaxRange(part)))
         }
-        for (index, text) in zip(incoming.indices, texts.suffix(pageRows.count)) {
+        for (index, text) in zip(incoming.indices, pageTexts) {
             let id = incoming[index].hasStableID ? incoming[index].key : nil
             let range = NSRange(location: offset, length: incoming[index].originalUTF16Length)
             offset += range.length + 1
@@ -629,7 +649,7 @@ struct ConversationHistory {
             for mask in masks {
                 indices.insert(integersIn: mask.range.location..<NSMaxRange(mask.range))
             }
-            if clipped, index == 0, texts.count == pageRows.count, PrivacyGuard.isIsolatedCode(text) {
+            if firstText == pageTexts.startIndex + index, PrivacyGuard.isIsolatedCode(text) {
                 indices.insert(integersIn: 0..<range.length)
                 masks.insert(SplitMask(NSRange(location: 0, length: range.length), in: text))
             }

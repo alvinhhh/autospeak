@@ -19,6 +19,8 @@ Autospeak reads messages the active chat has already loaded, including messages 
 
 Discord message IDs contain timestamps. Other apps may show one time for a group of messages or omit the date. By default, Autospeak counts undated visible messages from when it first saw them. Turn off **Include visible messages without timestamps** to skip them.
 
+When Discord or Instagram identifies an attachment without a caption, an inline reply can use a label such as `[Shared an image]`. The model receives no image pixels for inline replies.
+
 Autospeak excludes messages it identifies as yours from the reply transcript. **Match my writing style** uses up to 40 outgoing messages to summarize writing habits such as capitalization and punctuation. It can also prefer familiar wording among equivalent replies. Autospeak can misidentify senders, especially if people share a display name. Additional websites you enable may supply text without sender labels.
 
 ## What leaves the Mac

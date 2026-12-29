@@ -37,6 +37,12 @@ final class InstagramBodyTests: XCTestCase {
 
     static func text(_ value: String) -> Part { Part("AXStaticText", attributes: ["AXValue": value]) }
     static func image(_ name: String) -> Part { Part("AXImage", attributes: ["AXDescription": name]) }
+
+    func framed(_ frame: CGRect) -> Part {
+      var part = self
+      part.frame = frame
+      return part
+    }
   }
 
   func testReplyKeepsOnlyBodyWithOrWithoutFlattenedTitle() {
@@ -99,6 +105,130 @@ final class InstagramBodyTests: XCTestCase {
     let empty = ConversationReader.instagramBody(Part.article([.image("")]))
     XCTAssertEqual(empty.text, "")
     XCTAssertNil(empty.frame)
+  }
+
+  func testIncomingUncaptionedImageReplacesAnAnsweredQuestionWithoutPixels() throws {
+    let question = Part.article([.text("What time works?")])
+      .framed(CGRect(x: 120, y: 230, width: 220, height: 26))
+    let sent = Part.article([.text("At noon.")])
+      .framed(CGRect(x: 480, y: 270, width: 200, height: 26))
+    let frame = CGRect(x: 120, y: 310, width: 240, height: 180)
+    let image = Part.article([Part("AXImage").framed(frame.insetBy(dx: 8, dy: 8))]).framed(frame)
+    var history = ConversationHistory()
+    let before = try readDirect([question, sent])
+    _ = history.read(.init(transcript: "", page: before.page), identity: "direct",
+                     now: before.now, settings: .init())
+    XCTAssertTrue(history.latestIsOutgoing)
+
+    let read = try readDirect([question, sent, image])
+    XCTAssertEqual(read.page.messages.count, 3)
+    let latest = try XCTUnwrap(read.page.messages.last)
+    XCTAssertEqual(latest.author, .other)
+    XCTAssertEqual(latest.media, .image)
+    XCTAssertNil(latest.id)
+    XCTAssertEqual(read.regions.allowed.count, 1)
+    XCTAssertTrue(read.regions.allowed.allSatisfy { $0.attachmentID == nil })
+    XCTAssertFalse(read.regions.allowed.contains { $0.frame.intersects(frame) })
+    _ = history.read(.init(transcript: "", page: read.page), identity: "direct",
+                     now: read.now, settings: .init())
+    XCTAssertFalse(history.latestIsOutgoing)
+    XCTAssertEqual(history.turns.last?.media, .image)
+    XCTAssertEqual(history.turns.last?.text, "[Shared an image]")
+  }
+
+  func testUncaptionedSentImageKeepsTheEarlierQuestionAnswered() throws {
+    let question = Part.article([.text("What time works?")])
+      .framed(CGRect(x: 120, y: 230, width: 220, height: 26))
+    let frame = CGRect(x: 440, y: 270, width: 240, height: 180)
+    let image = Part.article([Part("AXImage").framed(frame.insetBy(dx: 8, dy: 8))]).framed(frame)
+    let read = try readDirect([question, image])
+    XCTAssertEqual(read.page.messages.count, 2)
+    XCTAssertEqual(read.page.messages.last?.author, .me)
+    XCTAssertNil(read.page.messages.last?.id)
+    XCTAssertEqual(read.regions.allowed.count, 1)
+    XCTAssertFalse(read.regions.allowed.contains { $0.frame.intersects(frame) })
+    var history = ConversationHistory()
+    _ = history.read(.init(transcript: "", page: read.page), identity: "direct",
+                     now: read.now, settings: .init())
+    XCTAssertTrue(history.latestIsOutgoing)
+  }
+
+  func testSentImageInsideWideArticleCannotReopenAnEarlierQuestion() throws {
+    let question = Part.article([.text("What time works?")])
+      .framed(CGRect(x: 120, y: 230, width: 220, height: 26))
+    let image = Part("AXImage").framed(CGRect(x: 480, y: 318, width: 132, height: 164))
+    let wide = Part.article([image]).framed(CGRect(x: 120, y: 310, width: 500, height: 180))
+    let read = try readDirect([question, wide])
+    var history = ConversationHistory()
+    _ = history.read(.init(transcript: "", page: read.page), identity: "direct",
+                     now: read.now, settings: .init())
+    XCTAssertTrue(history.latestIsOutgoing)
+    XCTAssertEqual(history.turns.map(\.text), ["What time works?"])
+    XCTAssertEqual(history.voice.sampleCount, 0)
+    XCTAssertEqual(read.regions.allowed.count, 1)
+  }
+
+  func testUncaptionedAvatarsPreviewsAndUnverifiedImagesDoNotBecomeTargets() throws {
+    let question = Part.article([.text("What time works?")])
+      .framed(CGRect(x: 120, y: 230, width: 220, height: 26))
+    let sent = Part.article([.text("At noon.")])
+      .framed(CGRect(x: 480, y: 270, width: 200, height: 26))
+    let frame = CGRect(x: 120, y: 310, width: 240, height: 180)
+    let largeImage = Part("AXImage").framed(frame.insetBy(dx: 8, dy: 8))
+    let avatarFrame = CGRect(x: 120, y: 310, width: 32, height: 32)
+    let outsideList = CGRect(x: 80, y: 310, width: 240, height: 180)
+    let belowList = CGRect(x: 120, y: 720, width: 240, height: 180)
+    let centered = CGRect(x: 280, y: 310, width: 240, height: 180)
+    let wide = CGRect(x: 120, y: 310, width: 500, height: 180)
+    for (name, article) in [
+      ("tiny", Part.article([Part("AXImage").framed(avatarFrame)]).framed(avatarFrame)),
+      ("avatar", Part.article([Part("AXImage").framed(avatarFrame)]).framed(frame)),
+      ("image on sent side", Part.article([
+        Part("AXImage").framed(CGRect(x: 480, y: 318, width: 132, height: 164))
+      ]).framed(wide)),
+      ("centered image", Part.article([
+        Part("AXImage").framed(CGRect(x: 330, y: 318, width: 140, height: 164))
+      ]).framed(wide)),
+      ("quote", Part.article([Part("AXBlockQuote", children: [largeImage]).framed(frame)]).framed(frame)),
+      ("link preview", Part.article([Part("AXLink", children: [largeImage]).framed(frame)]).framed(frame)),
+      ("image outside article", Part.article([
+        Part("AXImage").framed(frame.offsetBy(dx: 0, dy: 200))
+      ]).framed(frame)),
+      ("article outside list", Part.article([
+        Part("AXImage").framed(outsideList.insetBy(dx: 8, dy: 8))
+      ]).framed(outsideList)),
+      ("article below list", Part.article([
+        Part("AXImage").framed(belowList.insetBy(dx: 8, dy: 8))
+      ]).framed(belowList)),
+      ("ambiguous sender", Part.article([
+        Part("AXImage").framed(centered.insetBy(dx: 8, dy: 8))
+      ]).framed(centered))
+    ] {
+      let read = try readDirect([question, sent, article])
+      XCTAssertFalse(read.page.messages.contains { $0.media != nil }, name)
+      XCTAssertEqual(read.regions.allowed.count, 1, name)
+      var history = ConversationHistory()
+      _ = history.read(.init(transcript: "", page: read.page), identity: "direct",
+                       now: read.now, settings: .init())
+      XCTAssertTrue(history.latestIsOutgoing, name)
+      XCTAssertNil(history.turns.last?.media, name)
+    }
+  }
+
+  private func readDirect(_ articles: [Part]) throws
+    -> (page: ConversationPage, regions: MessageRegions, now: Date) {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+    let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 12)))
+    let dates = MessageTimestamps(now: now, calendar: calendar)
+    let date = Part.text("Today 11:59").framed(CGRect(x: 360, y: 205, width: 80, height: 14))
+    let rows = articles.map { article in
+      Part(subrole: "AXApplicationGroup", children: [article])
+        .framed(CGRect(x: 100, y: article.frame.minY, width: 600, height: article.frame.height))
+    }
+    let list = Part(children: [date] + rows).framed(CGRect(x: 100, y: 200, width: 600, height: 500))
+    let read = try XCTUnwrap(ConversationReader.instagram(in: list, dates: dates, limit: 512, collectRegions: true))
+    return (read.page, read.regions, now)
   }
 
   func testReusedDirectRowsWithIdenticalTextStillRecheckTheSender() throws {

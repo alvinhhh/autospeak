@@ -315,12 +315,20 @@ public struct PrivacyGuard: Sendable {
         return .bearer
     }
 
+    // Keep joiners and selectors inside emoji, but a row made up of them
+    // alone cannot establish a boundary between a secret and its label.
+    static func hasVisibleText(_ text: String) -> Bool {
+        if let byte = text.utf8.first, (33...126).contains(byte) { return true }
+        return text.unicodeScalars.contains { !Features.invisible($0) && !$0.properties.isWhitespace }
+    }
+
     /// At a clipped page edge the code's label may be offscreen. Match only
     /// an entire numeric bubble, without fetching the previous message.
     static func isIsolatedCode(_ text: String) -> Bool {
         guard !text.isEmpty else { return false }
         let value = text.unicodeScalars.contains(where: Features.invisible)
-            ? String(text.unicodeScalars.filter { !Features.invisible($0) }) : text
+            ? String(text.unicodeScalars.filter { !Features.invisible($0) }).trimmingCharacters(in: .whitespacesAndNewlines)
+            : text
         return isolatedCode.firstMatch(in: value, range: NSRange(location: 0, length: value.utf16.count)) != nil
     }
 

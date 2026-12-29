@@ -169,7 +169,7 @@ final class ScreenCaptureService: WindowContextCapturing, Sendable {
         guard !allowed.prefix(index).contains(where: { !$0.frame.intersection(body.frame).isEmpty }) else { return nil }
       }
       let privacy = PrivacyGuard()
-      let raw = page.messages.map(\.text)
+      let raw = page.messages.map(\.textForPrivacyScan)
       let clean = raw.map(PromptSanitizer.sanitizeSingleLinePreserveEmoji)
       // Scan before filtering senders or visibility. The label of a secret
       // may be in a different row, including one outside the pane.
