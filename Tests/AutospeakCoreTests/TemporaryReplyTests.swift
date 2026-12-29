@@ -1,11 +1,16 @@
 import XCTest
+import Combine
 import CoreGraphics
 import os
 @testable import AutospeakCore
 
 @MainActor private final class TestProvider: SuggestionBackend {
     let name: String
-    var wait: CheckedContinuation<Void, Never>?
+    private var waits = [Int: CheckedContinuation<Void, Never>]()
+    var wait: CheckedContinuation<Void, Never>? { waits.values.first }
+    var replies = [Int: String]()
+    var onHold: ((Int) -> Void)?
+    var onReturn: ((Int) -> Void)?
     var held = false
     var fails = false
     var empty = false
@@ -14,15 +19,29 @@ import os
     init(_ name: String) { self.name = name }
     func generateSuggestions(for request: SuggestionRequest) async throws -> SuggestionBundle {
         calls += 1
-        if held { await withCheckedContinuation { wait = $0 } }
+        let call = calls
+        if held {
+            await withCheckedContinuation {
+                waits[call] = $0
+                onHold?(call)
+            }
+        }
+        defer { onReturn?(call) }
         cancelled = Task.isCancelled
         if fails { throw URLError(.notConnectedToInternet) }
         if empty { return .init(suggestions: []) }
-        return .init(suggestions: [name, "\(name) 2"].map {
+        let reply = replies[call] ?? name
+        return .init(suggestions: [reply, "\(reply) 2"].map {
             .init(text: (request.draftPrefix ?? "") + $0, tone: "")
         })
     }
-    func finish() { held = false; wait?.resume(); wait = nil }
+    func finish(request: Int) { waits.removeValue(forKey: request)?.resume() }
+    func finish() {
+        held = false
+        let pending = waits
+        waits.removeAll()
+        for continuation in pending.values { continuation.resume() }
+    }
 }
 
 @MainActor final class ActiveChat: WindowContextCapturing, TextInserting {
@@ -55,6 +74,7 @@ import os
     }
     var recheck: CheckedContinuation<Void, Never>?
     var holdRecheck = false
+    var onRecheckHeld: (() -> Void)?
     var heldRead: CheckedContinuation<Void, Never>?
     var holdReadAt: Int?
     enum ReadGap { case missingPage, empty, unavailable, denied, sent, page([ChatMessage]) }
@@ -73,7 +93,10 @@ import os
         await holdReadIfNeeded()
         if holdRecheck {
             holdRecheck = false
-            await withCheckedContinuation { recheck = $0 }
+            await withCheckedContinuation {
+                recheck = $0
+                onRecheckHeld?()
+            }
         }
         if !gaps.isEmpty { return try context(for: gaps.removeFirst()) }
         return .init(transcript: "", page: .init(messages: messages))
@@ -996,6 +1019,188 @@ final class TemporaryReplyTests: XCTestCase {
             XCTAssertEqual(c.activeGhostText, edit ? nil : "primary")
             XCTAssertTrue(chat.inserted.isEmpty)
         }
+    }
+
+    @MainActor func testSupersededDraftProvidersCannotChangeTheRefreshedDraftPreview() async throws {
+        for primaryFirst in [false, true] {
+            for replacePreview in [false, true] {
+                let chat = ActiveChat()
+                let c = chat.coordinator()
+                let primaryHeld = holdDraftRequests(chat.primary)
+                let localHeld = holdDraftRequests(chat.local)
+                defer { chat.primary.finish(); chat.local.finish() }
+                chat.current = chat.typing("I like ")
+                let oldRequest = await chat.start(c)
+                try await waitForEvents([primaryHeld[0], localHeld[0]])
+                XCTAssertNil(c.activeDisplayedToken)
+
+                chat.current = chat.typing("But I prefer ")
+                await c.handleFocusUpdate(chat.current)
+                let refresh = Task { _ = await c.handleKeyEvent(.keyR(modifiers: .option)) }
+                try await waitForEvents([primaryHeld[1], localHeld[1]])
+                let preview = try await showDraftPreview(c, from: chat.local, request: 2)
+                XCTAssertEqual(preview.text, "new preview")
+                let oldLocalReturned = expectation(description: "Superseded local draft returned")
+                chat.local.onReturn = { if $0 == 1 { oldLocalReturned.fulfill() } }
+
+                for finishPrimary in primaryFirst ? [true, false] : [false, true] {
+                    if finishPrimary {
+                        chat.primary.finish(request: 1)
+                        await oldRequest.value
+                    } else {
+                        chat.local.finish(request: 1)
+                        try await waitForEvents([oldLocalReturned])
+                    }
+                    XCTAssertEqual(c.activeDisplayedToken, preview)
+                    XCTAssertEqual(c.activeGhostText, "new preview")
+                    XCTAssertTrue(c.showingTemporaryReply)
+                    XCTAssertTrue(c.isGenerating)
+                    XCTAssertTrue(chat.inserted.isEmpty)
+                }
+
+                try await acceptRefreshedDraft(chat, coordinator: c, preview: preview,
+                                              refresh: refresh, replacePreview: replacePreview)
+                XCTAssertEqual(chat.primary.calls, 2)
+                XCTAssertEqual(chat.local.calls, 2)
+            }
+        }
+    }
+
+    @MainActor func testDraftReplacementDuringTemporaryTabVerificationKeepsTheNewDraft() async throws {
+        for replacePreview in [false, true] {
+            let chat = ActiveChat()
+            let c = chat.coordinator()
+            let primaryHeld = holdDraftRequests(chat.primary)
+            let localHeld = holdDraftRequests(chat.local)
+            var oldNotificationRead: CheckedContinuation<Void, Never>?
+            var oldTabRead: CheckedContinuation<Void, Never>?
+            defer {
+                oldNotificationRead?.resume()
+                oldTabRead?.resume()
+                chat.recheck?.resume()
+                chat.recheck = nil
+                chat.primary.finish()
+                chat.local.finish()
+            }
+            chat.current = chat.typing("I like ")
+            let oldRequest = await chat.start(c)
+            try await waitForEvents([primaryHeld[0], localHeld[0]])
+            let oldPreview = try await showDraftPreview(c, from: chat.local, request: 1)
+            XCTAssertEqual(oldPreview.text, "old preview")
+
+            let notificationHeld = expectation(description: "Old draft notification read held")
+            chat.onRecheckHeld = { notificationHeld.fulfill() }
+            chat.holdRecheck = true
+            let notification = Task { await c.checkIncomingWhileGenerating() }
+            try await waitForEvents([notificationHeld])
+            oldNotificationRead = try XCTUnwrap(chat.recheck)
+            chat.recheck = nil
+            let tabHeld = expectation(description: "Old draft Tab verification held")
+            chat.onRecheckHeld = { tabHeld.fulfill() }
+            chat.holdRecheck = true
+            let tab = Task { await c.handleKeyEvent(.tab(modifiers: []), expectedToken: oldPreview) }
+            try await waitForEvents([tabHeld])
+            oldTabRead = try XCTUnwrap(chat.recheck)
+            chat.recheck = nil
+            chat.onRecheckHeld = nil
+            XCTAssertTrue(c.isCheckingPage)
+            XCTAssertTrue(c.currentDisplayedTokens.isEmpty)
+
+            chat.current = chat.typing("But I prefer ")
+            await c.handleFocusUpdate(chat.current)
+            let refresh = Task { _ = await c.handleKeyEvent(.keyR(modifiers: .option)) }
+            try await waitForEvents([primaryHeld[1], localHeld[1]])
+            let preview = try await showDraftPreview(c, from: chat.local, request: 2)
+            XCTAssertEqual(preview.text, "new preview")
+            XCTAssertNotEqual(preview, oldPreview)
+
+            oldTabRead?.resume()
+            oldTabRead = nil
+            let action = await tab.value
+            XCTAssertEqual(action, .passThrough)
+            XCTAssertEqual(c.activeDisplayedToken, preview)
+            oldNotificationRead?.resume()
+            oldNotificationRead = nil
+            await notification.value
+            XCTAssertEqual(c.activeDisplayedToken, preview)
+            chat.primary.finish(request: 1)
+            await oldRequest.value
+            XCTAssertEqual(c.activeDisplayedToken, preview)
+            XCTAssertTrue(c.showingTemporaryReply)
+            XCTAssertTrue(c.isGenerating)
+            XCTAssertTrue(chat.inserted.isEmpty)
+
+            try await acceptRefreshedDraft(chat, coordinator: c, preview: preview,
+                                          refresh: refresh, replacePreview: replacePreview)
+            XCTAssertEqual(chat.primary.calls, 2)
+            XCTAssertEqual(chat.local.calls, 2)
+        }
+    }
+
+    @MainActor private func holdDraftRequests(_ provider: TestProvider) -> [XCTestExpectation] {
+        provider.held = true
+        provider.replies = [1: "old \(provider.name)", 2: "new \(provider.name)"]
+        let name = provider.name
+        let held = (1...2).map { expectation(description: "\(name) draft \($0) held") }
+        provider.onHold = { request in
+            guard held.indices.contains(request - 1) else {
+                XCTFail("Unexpected \(name) request \(request)")
+                return
+            }
+            held[request - 1].fulfill()
+        }
+        return held
+    }
+
+    @MainActor private func waitForEvents(_ events: [XCTestExpectation],
+                                         file: StaticString = #filePath, line: UInt = #line) async throws {
+        let result = await XCTWaiter.fulfillment(of: events, timeout: 3)
+        guard result == .completed else {
+            // Unwind the provider holds before awaiting a request that never started.
+            XCTFail("Pending draft events did not complete: \(result)", file: file, line: line)
+            throw CancellationError()
+        }
+    }
+
+    @MainActor private func showDraftPreview(_ c: AutospeakCoordinator, from provider: TestProvider,
+                                           request: Int) async throws -> DisplayedSuggestionToken {
+        let shown = expectation(description: "Draft preview shown")
+        let observation = c.$isGhostVisible.first(where: { $0 }).sink { _ in shown.fulfill() }
+        defer { observation.cancel() }
+        provider.finish(request: request)
+        try await waitForEvents([shown])
+        XCTAssertTrue(c.showingTemporaryReply)
+        return try XCTUnwrap(c.activeDisplayedToken)
+    }
+
+    @MainActor private func acceptRefreshedDraft(_ chat: ActiveChat, coordinator c: AutospeakCoordinator,
+                                               preview: DisplayedSuggestionToken, refresh: Task<Void, Never>,
+                                               replacePreview: Bool) async throws {
+        let accepted: DisplayedSuggestionToken
+        if replacePreview {
+            chat.primary.finish(request: 2)
+            await refresh.value
+            accepted = try XCTUnwrap(c.activeDisplayedToken)
+            XCTAssertEqual(accepted.text, "new primary")
+            XCTAssertNotEqual(accepted, preview)
+            XCTAssertFalse(c.showingTemporaryReply)
+            let stale = await c.handleKeyEvent(.tab(modifiers: []), expectedToken: preview)
+            XCTAssertEqual(stale, .passThrough)
+            XCTAssertEqual(c.activeDisplayedToken, accepted)
+            XCTAssertTrue(chat.inserted.isEmpty)
+        } else {
+            accepted = preview
+        }
+        let action = await c.handleKeyEvent(.tab(modifiers: []), expectedToken: accepted)
+        XCTAssertEqual(action, .consumeAndAcceptSuggestion(index: 0, text: accepted.text))
+        XCTAssertEqual(chat.inserted, [replacePreview ? "new primary" : "new preview"])
+        if !replacePreview {
+            chat.primary.finish(request: 2)
+            await refresh.value
+        }
+        XCTAssertNil(c.activeDisplayedToken)
+        XCTAssertNil(c.activeGhostText)
+        XCTAssertFalse(c.isBusy)
     }
 
     @MainActor func testNewMessageBeforePreviewOrDuringManualRefreshDiscardsBothReplies() async throws {
