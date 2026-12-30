@@ -91,7 +91,10 @@ jobs:
             echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           fi
           xcodebuild -version
-          for check in Tests/Packaging/*.sh; do /bin/bash "$check"; done
+          for check in Tests/Packaging/*.sh; do
+            # Run the identity checks with the verified previous release below.
+            if [[ "$check" != Tests/Packaging/install-identity.sh ]]; then /bin/bash "$check"; fi
+          done
           if [[ -n "$EXPECTED" ]]; then
             ./scripts/verify-release.sh "$IMAGE" "$EXPECTED"
           else
@@ -156,6 +159,7 @@ jobs:
           trap 'detach_test_image "$old"' EXIT
           verify_image_layout "$old"
           version=0.7.1 build_number=16 verify_app "$old/Autospeak.app" release universal
+          AUTOSPEAK_SIGNED_FIXTURE="$old/Autospeak.app" /bin/bash Tests/Packaging/install-identity.sh
 
           mountpoint="$RUNNER_TEMP/installer"
           hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mountpoint" "$IMAGE"
@@ -168,6 +172,11 @@ jobs:
           trap cleanup_images EXIT
           [[ ! -L "$app" && "$(stat -f %u "$app")" == 0 ]]
           diff -qr --no-dereference "$mountpoint/Autospeak.app" "$app"
+          if [[ -n "$EXPECTED" ]]; then
+            prepare_support "$RUNNER_TEMP"
+            "$RUNNER_TEMP/pack" check-replacement "$old/Autospeak.app" "$app"
+            echo "Both releases satisfy each other's signing requirements."
+          fi
           sudo -n mv "$app" "$RUNNER_TEMP/original"
           sudo -n ditto "$old/Autospeak.app" "$app"
           sudo -n chown -Rh root:wheel "$app"
@@ -187,7 +196,7 @@ jobs:
           trap - EXIT
           diff -qr --no-dereference "$RUNNER_TEMP/original" "$app"
           verify_bundle_permissions "$app"
-          codesign --verify --deep --strict --all-architectures "$app"
+          verify_benchmark_app "$app"
           "$RUNNER_TEMP/launch" replaced
 
       - name: Run offline tests for the source build

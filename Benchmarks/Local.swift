@@ -106,10 +106,22 @@ import os
                   ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
                   CommandLine.arguments.dropFirst() == ["/Applications/Autospeak.app", "--fresh-install"],
                   !LocalModel.installed else { exit(2) }
+            let started = ContinuousClock.now
             do {
-                try await LocalModel.download()
+                // Hosted CPU runs can take several minutes. Separate the transfer
+                // and verification from inference without logging URLs or text.
+                try await LocalModel.download { progress in
+                    let stage: String
+                    switch progress {
+                    case .downloading(let percent) where percent.isMultiple(of: 25):
+                        stage = "Model download \(percent)%"
+                    case .downloading: return
+                    case .verifying: stage = "Verifying model"
+                    }
+                    FileHandle.standardError.write(Data("\(stage) after \(started.duration(to: .now))\n".utf8))
+                }
                 try await LocalModel.checkInstallation()
-                print("Downloaded and verified the optional model.")
+                FileHandle.standardError.write(Data("Downloaded and verified the optional model. Starting inference.\n".utf8))
             } catch {
                 let cause = error as NSError
                 FileHandle.standardError.write(Data("Model installation failed (\(cause.domain) \(cause.code)).\n".utf8))
@@ -259,7 +271,8 @@ import os
                 await coordinator.pollCaptureIfNeeded(incomingHint: true)
                 model.append(millis(start))
                 if fresh {
-                    print("\(client.displayName) • \(n) messages • \(Int(millis(start))) ms")
+                    let progress = "\(client.displayName) • \(n) messages • \(Int(millis(start))) ms\n"
+                    FileHandle.standardError.write(Data(progress.utf8))
                 }
                 let original = coordinator.activeGhostText
                 if coordinator.activeDisplayedToken != nil { shown += 1 }

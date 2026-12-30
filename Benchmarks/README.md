@@ -4,6 +4,8 @@ Run from the project root with a release toolchain. The default replay and check
 
 For a full offline run, first build `dist/Autospeak.app` with `./scripts/bundle-app.sh` and install the on-device model in Settings. In a logged-in desktop session, run `./scripts/benchmark.sh --full-offline --soak`. It compiles each benchmark once and runs the simulated workloads, local model, chat switching, process wait and offscreen panel checks. It excludes account usage and the idle sample of a live app. Omit `--soak` for a shorter run.
 
+To test a specific packaged helper, put `--app /path/to/Autospeak.app` first. Use a trusted copy from the same source revision as the benchmark. The script checks the signature, app identifier, version and build number, then prints the helper’s SHA-256 to stderr. Two builds from different revisions can share a version and build number.
+
 To run individual checks, use the commands below.
 
 ~~~sh

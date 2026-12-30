@@ -135,6 +135,28 @@ verify_launch_metadata() {
   fi
 }
 
+verify_build_version() {
+  local info="$1/Contents/Info.plist" actual_version actual_build
+  actual_version="$(plutil -extract CFBundleShortVersionString raw -expect string -o - "$info")"
+  actual_build="$(plutil -extract CFBundleVersion raw -expect string -o - "$info")"
+  if [[ "$actual_version" != "$version" || "$actual_build" != "$build_number" ]]; then
+    printf 'Checking %s\n' "$1" >&2
+    fail "Expected Autospeak $version ($build_number), found $actual_version ($actual_build)."
+  fi
+}
+
+# The benchmark links the current core but runs an independently built helper.
+# Check the bundle before launching it and record which helper produced the data.
+verify_benchmark_app() {
+  local app="$1" helper="$1/Contents/MacOS/AutospeakInference"
+  [[ -f "$helper" && -x "$helper" && ! -L "$helper" ]] || fail "Missing inference helper. Build Autospeak or pass --app /path/to/Autospeak.app."
+  verify_build_version "$app"
+  codesign --verify --deep --strict --all-architectures '-R=identifier "com.alvin.autospeak"' "$app"
+  verify_launch_metadata "$app/Contents/Info.plist" "$(uname -m)"
+  printf 'Benchmarking Autospeak %s (%s) · %s\n' "$version" "$build_number" "$app" >&2
+  shasum -a 256 "$helper" >&2
+}
+
 verify_app() {
   local app="$1" mode="$2" architecture="$3" binary unwanted arch signature
   local -a slices=("$architecture")
@@ -165,8 +187,7 @@ verify_app() {
       fi
     done
   done
-  [[ "$(plutil -extract CFBundleVersion raw -o - "$app/Contents/Info.plist")" == "$build_number" ]] || fail "Unexpected build number"
-  [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" == "$version" ]] || fail "Unexpected app version"
+  verify_build_version "$app"
   verify_launch_metadata "$app/Contents/Info.plist" "${slices[@]}"
   for license in llama.cpp LiquidAI; do
     cmp "LocalModel/Licenses/$license.txt" "$app/Contents/Resources/Licenses/$license.txt"

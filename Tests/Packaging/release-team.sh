@@ -204,8 +204,8 @@ done
 for defect in app-version app-build app-id app-executable app-type minimum-system minimum-arm minimum-intel bad-minimum bad-table; do
   run_image "$defect" release 1 yes no
   case "$defect" in
-    app-version) diagnostic='Unexpected app version' ;;
-    app-build) diagnostic='Unexpected build number' ;;
+    app-version) diagnostic="Expected Autospeak $version ($build_number), found 9.9.9 ($build_number)." ;;
+    app-build) diagnostic="Expected Autospeak $version ($build_number), found $version (999)." ;;
     app-id) diagnostic='Unexpected app identifier.' ;;
     app-executable) diagnostic='Unexpected app executable.' ;;
     app-type) diagnostic='Expected an application bundle.' ;;

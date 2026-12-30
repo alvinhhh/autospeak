@@ -44,7 +44,13 @@ The app must offer the installation guide on the mounted image and clear that st
 
 Local builds use an Apple Development certificate if available. To test without accessing a signing identity, run `AUTOSPEAK_SIGN_IDENTITY=- ./scripts/distribute.sh --test --native`. This uses ad hoc signatures, also the default without a development certificate. Only the ad hoc inference helper runs without the hardened runtime because it has no signing team to validate the bundled framework against. Release builds require Developer ID, the hardened runtime and a secure timestamp for the application, helper and framework.
 
-If the local model is installed, build a matching development app with `./scripts/bundle-app.sh` and run `./scripts/benchmark.sh --full-offline --soak` to check the packaged helper and the offscreen editor layouts.
+If the local model is installed, copy the verified disk image’s app to a temporary directory and eject the image. Test that copy with the matching source checkout. This leaves Applications and the development build in `dist` untouched.
+
+~~~sh
+./scripts/benchmark.sh --app "/path/to/Autospeak.app" --full-offline --soak
+~~~
+
+Record the helper’s SHA-256 from the output with the results. The benchmark links the checkout’s core and exercises the selected app’s inference helper. Omitting `--app` selects `dist/Autospeak.app`.
 
 To inspect light, dark and compact versions of the native windows, set `AUTOSPEAK_INTERFACE_PREVIEWS` to an empty output folder in a logged-in Mac session.
 
@@ -107,7 +113,7 @@ It checks the signed image and the copied app, including their notarization tick
 
 In GitHub Actions, run **Verify macOS release** from main for the matching app version. Leave the release ID and digest blank to build native test images, run the offline test suite and [replay draft edits](Benchmarks/README.md#workloads) in all three simulated editors. Supply both values to verify a signed distribution image, including a draft. GitHub requires push access to read a draft, so the manual job requests that permission. The download step uses the job token for draft files and anonymous HTTPS for published files. Checkout does not persist credentials. The application runs in a separate step without the token in its environment.
 
-Each disposable Mac opens the install guide, installs the app in Applications under a different owner and checks that Launch Services opens **Set Up Autospeak**. For the upgrade test, it downloads the published 0.7.1 disk image, checks its pinned SHA-256 and Developer ID, then launches 0.7.1 with a [paused profile](Tests/Fixtures/Settings-0.7.1.json).
+Each disposable Mac opens the install guide, installs the app in Applications under a different owner and checks that Launch Services opens **Set Up Autospeak**. For the upgrade test, it downloads the published 0.7.1 disk image and checks its pinned SHA-256 and Developer ID. For a signed release, each app must also satisfy the other’s designated signing requirement. The test then launches 0.7.1 with a [paused profile](Tests/Fixtures/Settings-0.7.1.json).
 
 After replacing 0.7.1, the test requires **Restore Autospeak Access**. That window opens for an existing profile with missing permissions. A first-run window or an unreadable window title fails the upgrade check. The test also compares saved settings before launch, while the app is open and after it quits.
 

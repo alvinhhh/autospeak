@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # Replay fictional conversations. Only --codex enables real account usage.
 set -euo pipefail
+bundle=
+if [[ "${1:-}" == --app ]]; then
+  if [[ $# -lt 3 || -z "$2" ]]; then
+    printf 'Usage: %s --app /path/to/Autospeak.app <on-device benchmark>\n' "$0" >&2
+    exit 2
+  fi
+  bundle="$2"
+  [[ "$bundle" == /* ]] || bundle="$PWD/$bundle"
+  shift 2
+fi
 cd "$(dirname "$0")/.."
 if [[ " $* " == *" --redaction "* ]]; then
   case "$*" in
@@ -32,10 +42,6 @@ if [[ " $* " == *" --history "* ]]; then
     esac
   done
 fi
-if [[ "$*" == "--idle" ]]; then
-  exec swift Benchmarks/Idle.swift "$(pgrep -x AutospeakApp || true)"
-fi
-bundle="$PWD/dist/Autospeak.app"
 full=false
 if [[ " $* " == *" --full-offline "* ]]; then
   case "$*" in
@@ -44,8 +50,18 @@ if [[ " $* " == *" --full-offline "* ]]; then
     *) printf 'Usage: %s --full-offline [--soak]\n' "$0" >&2; exit 2 ;;
   esac
   full=true
-  codesign --verify --deep --strict "$bundle"
-  "$bundle/Contents/MacOS/AutospeakInference" --check-runtime >&2
+fi
+
+if [[ "$full" == true || " $* " == *" --local "* || " $* " == *" --preview "* ]]; then
+  source scripts/packaging/common.sh
+  bundle="${bundle:-$dist/Autospeak.app}"
+  verify_benchmark_app "$bundle"
+  if [[ "$full" == true ]]; then "$bundle/Contents/MacOS/AutospeakInference" --check-runtime >&2; fi
+elif [[ -n "$bundle" ]]; then
+  printf '%s\n' '--app requires --full-offline, --local or --preview.' >&2
+  exit 2
+elif [[ "$*" == "--idle" ]]; then
+  exec swift Benchmarks/Idle.swift "$(pgrep -x AutospeakApp || true)"
 fi
 
 scratch=$(mktemp -d)
@@ -74,20 +90,17 @@ if [[ "$*" == "--wait" || "$*" == "--wait --check" ]]; then
   exit 0
 fi
 if [[ "${1:-}" == "--switching" ]]; then
-  if [[ " $* " == *" --local "* ]]; then codesign --verify --deep --strict "$bundle"; fi
   build_worker_test Switching
   "$scratch/Switching" "$bundle" "$@"
   exit 0
 fi
 if [[ "$*" == "--local --pressure" || "$*" == "--local --pressure --check" ]]; then
-  codesign --verify --deep --strict "$bundle"
   build_worker_test Pressure
   "$scratch/Pressure" "$bundle"
   exit 0
 fi
 if [[ "$*" == "--local" || "$*" == "--local --check" || "$*" == "--local --growth" || "$*" == "--local --growth --check" ||
       "$*" == "--local --quality" || "$*" == "--local --quality --check" ]]; then
-  codesign --verify --deep --strict "$bundle"
   build_worker_test Local
   "$scratch/Local" "$bundle" "$@"
   exit 0
@@ -97,7 +110,6 @@ if [[ "$*" == "--panel" || "$*" == "--panel-serial" || "$*" == "--panel --local"
       "$*" == "--panel --preview" || "$*" == "--panel --preview --check" ]]; then
   build_panel
   if [[ " $* " == *" --local "* || " $* " == *" --preview "* ]]; then
-    codesign --verify --deep --strict "$bundle"
     "$scratch/panel" "$@" "$bundle"
   else
     "$scratch/panel" "$@"
