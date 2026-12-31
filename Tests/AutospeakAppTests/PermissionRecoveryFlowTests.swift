@@ -58,13 +58,13 @@ import XCTest
     if setup { attachGuide() }
   }
 
-  func attachGuide() {
+  func attachGuide(onRecheck: @escaping () -> Void = {}) {
     guide = SetupGuide(config: coordinator.config, session: session, purpose: .repair, appURL: nil,
       resolve: { _, _ in nil }, openURL: { _ in XCTFail("Unexpected settings link"); return false },
       onGranted: { [weak self] in
         self?.events.append("granted")
         self?.onGranted?()
-      }, onFinish: { _ in XCTFail("Recovery must not finish setup automatically") })
+      }, onRecheck: onRecheck, onFinish: { _ in XCTFail("Recovery must not finish setup automatically") })
   }
 
   @discardableResult
@@ -381,6 +381,60 @@ import XCTest
         XCTAssertNil(flow.session.downloadTask)
         XCTAssertEqual(Array(flow.events.suffix(2)), grantedDiagnostics)
       }
+    }
+  }
+
+  func testRecheckCorrectsAnInterveningSettingsReadingWithoutRepeatingDiagnostics() throws {
+    for partial in [SystemAccess(accessibility: false, recording: true),
+                    SystemAccess(accessibility: true, recording: false)] {
+      for current in [ready, partial] {
+        for setup in [true, false] {
+          let flow = RecoveryFlow(enabled: false, setup: false)
+          flow.read(current)
+          flow.events.removeAll()
+          // Opening Settings takes a separate reading between menu polls.
+          flow.session.access = current.ready ? partial : ready
+          if setup {
+            flow.attachGuide { [weak flow] in flow?.read(current) }
+            let guide = try XCTUnwrap(flow.guide)
+            guide.recheck()
+            XCTAssertEqual(guide.stage.permission, current.missing)
+            XCTAssertFalse(guide.needsRestart)
+          } else {
+            flow.read(current)
+          }
+          XCTAssertEqual(flow.session.access, current)
+          XCTAssertEqual(flow.events, setup && current.ready ? ["granted"] : [])
+          XCTAssertFalse(flow.recovery.tracking)
+        }
+      }
+    }
+  }
+
+  func testFirstRunRecheckPreservesWelcomeAndRestoresThePendingStep() {
+    for stage in [SetupGuide.Stage.welcome, .model, .apps] {
+      let flow = RecoveryFlow(enabled: false, setup: false)
+      var current = ready
+      let guide = SetupGuide(config: flow.coordinator.config, session: flow.session,
+        purpose: .firstRun, skipWelcome: stage != .welcome, appURL: nil,
+        resolve: { _, _ in nil }, onRecheck: { [weak flow] in flow?.read(current) })
+      flow.guide = guide
+      if stage == .apps { guide.advance() }
+      XCTAssertEqual(guide.stage, stage)
+      current = missing
+      flow.read(current)
+      XCTAssertEqual(guide.stage, stage == .welcome ? .welcome : .screen)
+      current = ready
+      flow.read(current)
+      // Simulate reopening after an inconsistent read from macOS.
+      flow.session.access = missing
+      guide.updateAccess(missing)
+      guide.recheck()
+      XCTAssertEqual(flow.session.access, ready)
+      XCTAssertEqual(guide.stage, stage)
+      XCTAssertFalse(guide.needsRestart)
+      XCTAssertFalse(flow.recovery.tracking)
+      XCTAssertEqual(flow.services.requests, 0)
     }
   }
 

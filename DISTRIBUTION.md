@@ -115,7 +115,7 @@ In GitHub Actions, run **Verify macOS release** from main for the matching app v
 
 Each disposable Mac opens the install guide, installs the app in Applications under a different owner and checks that Launch Services opens **Set Up Autospeak**. For the upgrade test, it downloads the published 0.7.1 disk image and checks its pinned SHA-256 and Developer ID. For a signed release, each app must also satisfy the other’s designated signing requirement. The test then launches 0.7.1 with a [paused profile](Tests/Fixtures/Settings-0.7.1.json).
 
-After replacing 0.7.1, the test requires **Restore Autospeak Access**. That window opens for an existing profile with missing permissions. A first-run window or an unreadable window title fails the upgrade check. The test also compares saved settings before launch, while the app is open and after it quits.
+After replacing 0.7.1, the test requires **Restore Autospeak Access**. That window opens for an existing profile with missing permissions. The installer, setup and recovery windows have the same dimensions, so each check requires a visible window with the expected title. The test also compares saved settings before launch, while the app is open and after it quits.
 
 The hosted Macs start without permissions. Test permission retention separately by upgrading a Mac that already granted access to the signed app. The workflow has no signing credentials and never submits or publishes an image.
 

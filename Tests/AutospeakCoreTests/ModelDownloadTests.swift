@@ -132,6 +132,27 @@ final class ModelDownloadTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
     }
 
+    func testCancellationAfterChecksumNeverPublishesTheStagedModel() async throws {
+        for repair in [false, true] {
+            let original = repair ? try installedFileNumber() : nil
+            let transfer = Task {
+                try await install(beforeCommit: {
+                    XCTAssertEqual(try Data(contentsOf: self.staging), ModelFixture.payload)
+                    withUnsafeCurrentTask { $0?.cancel() }
+                })
+            }
+            do { try await transfer.value; XCTFail("Published a cancelled download") } catch is CancellationError {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+            if let original {
+                XCTAssertEqual(try installedFileNumber(), original)
+                XCTAssertEqual(try Data(contentsOf: destination), ModelFixture.payload)
+            } else {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            }
+            try await install()
+        }
+    }
+
     func testInterruptedStagingIsCleanedWithoutRemovingOtherFiles() async throws {
         try await install()
         let original = try installedFileNumber()

@@ -131,12 +131,8 @@ import AutospeakCore
       return "\(width)x\(height) visible=\(visible) title=\(label)"
     }
     func matches(_ expected: Screen) -> Bool {
-      guard visible else { return false }
-      if let title, !title.isEmpty { return title == expected.rawValue }
-      // First-run setup and permission repair have identical dimensions.
-      // A redacted window cannot establish that the saved profile was recognized.
-      guard expected != .repair else { return false }
-      return (462...580).contains(width) && (460...630).contains(height)
+      // Installer, setup and permission repair all use the same window size.
+      visible && title == expected.rawValue
     }
   }
 

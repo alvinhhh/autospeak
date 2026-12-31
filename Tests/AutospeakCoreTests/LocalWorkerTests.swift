@@ -94,6 +94,29 @@ import XCTest
         XCTAssertTrue(discarded)
     }
 
+    func testUnloadStopsAnIdleWorkerAfterASuccessfulReply() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        var config = AutospeakConfig()
+        config.usesLocalModel = true
+        let backend = LocalSuggestionBackend(config: config) {
+            let script = #"""
+                echo "$$" > "$1"
+                while read -r id line; do printf '%s\t["a quiet lake"]\n' "$id"; done
+                """#
+            return try LocalModelWorker(executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", script, "fixture", marker.path], timeout: .seconds(5))
+        }
+        defer { backend.unload() }
+        let reply = try await backend.generateSuggestions(for: request)
+        XCTAssertEqual(reply.suggestions.first?.text, "a quiet lake")
+        let pid = try XCTUnwrap(pid_t(try String(contentsOf: marker, encoding: .utf8).dropLast()))
+        XCTAssertGreaterThan(pid, 0)
+        XCTAssertEqual(kill(pid, 0), 0)
+        backend.unload()
+        try await waitFor { kill(pid, 0) == -1 && errno == ESRCH }
+    }
+
     func testUnloadStopsStalledHelperAndDescendantHoldingOutputOpen() async throws {
         let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: marker) }

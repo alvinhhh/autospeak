@@ -145,10 +145,17 @@ struct MenuTickSchedule {
       // A synchronous recheck owns the newer decision.
       guard started == reading else { return tracking }
     }
-    if self.access != access {
-      self.access = access
-      if let guide = guide() { guide.updateAccess(access) } else { session()?.access = access }
-      guard self.access == access else { return tracking }
+    // Settings takes its own reading when it opens. Reconcile that snapshot
+    // on every check, even if the menu saw the same result on its last poll.
+    let changed = self.access != access
+    self.access = access
+    if let guide = guide() {
+      guide.updateAccess(access)
+    } else if let session = session(), session.access != access {
+      session.access = access
+    }
+    guard self.access == access else { return tracking }
+    if changed {
       record("DeviceControl", access.accessibility ? "Device Control granted" : "Enable Device Control (Accessibility) in System Settings.")
       record("ScreenRecording", access.recording ? "Screen Recording granted" : "Enable Screen & System Audio Recording in System Settings.")
     }
