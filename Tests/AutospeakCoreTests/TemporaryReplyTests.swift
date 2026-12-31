@@ -180,6 +180,67 @@ import os
 }
 
 final class TemporaryReplyTests: XCTestCase {
+    @MainActor func testCycleAndTruncatedTabVerifyIdlePageBeforeFreezingReply() async throws {
+        for temporary in [false, true] {
+            for cycle in [false, true] {
+                for changed in [false, true] {
+                    let chat = ActiveChat()
+                    let c = chat.coordinator(enabled: temporary)
+                    let primaryHeld = expectation(description: "Primary request held")
+                    chat.primary.onHold = { _ in primaryHeld.fulfill() }
+                    let visible = expectation(description: "Reply visible")
+                    let observation = c.$isGhostVisible.first(where: { $0 }).sink { _ in visible.fulfill() }
+                    defer { observation.cancel(); chat.primary.finish() }
+                    let request = await chat.start(c)
+                    try await waitForEvents([primaryHeld])
+                    if !temporary {
+                        chat.primary.finish()
+                        await request.value
+                    }
+                    try await waitForEvents([visible])
+                    let token = try XCTUnwrap(c.displayedToken(forSuggestionAt: cycle ? 1 : 0))
+                    XCTAssertEqual(c.showingTemporaryReply, temporary)
+                    XCTAssertFalse(c.isCheckingPage)
+                    let checks = chat.checks
+                    let reads = chat.reads
+                    if changed {
+                        // The composer is unchanged and no notification or poll
+                        // has begun since the new incoming message arrived.
+                        chat.messages.append(.init("Never mind, I already picked one.", author: .other, id: "2"))
+                    }
+                    let action = await c.handleKeyEvent(.tab(modifiers: cycle ? .option : []),
+                                                        expectedToken: token, isGhostTruncated: true)
+                    XCTAssertEqual(chat.checks, checks + 1)
+                    XCTAssertEqual(chat.reads, reads)
+                    if changed {
+                        XCTAssertEqual(action, .passThrough)
+                        XCTAssertNil(c.currentBundle)
+                    } else if cycle {
+                        XCTAssertEqual(action, .consumeAndCycleSuggestion(newIndex: 1, text: token.text))
+                    } else {
+                        XCTAssertEqual(action, .consumeAndPreviewTruncated(index: 0, text: token.text))
+                    }
+                    chat.primary.finish()
+                    await request.value
+                    XCTAssertEqual(c.activeGhostText, !changed && cycle ? token.text : nil)
+                    XCTAssertEqual(c.previewedTruncatedSuggestion?.text, !changed && !cycle ? token.text : nil)
+                    XCTAssertEqual(c.isDetailsOpen, !changed && !cycle)
+                    XCTAssertFalse(c.showingTemporaryReply)
+                    XCTAssertFalse(c.isBusy)
+                    XCTAssertTrue(chat.inserted.isEmpty)
+                    XCTAssertEqual(chat.primary.calls, 1)
+                    if changed {
+                        chat.primary.replies[2] = "nice, which one?"
+                        await c.pollCaptureIfNeeded(incomingHint: true)
+                        XCTAssertEqual(chat.primary.calls, 2)
+                        XCTAssertEqual(c.activeGhostText, "nice, which one?")
+                        XCTAssertNotEqual(c.activeDisplayedToken, token)
+                    }
+                }
+            }
+        }
+    }
+
     @MainActor func testCycleAndTruncatedTabRecheckTemporaryReplyWhenTakingOverARead() async throws {
         enum Read: CaseIterable { case notification, provider, slot }
         enum Page: CaseIterable { case unchanged, answered, denied }
@@ -912,8 +973,10 @@ final class TemporaryReplyTests: XCTestCase {
                 chat.primary.finish()
                 try await chat.waitFor { chat.recheck != nil }
             }
+            let checks = chat.checks
             await c.handleKeyEvent(.tab(modifiers: action == "cycle" ? .option : []), expectedToken: token,
                                    isGhostTruncated: action == "expand")
+            XCTAssertEqual(chat.checks, checks + 1)
             chat.recheck?.resume()
             chat.recheck = nil
             chat.primary.finish()

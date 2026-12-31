@@ -129,10 +129,10 @@ final class TextInsertionService: TextInserting {
                              allowNewline: snapshot.axRole == "AXTextArea",
                              read: { current() ? readFocusedValue() : nil })
       }, verified: {
-        if key == kAXValueAttribute, let draft = snapshot.draft,
+        if key == kAXValueAttribute,
            let live = tracker.resolveVerifiedElement(for: snapshot, requireInlineTarget: false),
            CFEqual(live, field),
-           Self.shouldAdvanceCaret(draft: draft, expected: expected,
+           Self.shouldAdvanceCaret(draft: snapshot.draft, expected: expected,
                                    stillFocused: { Self.stillFocused(field) },
                                    read: { Self.readNativeInsertionState(field, role: snapshot.axRole) },
                                    canEdit: { !Task.isCancelled && !IsSecureEventInputEnabled() }) {
@@ -245,13 +245,13 @@ final class TextInsertionService: TextInserting {
   }
 
   static func shouldAdvanceCaret(
-    draft: String, expected: String, stillFocused: () -> Bool,
+    draft: String?, expected: String, stillFocused: () -> Bool,
     read: () -> NativeInsertionState?, canEdit: () -> Bool
   ) -> Bool {
     guard !Task.isCancelled, canEdit(), stillFocused(), !Task.isCancelled, canEdit(),
           let state = read(),
           state.characterCount == nil || state.characterCount == expected.utf16.count,
-          shouldAdvanceCaret(draft: draft, expected: expected, read: { state.value }, selection: { state.selection })
+          shouldAdvanceCaret(draft: draft ?? "", expected: expected, read: { state.value }, selection: { state.selection })
     else { return false }
     return !Task.isCancelled && canEdit()
   }
@@ -285,8 +285,10 @@ final class TextInsertionService: TextInserting {
         if key?.wasRejected == true { return .failed }
         guard key?.wasApplied != false else { continue }
         guard !Task.isCancelled, let value = read(), !Task.isCancelled else { return .failed }
-        if value == expected || (allowNewline && value == expected + "\n") { return .verified }
-        if value == draft || value == (draft ?? "") + "\n" { continue }
+        if value.utf16.elementsEqual(expected.utf16)
+          || (allowNewline && value.utf16.elementsEqual((expected + "\n").utf16)) { return .verified }
+        if let draft, value.utf16.elementsEqual(draft.utf16) { continue }
+        if value.utf16.elementsEqual(((draft ?? "") + "\n").utf16) { continue }
         if value.contains(where: { !$0.isWhitespace && $0 != "\u{feff}" && $0 != "\u{200b}" }) {
           return .editorChanged
         }

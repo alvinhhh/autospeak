@@ -2161,9 +2161,9 @@ import Foundation
         return machine.handle(event)
     }
 
-    /// The event tap can still hold the token for the visible preview while
-    /// another read has disabled new tokens. Only its exact action can take over.
-    private func verifyTemporaryTab(_ event: KeyboardStateMachine.KeyEvent, token: DisplayedSuggestionToken,
+    /// Verify the exact reply before freezing it, including when the event tap
+    /// still holds its token while another read has disabled new tokens.
+    private func verifyDisplayedTab(_ event: KeyboardStateMachine.KeyEvent, token: DisplayedSuggestionToken,
                                     truncated: Bool) async -> Bool {
         let index: Int
         switch keyAction(for: event, isGhostTruncated: truncated, canUseDisplayedReplies: true) {
@@ -2176,6 +2176,7 @@ import Foundation
         // Cancel the replacement, but keep Tab disarmed until our own check
         // finishes. A late notification must not complete this check for us.
         keepTemporaryReply(check: .tab)
+        pageCheck = .tab
         let verified = await verifyPendingReply(snapshot, generation: token.generationID, check: .tab)
         guard token.generationID == currentGenerationID, pageCheck == .tab else { return false }
         pageCheck = .idle
@@ -2236,7 +2237,7 @@ import Foundation
         if case .tab = event, let expectedToken {
             if isCheckingPage && isGhostVisible {
                 if showingTemporaryReply {
-                    guard await verifyTemporaryTab(event, token: expectedToken, truncated: isGhostTruncated)
+                    guard await verifyDisplayedTab(event, token: expectedToken, truncated: isGhostTruncated)
                     else { return .passThrough }
                     verifiedTab = true
                 } else {
@@ -2246,6 +2247,18 @@ import Foundation
             guard !Task.isCancelled, isGhostVisible, currentDisplayedTokens.contains(expectedToken) else { return .passThrough }
         }
         let action = keyAction(for: event, isGhostTruncated: isGhostTruncated)
+        switch action {
+        case .consumeAndPreviewTruncated(let index, _), .consumeAndCycleSuggestion(let index, _):
+            // These choices freeze the reply without going through insertion's
+            // page check. Verify even if no poll or notification has started.
+            if !verifiedTab {
+                guard let token = displayedToken(forSuggestionAt: index),
+                      expectedToken == nil || expectedToken == token,
+                      await verifyDisplayedTab(event, token: token, truncated: isGhostTruncated)
+                else { return .passThrough }
+            }
+        default: break
+        }
         switch action {
         case .consumeAndAcceptSuggestion(let index, let text):
             if let expectedToken {

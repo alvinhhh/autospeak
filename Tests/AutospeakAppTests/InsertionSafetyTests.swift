@@ -206,26 +206,50 @@ final class InsertionSafetyTests: XCTestCase {
   }
 
   @MainActor func testCaretRepairRejectsChangesDuringItsFinalFocusRead() {
-    let draft = "hello"
-    let expected = draft + " there"
-    let oldEnd = CFRange(location: draft.utf16.count, length: 0)
-    let original = TextInsertionService.NativeInsertionState(value: expected, selection: oldEnd)
-    let changes: [TextInsertionService.NativeInsertionState] = [
-      .init(value: expected + "!", selection: oldEnd),
-      .init(value: expected, selection: CFRange(location: 0, length: 0)),
-      .init(value: expected, selection: CFRange(location: 0, length: 2)),
-      .init(value: expected, selection: nil)
-    ]
-    for changed in changes {
-      var state = original
-      XCTAssertFalse(TextInsertionService.shouldAdvanceCaret(
-        draft: draft, expected: expected, stillFocused: {
-          state = changed
-          return true
-        }, read: { state }, canEdit: { true }))
+    for draft: String? in [nil, "hello"] {
+      let expected = (draft ?? "") + " there"
+      let oldEnd = CFRange(location: (draft ?? "").utf16.count, length: 0)
+      let original = TextInsertionService.NativeInsertionState(value: expected, selection: oldEnd)
+      let changes: [TextInsertionService.NativeInsertionState] = [
+        .init(value: expected + "!", selection: oldEnd),
+        .init(value: expected, selection: CFRange(location: draft == nil ? 1 : 0, length: 0)),
+        .init(value: expected, selection: CFRange(location: 0, length: 2)),
+        .init(value: expected, selection: CFRange(location: expected.utf16.count, length: 0)),
+        .init(value: expected, selection: nil)
+      ]
+      for changed in changes {
+        var state = original
+        XCTAssertFalse(TextInsertionService.shouldAdvanceCaret(
+          draft: draft, expected: expected, stillFocused: {
+            state = changed
+            return true
+          }, read: { state }, canEdit: { true }))
+      }
+      XCTAssertTrue(TextInsertionService.shouldAdvanceCaret(
+        draft: draft, expected: expected, stillFocused: { true }, read: { original }, canEdit: { true }))
     }
-    XCTAssertTrue(TextInsertionService.shouldAdvanceCaret(
-      draft: draft, expected: expected, stillFocused: { true }, read: { original }, canEdit: { true }))
+  }
+
+  @MainActor func testReadbackRequiresExactUTF16ForExpectedAndUnchangedDraftValues() async {
+    let expected = "café 👩‍💻"
+    let normalized = "cafe\u{301} 👩‍💻"
+    XCTAssertEqual(expected, normalized)
+    XCTAssertFalse(expected.utf16.elementsEqual(normalized.utf16))
+    for allowNewline in [false, true] {
+      let suffix = allowNewline ? "\n" : ""
+      let exact = await TextInsertionService.checkEdit(
+        expected: expected, draft: nil, key: nil, allowNewline: allowNewline,
+        delays: [.zero], read: { expected + suffix })
+      XCTAssertEqual(exact, .verified)
+      let changed = await TextInsertionService.checkEdit(
+        expected: expected, draft: nil, key: nil, allowNewline: allowNewline,
+        delays: [.zero], read: { normalized + suffix })
+      XCTAssertEqual(changed, .editorChanged)
+      let changedDraft = await TextInsertionService.checkEdit(
+        expected: expected + " tomorrow", draft: expected, key: nil, allowNewline: allowNewline,
+        delays: [.zero], read: { normalized + suffix })
+      XCTAssertEqual(changedDraft, .editorChanged)
+    }
   }
 
   @MainActor func testDelayedEmojiReplacementAfterContinuingADraftDoesNotRetryTheKey() async throws {
