@@ -168,6 +168,66 @@ final class InstagramBodyTests: XCTestCase {
     XCTAssertEqual(read.regions.allowed.count, 1)
   }
 
+  func testWideSentArticleCannotOfferItsCaptionOrPixelsAsIncoming() throws {
+    let question = Part.article([.text("What time works?")])
+      .framed(CGRect(x: 120, y: 230, width: 220, height: 26))
+    let frame = CGRect(x: 120, y: 310, width: 500, height: 220)
+    let picture = CGRect(x: 480, y: 318, width: 132, height: 164)
+    let caption = Part.text("At noon.").framed(CGRect(x: 480, y: 490, width: 132, height: 24))
+    let image = Part.image("").framed(picture)
+    for wide in [
+      Part.article([image, caption]),
+      Part.article([Part(children: [image, caption])], title: "At noon."),
+      Part.article([Part.image("Meeting place").framed(picture)]),
+      Part.article([image], title: "Meeting place"),
+      Part.article([caption]),
+      Part.article([Part.text("<unreadable>").framed(CGRect(x: 350, y: 318, width: 262, height: 24))],
+                   title: "<unreadable>")
+    ] {
+      let read = try readDirect([question, wide.framed(frame)])
+      XCTAssertEqual(read.page.messages.last?.author, .me)
+      XCTAssertEqual(read.regions.allowed.count, 1)
+      XCTAssertFalse(read.regions.allowed.contains { $0.frame.intersects(frame) })
+      var history = ConversationHistory()
+      let result = history.read(.init(transcript: "", page: read.page), identity: "direct",
+                                now: read.now, settings: .init())
+      XCTAssertTrue(history.latestIsOutgoing)
+      XCTAssertEqual(result.text, "[Other] What time works?")
+      XCTAssertEqual(history.voice.sampleCount, 0)
+    }
+  }
+
+  func testWideArticleKeepsTheWholeLineWhenItsLinkEndsOnTheRight() throws {
+    let frame = CGRect(x: 120, y: 310, width: 500, height: 48)
+    let message = Part.text("The menu is").framed(CGRect(x: 128, y: 318, width: 352, height: 24))
+    let link = Part.text("here").framed(CGRect(x: 480, y: 318, width: 132, height: 24))
+    let article = Part.article([message, Part("AXLink", children: [link])]).framed(frame)
+    let read = try readDirect([article])
+    XCTAssertEqual(read.page.messages.last?.author, .other)
+    XCTAssertEqual(read.page.messages.last?.text, "The menu is here")
+    XCTAssertEqual(read.regions.allowed.count, 1)
+  }
+
+  func testWideArticleWithPhotoAndTextOnOppositeSidesExposesNeither() throws {
+    let frame = CGRect(x: 120, y: 310, width: 500, height: 220)
+    let photo = Part.image("<unreadable>").framed(CGRect(x: 480, y: 318, width: 132, height: 164))
+    let caption = Part.text("<unreadable>").framed(CGRect(x: 128, y: 490, width: 132, height: 24))
+    let article = Part.article([photo, caption], title: "<unreadable>").framed(frame)
+    let read = try readDirect([article])
+    XCTAssertTrue(read.page.messages.isEmpty)
+    XCTAssertTrue(read.regions.allowed.isEmpty)
+  }
+
+  func testWideIncomingArticleKeepsAnAlignedPhotoAndCaption() throws {
+    let frame = CGRect(x: 120, y: 310, width: 500, height: 220)
+    let image = Part.image("").framed(CGRect(x: 128, y: 318, width: 132, height: 164))
+    let caption = Part.text("At noon?").framed(CGRect(x: 128, y: 490, width: 132, height: 24))
+    let read = try readDirect([Part.article([image, caption]).framed(frame)])
+    XCTAssertEqual(read.page.messages.last?.author, .other)
+    XCTAssertEqual(read.page.messages.last?.text, "At noon?")
+    XCTAssertEqual(read.regions.allowed.count, 1)
+  }
+
   func testUncaptionedAvatarsPreviewsAndUnverifiedImagesDoNotBecomeTargets() throws {
     let question = Part.article([.text("What time works?")])
       .framed(CGRect(x: 120, y: 230, width: 220, height: 26))

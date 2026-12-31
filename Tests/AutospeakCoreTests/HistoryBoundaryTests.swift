@@ -10,10 +10,15 @@ final class HistoryBoundaryTests: XCTestCase {
         return settings
     }
 
-    private func read(_ messages: [ChatMessage], into history: inout ConversationHistory)
+    private func read(_ messages: [ChatMessage], into history: inout ConversationHistory,
+                      preferences: ConversationPreferences? = nil)
         -> (text: String, summary: ContextSummary) {
         history.read(.init(transcript: "", page: .init(messages: messages)),
-                     identity: "chat", now: now, settings: settings)
+                     identity: "chat", now: now, settings: preferences ?? settings)
+    }
+
+    private func boundaryTail(count: Int = ConversationHistory.rowLimit - 1) -> [ChatMessage] {
+        (0..<count).map { ChatMessage("ok.", author: .other, id: "later-\($0)") }
     }
 
     func testPageReuseRequiresCurrentSettingsIdentityTimeAndExactRows() {
@@ -134,6 +139,106 @@ final class HistoryBoundaryTests: XCTestCase {
             var history = ConversationHistory()
             XCTAssertEqual(read([longLabel] + suffix, into: &history).text, "[Other] [REDACTED]")
             XCTAssertNil(history.checkedPage)
+        }
+    }
+
+    func testOverLimitPageScansTheCompleteDiscardedLabelWithoutRetainingText() {
+        let value = ChatMessage("'painted lantern'", author: .other, id: "value")
+        for parts in [["API KEY", ":"], ["secret", "is", "→"], ["password", "", ":", "\u{200D}"]] {
+            let heading = parts.map { ChatMessage($0, author: .unknown) }
+            var control = ConversationHistory()
+            XCTAssertEqual(read(heading + [value], into: &control).text, "[Other] [REDACTED]")
+
+            var history = ConversationHistory()
+            let result = read(heading + [value] + boundaryTail(), into: &history,
+                              preferences: ConversationPreferences())
+            XCTAssertTrue(result.text.hasPrefix("[Other] [REDACTED]\n"), "\(parts)")
+            XCTAssertFalse(result.text.contains(value.text))
+            XCTAssertEqual(result.summary.messageCount, ConversationHistory.rowLimit)
+            XCTAssertTrue(result.summary.limited)
+            XCTAssertNil(history.checkedPage)
+            XCTAssertFalse(history.permitsDetailsImage)
+            XCTAssertEqual(history.retainedRowTextBytes, 0)
+            XCTAssertFalse(history.turns.contains { $0.text.contains(value.text) })
+
+            // The new look-behind must still feed the existing split masks.
+            let restored = read([value] + boundaryTail(), into: &history,
+                                preferences: ConversationPreferences())
+            XCTAssertTrue(restored.text.hasPrefix("[Other] [REDACTED]\n"))
+            let edited = ChatMessage("'violet curtain'", author: .other, id: value.id)
+            let revised = read([edited] + boundaryTail(), into: &history,
+                               preferences: ConversationPreferences())
+            XCTAssertTrue(revised.text.hasPrefix("[Other] [REDACTED]\n"))
+            XCTAssertFalse(revised.text.contains(edited.text))
+            XCTAssertEqual(history.retainedRowTextBytes, 0)
+        }
+    }
+
+    func testEditingADiscardedMultirowLabelInvalidatesThePageCache() {
+        var history = ConversationHistory()
+        let value = ChatMessage("'painted lantern'", author: .other, id: "value")
+        let rest = [ChatMessage(":", author: .me, id: "separator"), value] + boundaryTail()
+        func page(_ heading: String) -> [ChatMessage] {
+            [ChatMessage(heading, author: .me, id: "heading")] + rest
+        }
+        let ordinary = page("PROP LABEL")
+        XCTAssertTrue(read(ordinary, into: &history, preferences: ConversationPreferences()).text.contains(value.text))
+        _ = read(ordinary, into: &history, preferences: ConversationPreferences())
+        XCTAssertTrue(history.reusedPage)
+
+        let sensitive = page("API KEY")
+        let edited = read(sensitive, into: &history, preferences: ConversationPreferences())
+        XCTAssertFalse(history.reusedPage)
+        XCTAssertTrue(edited.text.hasPrefix("[Other] [REDACTED]\n"))
+        XCTAssertFalse(edited.text.contains(value.text))
+        XCTAssertNil(history.checkedPage)
+        _ = read(sensitive, into: &history, preferences: ConversationPreferences())
+        XCTAssertTrue(history.reusedPage)
+    }
+
+    func testMediaChangesInDiscardedContextInvalidateThePrivacyScan() {
+        let value = ChatMessage("'painted lantern'", author: .other, id: "value")
+        let typed = ChatMessage("[Shared an image]", author: .other, id: "bridge")
+        let media = ChatMessage("", author: .other, id: "bridge", media: .image)
+        // Exercise an attachment on each side of the retained-row boundary.
+        for tailCount in [ConversationHistory.rowLimit - 3, ConversationHistory.rowLimit - 1] {
+            var history = ConversationHistory()
+            func page(_ bridge: ChatMessage) -> [ChatMessage] {
+                [ChatMessage("API KEY", author: .me, id: "heading"), bridge,
+                 ChatMessage(":", author: .me, id: "separator"), value] + boundaryTail(count: tailCount)
+            }
+            let before = read(page(typed), into: &history, preferences: ConversationPreferences())
+            XCTAssertTrue(before.text.contains(value.text))
+            let after = read(page(media), into: &history, preferences: ConversationPreferences())
+            XCTAssertFalse(history.reusedPage)
+            XCTAssertFalse(after.text.contains(value.text))
+            XCTAssertTrue(after.text.contains("[Other] [REDACTED]"))
+            if tailCount == ConversationHistory.rowLimit - 3 {
+                XCTAssertTrue(after.text.hasPrefix("[Other] [Shared an image]\n"))
+            }
+            XCTAssertNil(history.checkedPage)
+            XCTAssertEqual(history.retainedRowTextBytes, 0)
+        }
+    }
+
+    func testOverLimitPagesConcealTextWhenDiscardedContextExceedsEitherBound() {
+        let heading = [ChatMessage("API KEY", author: .unknown), ChatMessage(":", author: .unknown)]
+        let excessiveRows = heading + Array(repeating: ChatMessage("", author: .unknown),
+                                           count: ConversationHistory.rowLimit)
+        let excessiveBytes = heading + [ChatMessage(String(repeating: " ", count: 65 * 1_024), author: .unknown)]
+        let value = ChatMessage("'painted lantern'", author: .other, id: "value")
+        for context in [excessiveRows, excessiveBytes] {
+            var history = ConversationHistory()
+            let messages = context + [value] + boundaryTail()
+            let result = read(messages, into: &history, preferences: ConversationPreferences())
+            XCTAssertEqual(result.text, Array(repeating: "[Other] [REDACTED]",
+                                             count: ConversationHistory.rowLimit).joined(separator: "\n"))
+            XCTAssertTrue(result.summary.limited)
+            XCTAssertNil(history.checkedPage)
+            XCTAssertFalse(history.permitsDetailsImage)
+            XCTAssertEqual(history.retainedRowTextBytes, 0)
+            _ = read(messages, into: &history, preferences: ConversationPreferences())
+            XCTAssertTrue(history.reusedPage)
         }
     }
 }

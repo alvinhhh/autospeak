@@ -126,13 +126,106 @@ final class MessagesHistoryRegressionTests: XCTestCase {
     }
     for clock in ["99:99", "24:00", "00:30 AM", "13:30 PM", "1:60 AM", "123:45",
                   "see you at 18:13", "a reminder 01:30", "18:13 trailing", "not a clock",
-                  "2026-02-30 01:30", "03/04/26 01:30"] {
+                  "2026-02-30 01:30"] {
       XCTAssertNil(dates.clockLabel(clock), clock)
       XCTAssertNil(dates.bubble("You, \(clock)"), clock)
       XCTAssertNil(dates.bubble("You, , \(clock)"), clock)
       XCTAssertNil(dates.bubble("Alice, body, \(clock)"), clock)
     }
     XCTAssertNil(dates.bubble("Alice, 01:30"))
+  }
+
+  func testAmbiguousDatedSentReplyAffectsDirectionWithoutAdmittingItsContent() throws {
+    let dates = try timestamps("2026-03-04T20:00:00Z")
+    for visible in [true, false] {
+      for timestamp in ["03/04/26 19:59", "03/04/2026, 7:59 PM"] {
+        for body in ["", "yes, secret reply, "] {
+          let items: [Item] = [
+            .separator("Today"), Item(description: "Alice, did you get this?, 19:58"),
+            Item(description: "Your iMessage, \(body)\(timestamp)", visible: visible)
+          ]
+          let result = try page(items, dates: dates)
+          XCTAssertEqual(result.messages.map(\.author), [.participant("alice"), .me])
+          XCTAssertEqual(result.messages.map(\.text), ["did you get this?", ""])
+          XCTAssertEqual(result.messages.first?.sentAt, try instant("2026-03-04T19:58:00Z"))
+          XCTAssertNil(result.messages.last?.sentAt)
+          XCTAssertFalse(result.containsOnlyIncomingMessages)
+          for includeUndated in [true, false] {
+            var settings = ConversationPreferences()
+            settings.includeUndatedVisible = includeUndated
+            var history = ConversationHistory()
+            let context = history.read(.init(transcript: "", page: result), identity: "fixture",
+                                       now: dates.now, settings: settings)
+            XCTAssertEqual(context.text, "[Speaker 1] did you get this?")
+            XCTAssertTrue(history.familiarPhrases.isEmpty)
+            XCTAssertTrue(history.latestIsOutgoing)
+            let followup = try page(items + [Item(description: "Alice, are you there?, 20:00")], dates: dates)
+            _ = history.read(.init(transcript: "", page: followup), identity: "fixture",
+                             now: dates.now, settings: settings)
+            XCTAssertFalse(history.latestIsOutgoing)
+          }
+        }
+      }
+    }
+  }
+
+  func testCommaDatedOldMessagesAndAttachmentsStayOutsideTheHistoryWindow() throws {
+    let dates = try timestamps()
+    let expected = try instant("2026-12-14T19:59:00Z")
+    for timestamp in ["Dec 14, 2026, 7:59 PM", "December 14, 2026 at 19:59", "Dec 14, 19:59",
+                      "Dec\u{00a0}14, 2026, 7:59 PM", "Dec 14, 2026\u{202f}at, 7:59 PM",
+                      "Dec 14,\u{202f}2026, 7:59 PM", "Dec 14, \u{200e}2026 AT,\u{00a0}7:59 PM"] {
+      let result = try page([
+        .separator("Today"),
+        Item(description: "Alice, old question, with commas, \(timestamp)"),
+        Item(description: "Alice, \(timestamp)"),
+        Item(description: "Your iMessage, \(timestamp)")
+      ], dates: dates)
+      XCTAssertEqual(result.messages.map(\.author), [.participant("alice"), .me], timestamp)
+      XCTAssertEqual(result.messages.map(\.text), ["old question, with commas", ""], timestamp)
+      XCTAssertEqual(result.messages.map(\.sentAt), [expected, expected], timestamp)
+      for includeUndated in [true, false] {
+        var settings = ConversationPreferences()
+        settings.historyMinutes = 60
+        settings.includeUndatedVisible = includeUndated
+        var history = ConversationHistory()
+        let context = history.read(.init(transcript: "", page: result), identity: "fixture",
+                                   now: dates.now, settings: settings)
+        XCTAssertEqual(context.text, "", timestamp)
+        XCTAssertTrue(history.familiarPhrases.isEmpty, timestamp)
+        XCTAssertFalse(history.latestIsOutgoing, timestamp)
+      }
+    }
+  }
+
+  func testReplyEndingInADateCannotMoveAnAnsweredQuestionOutOfOrder() throws {
+    let dates = try timestamps()
+    for body in ["Dec 14", "yes, Dec 14", "yes, December 14, 2026", "yes, 14/12/26", "yes, 2026-12-14"] {
+      for visible in [true, false] {
+        let items: [Item] = [
+          .separator("Today"), Item(description: "Alice, did you get this?, 19:58"),
+          Item(description: "Your iMessage, \(body), 19:59", visible: visible)
+        ]
+        let result = try page(items, dates: dates)
+        XCTAssertEqual(result.messages.map(\.author), [.participant("alice"), .me], body)
+        XCTAssertEqual(result.messages.map(\.sentAt), [try instant("2026-12-28T19:58:00Z"), nil], body)
+        XCTAssertEqual(result.messages.last?.text, "", body)
+        for includeUndated in [true, false] {
+          var settings = ConversationPreferences()
+          settings.includeUndatedVisible = includeUndated
+          var history = ConversationHistory()
+          let context = history.read(.init(transcript: "", page: result), identity: "fixture",
+                                     now: dates.now, settings: settings)
+          XCTAssertEqual(context.text, "[Speaker 1] did you get this?", body)
+          XCTAssertTrue(history.familiarPhrases.isEmpty)
+          XCTAssertTrue(history.latestIsOutgoing, body)
+          let followup = try page(items + [Item(description: "Alice, and tomorrow?, 20:00")], dates: dates)
+          _ = history.read(.init(transcript: "", page: followup), identity: "fixture",
+                           now: dates.now, settings: settings)
+          XCTAssertFalse(history.latestIsOutgoing)
+        }
+      }
+    }
   }
 
   func testOffscreenSentBubbleAfterAnEligibleQuestionOnlyAffectsDirectionDuringAFold() throws {
@@ -259,6 +352,19 @@ final class MessagesHistoryRegressionTests: XCTestCase {
     ], dates: dates)
     let expected: [Date?] = try [instant("2027-01-01T23:59:00Z"), instant("2027-01-02T00:01:00Z")]
     XCTAssertEqual(result.messages.map(\.sentAt), expected)
+    XCTAssertFalse(result.reachedReadLimit)
+  }
+
+  func testClockOnlySeparatorsMatchUnseparatedRowsAcrossMidnight() throws {
+    let dates = try timestamps("2027-01-02T00:05:00Z")
+    let before = Item(description: "Alice, before midnight, 23:59")
+    let after = Item(description: "Alice, after midnight, 00:01")
+    let control = try page([before, after], dates: dates)
+    let result = try page([.separator("23:59"), before, .separator("00:01"), after], dates: dates)
+    let expected: [Date?] = try [instant("2027-01-01T23:59:00Z"), instant("2027-01-02T00:01:00Z")]
+    XCTAssertEqual(result.messages.map(\.sentAt), expected)
+    XCTAssertEqual(result.messages.map(\.sentAt), control.messages.map(\.sentAt))
+    XCTAssertEqual(result.messages.map(\.text), ["before midnight", "after midnight"])
     XCTAssertFalse(result.reachedReadLimit)
   }
 }

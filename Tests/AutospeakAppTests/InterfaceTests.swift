@@ -344,6 +344,7 @@ final class InterfaceTests: XCTestCase {
         state.page = .privacy
         var aliases = config
         aliases.conversation.discordDisplayNames = ["Parker, Robin", "Sky 🌙", "The Stargazer at the Far End of the Blue Observatory on the Hill"]
+        aliases.conversation.discordServerNames = ["123456789012345678": ["Cedar"]]
         c.config = aliases
         try await render(window, "discord-nicknames-small", appearance: .darkAqua)
         window.setContentSize(SettingsView.size)

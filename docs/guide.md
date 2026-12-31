@@ -120,7 +120,9 @@ If the field is empty, check that the app is enabled in **Apps & Privacy** and t
 
 ### Autospeak replies to your own Discord messages
 
-Under **Apps & Privacy → Discord nicknames**, enter the name you use on each server. Autospeak treats exact matches as your messages. It can confuse people with the same name.
+In **Apps & Privacy → Discord nicknames**, enter your nickname. To match only one server, paste a channel link from that server or enter its ID, then click **Add**. Autospeak saves the server ID and nickname. Leaving the second field blank matches the name across Discord, including direct messages.
+
+Existing names still match across Discord. To limit one to a server, remove it and add it again with a channel link. Autospeak matches names exactly and can confuse two people with the same name in the same server.
 
 In v0.7.1, separate names with commas in **Other display names**. In builds with an **Add** button, enter one full name at a time, including any commas, and press Return.
 

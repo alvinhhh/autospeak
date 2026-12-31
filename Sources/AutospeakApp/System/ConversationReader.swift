@@ -177,6 +177,25 @@ struct DiscordPost<Element: ConversationElement> {
   }
 }
 
+enum DiscordServer {
+  static func id(_ value: String) -> String? {
+    guard (16...20).contains(value.utf8.count), value.first != "0",
+          value.utf8.allSatisfy({ (48...57).contains($0) }), UInt64(value) != nil else { return nil }
+    return value
+  }
+
+  static func fromInput(_ input: String) -> String? {
+    guard input.utf8.count <= 2048 else { return nil }
+    let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let server = id(value) { return server }
+    guard let route = PrivacyGuard.canonicalHTTPSOriginAndSegments(from: value),
+          ["discord.com", "www.discord.com", "canary.discord.com", "ptb.discord.com"].contains(route.host),
+          (3...4).contains(route.segments.count), route.segments[0] == "channels",
+          route.segments.dropFirst(2).allSatisfy({ id($0) != nil }) else { return nil }
+    return id(route.segments[1])
+  }
+}
+
 struct DiscordSource<Element: ConversationElement> {
   let profile: (element: Element.Handle, name: String)?
   /// The row above the page whose label names the sender of the first rows.
@@ -455,9 +474,10 @@ struct ConversationReader: Sendable {
     !name.isEmpty && name.count <= 80 && name == name.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  static func discordAuthor(_ name: String, profile: String?, settings: ConversationPreferences) -> ChatMessage.Author {
+  static func discordAuthor(_ name: String, profile: String?, settings: ConversationPreferences,
+                            serverNames: [String] = []) -> ChatMessage.Author {
     guard validDiscordName(name) else { return .unknown }
-    if name == profile || settings.discordDisplayNames.contains(name) { return .me }
+    if name == profile || settings.discordDisplayNames.contains(name) || serverNames.contains(name) { return .me }
     // A configured nickname proves a match, but cannot rule out the account's
     // normal display name when the profile in this document is unavailable.
     guard let profile, validDiscordName(profile) else { return .unknown }
@@ -634,12 +654,22 @@ struct ConversationReader: Sendable {
   struct DiscordGroup {
     let profile: String?
     let settings: ConversationPreferences
+    private let serverNames: [String]
     var author: ChatMessage.Author = .unknown
     private var previous: (index: Int, date: Date)?
 
-    init(profile: String?, settings: ConversationPreferences) {
+    init(profile: String?, settings: ConversationPreferences, server: String? = nil) {
       self.profile = profile
       self.settings = settings
+      serverNames = server.flatMap(DiscordServer.id).flatMap { settings.discordServerNames[$0] } ?? []
+    }
+
+    var canInherit: Bool {
+      profile != nil || !settings.discordDisplayNames.isEmpty || !serverNames.isEmpty
+    }
+
+    mutating func start(with name: String) {
+      author = discordAuthor(name, profile: profile, settings: settings, serverNames: serverNames)
     }
 
     mutating func read(_ row: (label: DiscordLabel, hasText: Bool)?, index: Int, sentAt: Date)
@@ -650,7 +680,7 @@ struct ConversationReader: Sendable {
         return (.unknown, false)
       }
       if case .sender(let name) = row.label {
-        author = discordAuthor(name, profile: profile, settings: settings)
+        start(with: name)
       } else if let previous, index != previous.index + 1 ||
                   !(0...discordGroupInterval).contains(sentAt.timeIntervalSince(previous.date)) {
         author = .unknown
@@ -846,17 +876,15 @@ struct ConversationReader: Sendable {
           let list = transcriptPane(discord: true) else { return unavailable }
     let channel = origin.segments[2]
     var source = DiscordSource<Node>(profile: discordProfile())
-    let profile = source.profile?.name
-    let canInherit = profile != nil || !anchor.settings.discordDisplayNames.isEmpty
     var regions = MessageRegions()
     let cutoff = anchor.settings.window > 0 ? dates.now.addingTimeInterval(-anchor.settings.window) : nil
     let children = list.children
-    var group = DiscordGroup(profile: profile, settings: anchor.settings)
+    var group = DiscordGroup(profile: source.profile?.name, settings: anchor.settings, server: origin.segments[1])
     let scan = Self.readDiscordRows(in: list, channel: channel, limit: limit, cutoff: cutoff) {
       index, node, id, sentAt, visible in
       let post = DiscordPost(node, id: id)
       // Only the first row can inherit a label from outside the selected page.
-      if source.messages.isEmpty, post?.label == .continuation, canInherit {
+      if source.messages.isEmpty, post?.label == .continuation, group.canInherit {
         let above = children[..<index].reversed().lazy.map { element -> DiscordHeader? in
           guard !Task.isCancelled else { return nil }
           let row = Node(element)
@@ -865,7 +893,7 @@ struct ConversationReader: Sendable {
           return DiscordHeader(id: prior.id, sentAt: prior.sentAt, label: label)
         }
         if let leader = Self.discordGroupLeader(above: above, first: sentAt) {
-          group.author = Self.discordAuthor(leader.name, profile: profile, settings: anchor.settings)
+          group.start(with: leader.name)
           source.leader = (children[index - 1 - leader.offset], "chat-messages-" + channel + "-" + leader.id,
                            leader.id, leader.name)
         }
@@ -888,16 +916,25 @@ struct ConversationReader: Sendable {
                             pane: list.frame, watch: .init(element: list.element), regions: regions)
   }
 
+  struct InstagramBody {
+    var text = ""
+    var frame: CGRect?
+    var uncaptionedImage: CGRect?
+    var directionOnly: ChatMessage.Author?
+  }
+
   /// An article's title can include the entire quoted message. Only use
   /// that title or its bounding box when every branch belongs to the body.
-  static func instagramBody<Element: ConversationElement>(_ article: Element)
-    -> (text: String, frame: CGRect?, uncaptionedImage: CGRect?) {
+  static func instagramBody<Element: ConversationElement>(_ article: Element, in list: CGRect? = nil)
+    -> InstagramBody {
     var leaves: [Element] = []
     var hasPreview = false
     var hasLink = false
     var remaining = 96
+    var textBounds = CGRect.null
+    var photoBounds = CGRect.null
 
-    func appendChildren(of parent: Element, depth: Int) -> Bool {
+    func appendChildren(of parent: Element, depth: Int, inLink: Bool = false) -> Bool {
       guard depth > 0, parent.children.count <= 32 else { return false }
       for child in parent.children {
         guard remaining > 0, !Task.isCancelled else { return false }
@@ -913,9 +950,17 @@ struct ConversationReader: Sendable {
         case "AXStaticText", "AXImage":
           guard node.children.isEmpty else { hasPreview = true; continue }
           leaves.append(node)
+          if list != nil, !node.frame.isEmpty, article.frame.contains(node.frame) {
+            if node.role == "AXStaticText" {
+              // Text and inline links may be separate fragments of one line.
+              textBounds = textBounds.union(node.frame)
+            } else if !inLink, node.frame.width >= 48, node.frame.height >= 48 {
+              photoBounds = photoBounds.union(node.frame)
+            }
+          }
         case "AXGroup", "AXLink":
           if node.role == "AXLink" { hasLink = true }
-          guard appendChildren(of: node, depth: depth - 1) else { return false }
+          guard appendChildren(of: node, depth: depth - 1, inLink: inLink || node.role == "AXLink") else { return false }
         default:
           hasPreview = true
         }
@@ -923,12 +968,23 @@ struct ConversationReader: Sendable {
       return true
     }
 
-    guard appendChildren(of: article, depth: 5) else { return ("", nil, nil) }
+    guard appendChildren(of: article, depth: 5) else { return .init() }
+    // A wide article can lean left even when its entire body is on the
+    // sent side. Check the same leaves before reading a flattened title or
+    // authorizing pixels. An avatar or a link preview cannot decide direction.
+    if let list {
+      let textSide = directAuthor(article: textBounds, list: list)
+      let photoSide = directAuthor(article: photoBounds, list: list)
+      if textSide == .me || photoSide == .me {
+        let conflict = !textBounds.isNull && !photoBounds.isNull && textSide != photoSide
+        return .init(directionOnly: conflict ? .unknown : .me)
+      }
+    }
     let title = hasPreview ? "" : article.string("AXTitle")
-    if !title.isEmpty { return (title, article.frame, nil) }
+    if !title.isEmpty { return .init(text: title, frame: article.frame) }
     var words: [String] = []
     for node in leaves {
-      guard !Task.isCancelled else { return ("", nil, nil) }
+      guard !Task.isCancelled else { return .init() }
       let value = node.string(node.role == "AXStaticText" ? "AXValue" : "AXDescription")
       if !value.isEmpty { words.append(value) }
     }
@@ -937,10 +993,10 @@ struct ConversationReader: Sendable {
     if words.isEmpty, !hasPreview, !hasLink, leaves.count == 1,
        let image = leaves.first, image.role == "AXImage",
        image.frame.size.width >= 48, image.frame.size.height >= 48, article.frame.contains(image.frame) {
-      return ("", nil, image.frame)
+      return .init(uncaptionedImage: image.frame)
     }
     let text = words.joined(separator: " ")
-    return (text, !hasPreview && !text.isEmpty ? article.frame : nil, nil)
+    return .init(text: text, frame: !hasPreview && !text.isEmpty ? article.frame : nil)
   }
 
   private func instagram() -> ConversationRead {
@@ -972,8 +1028,10 @@ struct ConversationReader: Sendable {
         continue
       }
       let visible = article.frame.height > 1 && article.frame.intersects(list.frame)
-      let body = Self.instagramBody(article)
-      let author = Self.directAuthor(article: article.frame, list: list.frame)
+      let side = Self.directAuthor(article: article.frame, list: list.frame)
+      let checkBody = side != .me && article.frame.maxX > list.frame.midX && row.frame.contains(article.frame)
+      let body = Self.instagramBody(article, in: checkBody ? list.frame : nil)
+      let author = body.directionOnly ?? side
       if collectRegions, visible {
         regions.record(row: row.frame, body: body.frame, author: author)
       }

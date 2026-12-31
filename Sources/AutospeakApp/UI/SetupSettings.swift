@@ -216,7 +216,7 @@ struct PrivacySettings: View {
     }
     if c.config.enabledApps.contains(.discord) {
       SettingsCard("Discord nicknames") {
-        DiscordNicknameList(names: $c.config.conversation.discordDisplayNames)
+        DiscordNicknameList(preferences: $c.config.conversation)
       }
     }
     SettingsCard("Excluded titles and URLs") {
@@ -235,7 +235,7 @@ struct DiscordNicknameEntry {
   static let maximumLength = 80
 
   enum Issue: Equatable {
-    case empty, surroundingWhitespace, controlCharacters, tooLong, duplicate, limitReached
+    case empty, surroundingWhitespace, controlCharacters, tooLong, invalidServer, duplicate, limitReached
 
     var message: String {
       switch self {
@@ -243,6 +243,7 @@ struct DiscordNicknameEntry {
       case .surroundingWhitespace: "Remove spaces at the start or end."
       case .controlCharacters: "Use a nickname without line breaks or control characters."
       case .tooLong: "Use 80 characters or fewer."
+      case .invalidServer: "Enter a Discord channel link or a numeric server ID."
       case .duplicate: "This nickname is already added."
       case .limitReached: "Remove a nickname before adding another (20 maximum)."
       }
@@ -250,9 +251,10 @@ struct DiscordNicknameEntry {
   }
 
   var text = ""
+  var server = ""
   private(set) var attemptedAdd = false
 
-  func issue(in names: [String]) -> Issue? {
+  func issue(in preferences: ConversationPreferences) -> Issue? {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return .empty }
     if text != trimmed { return .surroundingWhitespace }
@@ -260,65 +262,107 @@ struct DiscordNicknameEntry {
       return .controlCharacters
     }
     if text.count > Self.maximumLength { return .tooLong }
-    if names.contains(text) { return .duplicate }
-    if names.count >= Self.maximumCount { return .limitReached }
+    let scoped = preferences.discordServerNames
+    if preferences.discordDisplayNames.contains(text) { return .duplicate }
+    if !server.isEmpty {
+      guard let id = DiscordServer.fromInput(server) else { return .invalidServer }
+      if scoped[id]?.contains(text) == true { return .duplicate }
+    } else if scoped.values.contains(where: { $0.contains(text) }) {
+      return .duplicate
+    }
+    if Self.count(in: preferences) >= Self.maximumCount { return .limitReached }
     return nil
   }
 
-  mutating func add(to names: inout [String]) -> Bool {
+  static func count(in preferences: ConversationPreferences) -> Int {
+    preferences.discordServerNames.values.reduce(preferences.discordDisplayNames.count) { $0 + $1.count }
+  }
+
+  mutating func add(to preferences: inout ConversationPreferences) -> Bool {
     attemptedAdd = true
-    guard issue(in: names) == nil else { return false }
-    names.append(text)
+    guard issue(in: preferences) == nil else { return false }
+    if server.isEmpty {
+      preferences.discordDisplayNames.append(text)
+    } else {
+      guard let id = DiscordServer.fromInput(server) else { return false }
+      preferences.discordServerNames[id, default: []].append(text)
+      // Keep the selected server for the next entry, without retaining the URL.
+      server = id
+    }
     text = ""
     attemptedAdd = false
     return true
   }
+
+  static func remove(_ name: String, at index: Int, server: String?, from preferences: inout ConversationPreferences) {
+    var names = server.map { preferences.discordServerNames[$0] ?? [] } ?? preferences.discordDisplayNames
+    guard names.indices.contains(index), names[index] == name else { return }
+    names.remove(at: index)
+    if let server {
+      preferences.discordServerNames[server] = names.isEmpty ? nil : names
+    } else {
+      preferences.discordDisplayNames = names
+    }
+  }
 }
 
 struct DiscordNicknameList: View {
-  @Binding var names: [String]
+  @Binding var preferences: ConversationPreferences
   @State private var entry = DiscordNicknameEntry()
   @FocusState private var editing: Bool
 
   private func add() {
-    var updated = names
-    if entry.add(to: &updated) { names = updated }
+    var updated = preferences
+    if entry.add(to: &updated) { preferences = updated }
     editing = true
+  }
+
+  private func rows(_ names: [String], server: String? = nil) -> some View {
+    ForEach(Array(names.enumerated()), id: \.offset) { index, name in
+      HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(verbatim: name).fixedSize(horizontal: false, vertical: true)
+          Text(server.map { "Server \($0)" } ?? "All of Discord").font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        Button {
+          DiscordNicknameEntry.remove(name, at: index, server: server, from: &preferences)
+        } label: {
+          Image(systemName: "minus.circle").frame(width: 22, height: 22)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Remove Discord nickname \(name)" + (server.map { " from server \($0)" } ?? ""))
+        .help("Remove nickname")
+      }
+    }
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      SettingsHint("Add nicknames you use on servers. Autospeak treats these names as yours.")
+      SettingsHint("Autospeak treats exact matches as your messages. Paste a channel link to limit a nickname to one server.")
+      TextField("Server nickname", text: $entry.text)
+        .textFieldStyle(.roundedBorder)
+        .accessibilityLabel("Discord server nickname")
+        .focused($editing)
+        .onSubmit(add)
       HStack(spacing: 8) {
-        TextField("Server nickname", text: $entry.text)
+        TextField("Channel link or server ID (optional)", text: $entry.server)
           .textFieldStyle(.roundedBorder)
-          .accessibilityLabel("Discord server nickname")
-          .focused($editing)
+          .accessibilityLabel("Channel link or server ID (optional)")
           .onSubmit(add)
         Button("Add", action: add).accessibilityLabel("Add Discord nickname")
       }
-      if let issue = entry.issue(in: names), !entry.text.isEmpty || entry.attemptedAdd {
+      if let issue = entry.issue(in: preferences), !entry.text.isEmpty || entry.attemptedAdd {
         Text(issue.message).font(.callout).foregroundStyle(.red)
           .fixedSize(horizontal: false, vertical: true)
-      } else if !entry.text.isEmpty {
-        SettingsHint("Press Return or click Add to save this nickname.")
-      } else if names.count >= DiscordNicknameEntry.maximumCount {
+      } else if !entry.text.isEmpty && entry.server.isEmpty {
+        SettingsHint("This nickname will match across Discord.")
+      } else if DiscordNicknameEntry.count(in: preferences) >= DiscordNicknameEntry.maximumCount {
         SettingsHint(DiscordNicknameEntry.Issue.limitReached.message)
       }
-      ForEach(Array(names.enumerated()), id: \.offset) { index, name in
-        HStack(spacing: 8) {
-          Text(verbatim: name).frame(maxWidth: .infinity, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-          Button {
-            guard names.indices.contains(index), names[index] == name else { return }
-            names.remove(at: index)
-          } label: {
-            Image(systemName: "minus.circle").frame(width: 22, height: 22)
-          }
-          .buttonStyle(.borderless)
-          .accessibilityLabel("Remove Discord nickname \(name)")
-          .help("Remove nickname")
-        }
+      rows(preferences.discordDisplayNames)
+      ForEach(preferences.discordServerNames.keys.sorted(), id: \.self) { server in
+        rows(preferences.discordServerNames[server] ?? [], server: server)
       }
     }
     .padding(.vertical, 12)

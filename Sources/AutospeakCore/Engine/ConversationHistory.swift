@@ -14,6 +14,7 @@ public struct ConversationPreferences: Codable, Equatable, Sendable {
     private var instant: Bool?
     private var personalize: Bool?
     private var names: [String]?
+    private var serverNames: [String: [String]]?
     private var emptyPause: TimeInterval?
     private var localPause: TimeInterval?
     private var localTypingPause: TimeInterval?
@@ -51,6 +52,12 @@ public struct ConversationPreferences: Codable, Equatable, Sendable {
     public var discordDisplayNames: [String] {
         get { names ?? [] }
         set { names = Array(newValue.prefix(20)) }
+    }
+    /// Global names keep the original settings key. Server entries contain only
+    /// the selected server ID and names, never a pasted channel or message URL.
+    public var discordServerNames: [String: [String]] {
+        get { serverNames ?? [:] }
+        set { serverNames = newValue.isEmpty ? nil : newValue }
     }
 
     public init() {}
@@ -368,8 +375,31 @@ struct ConversationHistory {
     private let privacy = PrivacyGuard()
     private var redactions = HistoryRedactions()
 
+    // Readers normally supply at most rowLimit rows. On larger supplied
+    // pages, keep complete row boundaries while bounding the extra scan.
+    // If context cannot be checked in full, conceal the retained text.
+    private static func privacyLookBehind(in messages: ArraySlice<ChatMessage>) -> (text: String?, complete: Bool) {
+        guard !messages.isEmpty else { return (nil, true) }
+        guard messages.count <= rowLimit else { return (nil, false) }
+        var remaining = 64 * 1_024
+        var texts: [String] = []
+        texts.reserveCapacity(messages.count)
+        var hasText = false
+        for message in messages {
+            let raw = message.textForPrivacyScan
+            let size = raw.utf8.count
+            guard size < remaining else { return (nil, false) }
+            remaining -= size + 1
+            let cleaned = PromptSanitizer.sanitizeSingleLinePreserveEmoji(raw)
+            let text = PrivacyGuard.hasVisibleText(cleaned) ? cleaned : ""
+            texts.append(text)
+            hasText = hasText || !text.isEmpty
+        }
+        return (hasText ? texts.joined(separator: "\n") : nil, true)
+    }
+
     // Length-prefix every field. A chat message can contain any separator.
-    private static func digest(_ page: ConversationPage, precedingText: String?) -> SHA256.Digest {
+    private static func digest(_ page: ConversationPage, completeLookBehind: Bool) -> SHA256.Digest {
         // Reuse one fixed-size block. Large fields can go directly to CryptoKit.
         return withUnsafeTemporaryAllocation(byteCount: 8192, alignment: 8) { buffer in
             var hash = SHA256()
@@ -404,7 +434,17 @@ struct ConversationHistory {
             }
             byte(page.reachedReadLimit ? 1 : 0)
             number(UInt64(page.messages.count))
-            if page.messages.count > rowLimit { append(precedingText ?? "") }
+            if page.messages.count > rowLimit {
+                byte(completeLookBehind ? 1 : 0)
+                if completeLookBehind {
+                    // Discarded metadata cannot affect the reply, but every
+                    // scanned byte, row break and media boundary can.
+                    for row in page.messages.dropLast(rowLimit) {
+                        byte(row.media?.rawValue ?? 0)
+                        append(row.textForPrivacyScan)
+                    }
+                }
+            }
             for row in page.messages.suffix(rowLimit) {
                 switch row.author {
                 case .me: byte(1)
@@ -526,12 +566,9 @@ struct ConversationHistory {
 
         lastScreenText = nil
         let pageRows = page.messages.suffix(Self.rowLimit)
-        // Use only the nearest preceding text already in this page to
-        // protect split values. It never enters the reply or style history.
-        let precedingText = page.messages[..<pageRows.startIndex].last {
-            PrivacyGuard.hasVisibleText($0.textForPrivacyScan)
-        }?.text
-        let digest = Self.digest(page, precedingText: precedingText)
+        // This temporary context never enters the reply or retained rows.
+        let lookBehind = Self.privacyLookBehind(in: page.messages[..<pageRows.startIndex])
+        let digest = Self.digest(page, completeLookBehind: lookBehind.complete)
         if let cached = pageCache, cached.settings == settings, cached.valid.contains(now), cached.digest == digest {
             if page.verifyUnchanged != nil, !onlyVisible, page.messages.allSatisfy({ $0.sentAt != nil }) {
                 verifiedInterval = cached.valid
@@ -565,8 +602,8 @@ struct ConversationHistory {
             let text = PromptSanitizer.sanitizeSingleLinePreserveEmoji(message.textForPrivacyScan)
             return PrivacyGuard.hasVisibleText(text) ? text : ""
         }
-        if let precedingText {
-            texts.insert(PromptSanitizer.sanitizeSingleLinePreserveEmoji(precedingText), at: 0)
+        if let precedingText = lookBehind.text {
+            texts.insert(precedingText, at: 0)
         }
         let pageTexts = texts.suffix(pageRows.count)
         var incoming: [Row] = []
@@ -623,8 +660,16 @@ struct ConversationHistory {
         // An attachment or an empty row at the read limit provides no
         // evidence that the first number wasn't preceded by a hidden label.
         let firstText = clipped ? texts.firstIndex(where: { !$0.isEmpty }) : nil
-        let sensitive = previouslyChecked?.digest == digest && prefix.isEmpty && scan.count == texts.count
-            ? [] : redactions.sensitiveRanges(in: scan, using: privacy.sensitiveRanges(in:))
+        let sensitive: [NSRange]
+        if !lookBehind.complete {
+            // An earlier label or private-key header may span all omitted
+            // context. Use the normal masking and fingerprint retention.
+            let length = scan.reduce(0) { $0 + $1.utf16.count + 1 } - 1
+            sensitive = length > 0 ? [NSRange(location: 0, length: length)] : []
+        } else {
+            sensitive = previouslyChecked?.digest == digest && prefix.isEmpty && scan.count == texts.count
+                ? [] : redactions.sensitiveRanges(in: scan, using: privacy.sensitiveRanges(in:))
+        }
         var remaining = sensitive[...]
         let priorMasks = MaskIndex(recentMasks, rows: rows)
         var offset = scan.count > pageRows.count ? scan[0].utf16.count + 1 : 0

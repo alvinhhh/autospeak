@@ -73,6 +73,40 @@ final class MessagesDayTests: XCTestCase {
     ])
   }
 
+  func testClockOnlySeparatorsLeaveReverseMidnightRolloverUnconstrained() throws {
+    for zone in ["UTC", "Asia/Kathmandu"] {
+      let calendar = try calendar(zone)
+      let now = try date(2027, 1, 2, 0, 5, in: calendar)
+      let dates = MessageTimestamps(now: now, calendar: calendar)
+      var day = MessageTimestamps.Day.unspecified
+      let input: [ClockRow] = ["23:59", "00:01", "11:59 PM", "12:01 AM"].map { clock in
+        day = dates.messageDay(after: clock, inheriting: day)
+        return (clock, day)
+      }
+      let actual = try page(input, using: dates, now: now)
+      XCTAssertEqual(actual, try [
+        date(2026, 12, 31, 23, 59, in: calendar), date(2027, 1, 1, 0, 1, in: calendar),
+        date(2027, 1, 1, 23, 59, in: calendar), date(2027, 1, 2, 0, 1, in: calendar)
+      ], zone)
+    }
+  }
+
+  func testClockOnlySeparatorsPreserveKnownAndUncertainDays() throws {
+    let calendar = try calendar("UTC")
+    let now = try date(2027, 1, 2, 0, 5, in: calendar)
+    let dates = MessageTimestamps(now: now, calendar: calendar)
+    let yesterday = dates.messageDay(after: "Yesterday", inheriting: .unspecified)
+    for caption in ["23:59", "00:01", "11:59 PM"] {
+      let known = dates.messageDay(after: caption, inheriting: yesterday)
+      XCTAssertEqual(dates.parse("23:59", inheriting: known), try date(2027, 1, 1, 23, 59, in: calendar), caption)
+      for uncertain in [MessageTimestamps.Day.invalid,
+                        dates.messageDay(after: "03/04/26", inheriting: .unspecified)] {
+        let day = dates.messageDay(after: caption, inheriting: uncertain)
+        XCTAssertNil(dates.parse("00:01", inheriting: day), caption)
+      }
+    }
+  }
+
   func testLosAngelesFoldRechecksTheSameClockAfterUpperBoundChanges() throws {
     let calendar = try calendar("America/Los_Angeles")
     let utc = try self.calendar("UTC")

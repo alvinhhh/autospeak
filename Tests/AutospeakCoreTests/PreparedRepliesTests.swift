@@ -953,6 +953,34 @@ final class PreparedRepliesTests: XCTestCase {
         }
     }
 
+    @MainActor func testChangingDiscordServerNamesDropsLateRepliesAndPersistsOnlyTheNewScope() async throws {
+        let names = ["123456789012345678": ["Sky"]]
+        for remove in [false, true] {
+            let chat = ReturnChat(), c = chat.coordinator()
+            if remove { c.config.conversation.discordServerNames = names }
+            let pending = try await chat.startSlowRequest(c)
+            c.leaveForAnotherApp()
+            let updated = remove ? [:] : names
+            c.config.conversation.discordServerNames = updated
+            chat.release()
+            await pending.value
+            XCTAssertEqual(chat.cancelled, 1)
+            XCTAssertNil(c.activeSnapshot)
+            XCTAssertNil(c.activeGhostText)
+            XCTAssertEqual(c.preparedReplyCount, 0)
+            let saved = try JSONEncoder().encode(c.config)
+            let reloaded = try JSONDecoder().decode(AutospeakConfig.self, from: saved)
+            XCTAssertEqual(reloaded.conversation.discordServerNames, updated)
+            let next = AutospeakCoordinator(config: reloaded, backend: chat, capturer: chat, inserter: chat)
+            XCTAssertNil(next.activeSnapshot)
+            XCTAssertEqual(next.preparedReplyCount, 0)
+            await next.handleFocusUpdate(composerFixture())
+            await next.pollCaptureIfNeeded()
+            XCTAssertEqual(chat.requests.count, 2)
+            XCTAssertEqual(next.activeGhostText, "choice 2")
+        }
+    }
+
     @MainActor func testTypingDuringReturnOnlyReusesAnExactPrefixAfterFreshRead() async throws {
         for path in 0...4 {
             let chat = ReturnChat(), c = chat.coordinator()

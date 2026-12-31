@@ -4,7 +4,8 @@ import AutospeakCore
 /// Parsers only receive timestamp labels or the accessibility description of a message row.
 struct MessageTimestamps {
   let now: Date
-  var calendar = Calendar.current
+  let calendar: Calendar
+  private let monthIndex: MonthIndex
   private static let timePattern = #"(?i)(?<![0-9])([0-9]{1,2}):([0-9]{2})(?:\s*([ap])\.?m\.?)?$"#
   private static let time = try! NSRegularExpression(pattern: timePattern)
   private static let namedDay = try! NSRegularExpression(
@@ -12,6 +13,33 @@ struct MessageTimestamps {
   private static let months = ["january", "february", "march", "april", "may", "june",
                                "july", "august", "september", "october", "november", "december"]
   private static let weekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+
+  // Most reads use the same calendar. Refresh the lookup for a different
+  // locale or calendar instead of rebuilding it on every conversation check.
+  private static let defaultCalendar = Calendar.current
+  private static let defaultMonths = indexMonths(in: defaultCalendar)
+
+  init(now: Date, calendar: Calendar = .current) {
+    self.now = now
+    self.calendar = calendar
+    monthIndex = calendar == Self.defaultCalendar ? Self.defaultMonths : Self.indexMonths(in: calendar)
+  }
+
+  private struct MonthIndex {
+    let numbers: [String: Set<Int>]
+    let initials: Set<UInt8>
+  }
+
+  private static func indexMonths(in calendar: Calendar) -> MonthIndex {
+    var numbers: [String: Set<Int>] = [:]
+    for names in [calendar.monthSymbols, calendar.shortMonthSymbols, Self.months, Self.months.map({ String($0.prefix(3)) })] {
+      for (index, name) in names.enumerated() {
+        numbers[Self.symbol(name), default: []].insert(index + 1)
+      }
+    }
+    let initials = numbers.keys.flatMap { [$0.utf8.first, $0.uppercased().utf8.first].compactMap { $0 } }
+    return MonthIndex(numbers: numbers, initials: Set(initials))
+  }
 
   static func discordID(_ raw: String, inChannel channel: String) -> (id: String, sentAt: Date)? {
     guard !channel.isEmpty, channel.count <= 20,
@@ -26,7 +54,7 @@ struct MessageTimestamps {
   }
 
   enum Day {
-    case unspecified, known(Date), invalid
+    case unspecified, known(Date), invalid, ambiguous
 
     static func explicit(_ date: Date?) -> Day {
       date.map(Day.known) ?? .invalid
@@ -80,7 +108,15 @@ struct MessageTimestamps {
   /// Validate the label independently of the date. A valid clock may have
   /// two possible times or none on the day the clocks change.
   func clockLabel(_ raw: String) -> Clock? {
-    if let clock = Self.shortClock(raw) { return clock }
+    guard let label = timestampLabel(raw) else { return nil }
+    switch label.day {
+    case .unspecified, .known: return label.clock
+    case .invalid, .ambiguous: return nil
+    }
+  }
+
+  private func timestampLabel(_ raw: String) -> (clock: Clock, day: Day)? {
+    if let clock = Self.shortClock(raw) { return (clock, .unspecified) }
     let value = PromptSanitizer.sanitizeSingleLinePreserveEmoji(raw).lowercased()
     guard value.count <= 80,
           let match = Self.time.firstMatch(in: value, range: NSRange(location: 0, length: value.utf16.count)),
@@ -94,13 +130,17 @@ struct MessageTimestamps {
       hour = hour % 12 + (value[marker] == "p" ? 12 : 0)
     }
     let prefix = Self.dayPrefix(value, before: range.lowerBound)
-    if prefix.isEmpty { return Clock(hour: hour, minute: minute, day: nil) }
-    guard case .known(let date) = parseDay(prefix) else { return nil }
-    return Clock(hour: hour, minute: minute, day: date)
+    if prefix.isEmpty { return (Clock(hour: hour, minute: minute, day: nil), .unspecified) }
+    let day = parseDay(prefix)
+    switch day {
+    case .unspecified: return nil
+    case .known(let date): return (Clock(hour: hour, minute: minute, day: date), day)
+    case .invalid, .ambiguous: return (Clock(hour: hour, minute: minute, day: nil), day)
+    }
   }
 
   /// A separator can establish the day even when its clock falls in a DST fold
-  /// or lies ahead of now. Unrelated captions leave the previous day intact.
+  /// or lies ahead of now. Clock-only and unrelated captions retain the previous day.
   func messageDay(after caption: String, inheriting previous: Day) -> Day {
     let value = PromptSanitizer.sanitizeSingleLinePreserveEmoji(caption).lowercased()
     guard !value.isEmpty, value.count <= 80 else { return previous }
@@ -108,10 +148,7 @@ struct MessageTimestamps {
     if let match = Self.time.firstMatch(in: value, range: NSRange(location: 0, length: value.utf16.count)),
        let range = Range(match.range, in: value) {
       label = Self.dayPrefix(value, before: range.lowerBound)
-      if label.isEmpty {
-        guard case .unspecified = previous, let date = parse(value) else { return previous }
-        return .known(date)
-      }
+      if label.isEmpty { return previous }
     }
     let day = parseDay(label)
     if case .unspecified = day { return previous }
@@ -136,7 +173,7 @@ struct MessageTimestamps {
     switch effectiveDay {
     case .known(let date): base = date
     case .unspecified: base = upper
-    case .invalid: return nil
+    case .invalid, .ambiguous: return nil
     }
     if let midnight = ordinaryMidnight(base) {
       let date = midnight.addingTimeInterval(TimeInterval(parts.hour * 3600 + parts.minute * 60))
@@ -204,17 +241,15 @@ struct MessageTimestamps {
       // Both common day/month orders must agree, or only one may be valid.
       let candidates = Set([civilDate(year: year, month: first, day: second),
                             civilDate(year: year, month: second, day: first)].compactMap { $0 })
-      guard candidates.count == 1, let date = candidates.first else { return .invalid }
+      guard let date = candidates.first else { return .invalid }
+      guard candidates.count == 1 else { return .ambiguous }
       return .known(date)
     }
     guard let match = Self.namedDay.firstMatch(in: label, range: NSRange(location: 0, length: label.utf16.count)),
           let monthRange = Range(match.range(at: 1), in: label),
           let dayRange = Range(match.range(at: 2), in: label), let day = Self.decimal(label[dayRange]) else { return .unspecified }
     let monthLabel = Self.symbol(String(label[monthRange]))
-    let names = [calendar.monthSymbols, calendar.shortMonthSymbols,
-                 Self.months, Self.months.map { String($0.prefix(3)) }]
-    let months = Set(names.compactMap { $0.firstIndex(where: { Self.symbol($0) == monthLabel }).map { $0 + 1 } })
-    guard let month = months.first else { return .unspecified }
+    guard let months = monthIndex.numbers[monthLabel], let month = months.first else { return .unspecified }
     guard months.count == 1 else { return .invalid }
     if let yearRange = Range(match.range(at: 3), in: label), let year = Self.decimal(label[yearRange]) {
       return .explicit(civilDate(year: year, month: month, day: day))
@@ -247,6 +282,8 @@ struct MessageTimestamps {
     let text: String
     let author: ChatMessage.Author
     let clock: Clock
+    var directionOnly = false
+    var separatedDay = false
   }
 
   typealias Row = (bubble: Bubble, day: Day, visible: Bool)
@@ -275,8 +312,23 @@ struct MessageTimestamps {
     }
     var messages: [ChatMessage] = []
     messages.reserveCapacity(rows.count)
-    for (bubble, day, visible) in rows.reversed() {
-      let date = resolve(bubble.clock, inheriting: day, before: upper, ordinaryMidnight: midnight)
+    for index in rows.indices.reversed() {
+      let (bubble, day, visible) = rows[index]
+      let date = bubble.directionOnly ? nil :
+        resolve(bubble.clock, inheriting: day, before: upper, ordinaryMidnight: midnight)
+      // "yes, Dec 14, 19:59" may be a reply ending in a date. If the
+      // inferred date predates the preceding dated row, keep only the send
+      // direction. Don't move the whole conversation back to that day.
+      if bubble.separatedDay, bubble.author == .me, let date, index > 0 {
+        let prior = rows[index - 1]
+        let anchor = prior.bubble.clock.day.map(Day.known) ?? prior.day
+        if case .known = anchor, !prior.bubble.directionOnly,
+           let preceding = resolve(prior.bubble.clock, inheriting: anchor, before: now, ordinaryMidnight: midnight),
+           preceding > date {
+          messages.append(ChatMessage("", author: .me, visible: visible))
+          continue
+        }
+      }
       if let date { upper = date }
       messages.append(ChatMessage(bubble.text, author: bubble.author, sentAt: date, visible: visible))
     }
@@ -292,27 +344,84 @@ struct MessageTimestamps {
     func separator(at comma: String.Index?) -> Range<String.Index>? {
       guard let comma, let start = comma.samePosition(in: description) else { return nil }
       let space = bytes.index(after: comma)
-      guard space != bytes.endIndex, bytes[space] == UInt8(ascii: " "),
-            let end = bytes.index(after: space).samePosition(in: description) else { return nil }
+      guard space != bytes.endIndex else { return nil }
+      if bytes[space] == UInt8(ascii: " "), let end = bytes.index(after: space).samePosition(in: description) {
+        return start..<end
+      }
+      let scalars = description.unicodeScalars
+      guard bytes[space] >= 128, scalars[space].properties.generalCategory == .spaceSeparator,
+            let end = scalars.index(after: space).samePosition(in: description) else { return nil }
       return start..<end
     }
     guard let first = separator(at: bytes.firstIndex(of: UInt8(ascii: ","))) ?? description.range(of: ", "),
           let last = separator(at: bytes.lastIndex(of: UInt8(ascii: ","))) ??
             description.range(of: ", ", options: .backwards) else { return nil }
     let label = PromptSanitizer.sanitizeSingleLinePreserveEmoji(String(description[..<first.lowerBound])).lowercased()
-    guard !label.isEmpty, label.count < 256, let clock = clockLabel(String(description[last.upperBound...])) else { return nil }
+    guard !label.isEmpty, label.count < 256 else { return nil }
     let mine: Bool
     switch label {
     case "you", "your imessage", "you imessage", "your text message", "you text message",
          "your sms", "you sms", "your rcs", "you rcs": mine = true
     default: mine = false
     }
+    var boundary = last
+    var timestamp = timestampLabel(String(description[last.upperBound...]))
+    // A date may have two more separators, as in "Dec 14, 2026, 7:59 PM".
+    // Never interpret "yes, Friday" or "Tomorrow" as part of a bare clock.
+    // Bound the search before copying or normalizing any part of the body.
+    switch timestamp?.day {
+    case nil, .unspecified:
+      let tail = bytes.suffix(320)
+      var end = last.lowerBound
+      for _ in 0..<2 {
+        guard end > first.lowerBound, end > tail.startIndex,
+              let previous = separator(at: tail[..<end].lastIndex(of: UInt8(ascii: ","))),
+              previous.upperBound < end else { break }
+        let raw = bytes[previous.upperBound..<end]
+        // Most comma-separated fragments are chat text. Skip plain ASCII
+        // words that cannot start a month name in the current locale or English.
+        if let byte = raw.first, byte >= UInt8(ascii: "A"), byte < 128,
+           !monthIndex.initials.contains(byte), raw.allSatisfy({ $0 < 128 }) { break }
+        guard raw.contains(where: { (48...57).contains($0) }) else { break }
+        // Use the same whitespace and directional-mark rules as timestampLabel.
+        let part = PromptSanitizer.sanitizeSingleLinePreserveEmoji(String(description[previous.upperBound..<end]))
+        let digits = part.utf8.prefix(4)
+        if digits.count == 4, digits.allSatisfy({ (48...57).contains($0) }),
+           part.utf8.count == 4 || part.dropFirst(4).lowercased() == " at" {
+          end = previous.lowerBound
+          continue
+        }
+        // Avoid running the date parser on ordinary endings such as "gate 12".
+        if let initial = part.utf8.first, (48...57).contains(initial) {
+          guard part.utf8.contains(UInt8(ascii: "/")) || part.utf8.contains(UInt8(ascii: "-")) else { break }
+        } else {
+          guard let space = part.firstIndex(of: " "),
+                monthIndex.numbers[Self.symbol(String(part[..<space]))] != nil else { break }
+        }
+        guard let dated = timestampLabel(String(description[previous.upperBound...])) else { break }
+        if case .unspecified = dated.day { break }
+        boundary = previous
+        timestamp = dated
+        break
+      }
+    default: break
+    }
+    guard let timestamp else { return nil }
+    switch timestamp.day {
+    case .invalid: return nil
+    case .ambiguous:
+      // The exact sender still establishes direction. Neither the uncertain
+      // timestamp nor its body can contribute conversation content.
+      return mine ? Bubble(text: "", author: .me, clock: timestamp.clock, directionOnly: true) : nil
+    case .unspecified, .known: break
+    }
+    let clock = timestamp.clock
     // A sent attachment may have no accessible body. Keep its direction
     // even when the clock is ambiguous on the day the clocks change.
-    if first.upperBound >= last.lowerBound {
-      return mine ? Bubble(text: "", author: .me, clock: clock) : nil
+    if first.upperBound >= boundary.lowerBound {
+      return mine ? Bubble(text: "", author: .me, clock: clock, separatedDay: boundary != last) : nil
     }
-    return Bubble(text: String(description[first.upperBound..<last.lowerBound]),
-                  author: mine ? .me : .participant(label), clock: clock)
+    return Bubble(text: String(description[first.upperBound..<boundary.lowerBound]),
+                  author: mine ? .me : .participant(label), clock: clock, separatedDay: boundary != last)
   }
 }

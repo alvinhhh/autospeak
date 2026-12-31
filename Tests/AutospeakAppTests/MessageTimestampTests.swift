@@ -284,4 +284,95 @@ final class MessageTimestampTests: XCTestCase {
     XCTAssertEqual(parser.messages(from: [(bubble, .unspecified, true)]).first?.sentAt,
                    try date(2026, 12, 28, 12, 30, in: calendar))
   }
+
+  func testBubbleConsumesTheWholeDatedSuffixAndPreservesBodyCommas() throws {
+    let calendar = try calendar()
+    let now = try date(2026, 12, 28, 20, in: calendar)
+    let parser = MessageTimestamps(now: now, calendar: calendar)
+    let expected = try date(2026, 12, 14, 19, 59, in: calendar)
+    let body = "👨‍👩‍👧, yes, e\u{301}, after lunch"
+    for timestamp in ["Dec 14, 2026, 7:59 PM", "December 14, 2026 at 19:59",
+                      "Dec\u{00a0}14, 2026, 7:59 PM", "Dec 14, 2026\u{202f}at, 7:59 PM",
+                      "Dec 14,\u{202f}2026, 7:59 PM", "Dec 14, \u{200e}2026 AT,\u{00a0}7:59 PM",
+                      "Dec 14, 19:59", "Dec 14, 2026 at, 7:59\u{202f}PM", "14/12/26, 19:59"] {
+      let bubble = try XCTUnwrap(parser.bubble("Alice, \(body), \(timestamp)"), timestamp)
+      XCTAssertEqual(Array(bubble.text.utf8), Array(body.utf8), timestamp)
+      XCTAssertEqual(bubble.author, .participant("alice"), timestamp)
+      for day in [MessageTimestamps.Day.unspecified, .known(now), .invalid] {
+        XCTAssertEqual(parser.messages(from: [(bubble, day, true)]).first?.sentAt, expected, timestamp)
+      }
+      XCTAssertNil(parser.bubble("Alice, \(timestamp)"), timestamp)
+      let attachment = try XCTUnwrap(parser.bubble("Your iMessage, \(timestamp)"), timestamp)
+      XCTAssertEqual(attachment.author, .me, timestamp)
+      XCTAssertEqual(attachment.text, "", timestamp)
+      XCTAssertEqual(parser.messages(from: [(attachment, .unspecified, true)]).first?.sentAt, expected, timestamp)
+    }
+  }
+
+  func testAmbiguousDatedOutgoingBubblesRetainOnlyDirection() throws {
+    let calendar = try calendar()
+    let now = try date(2026, 3, 4, 20, in: calendar)
+    let parser = MessageTimestamps(now: now, calendar: calendar)
+    for timestamp in ["03/04/26 19:59", "03/04/2026, 7:59 PM", "01/02/26, at 19:59"] {
+      XCTAssertNil(parser.clockLabel(timestamp), timestamp)
+      XCTAssertNil(parser.parse(timestamp), timestamp)
+      for sender in ["You", "Your iMessage", "You iMessage", "Your text message", "You text message",
+                     "Your SMS", "You SMS", "Your RCS", "You RCS"] {
+        for body in ["", "yes, secret reply, "] {
+          let bubble = try XCTUnwrap(parser.bubble("\(sender), \(body)\(timestamp)"), timestamp)
+          XCTAssertEqual(bubble.author, .me, sender)
+          XCTAssertEqual(bubble.text, "", timestamp)
+          for day in [MessageTimestamps.Day.unspecified, .known(now), .invalid] {
+            let message = try XCTUnwrap(parser.messages(from: [(bubble, day, true)]).first)
+            XCTAssertNil(message.sentAt, timestamp)
+            XCTAssertEqual(message.text, "", timestamp)
+          }
+        }
+      }
+      for sender in ["Alice", "Your iMessage Support", "Younger", "Your RCSbot"] {
+        XCTAssertNil(parser.bubble("\(sender), body, \(timestamp)"), sender)
+        XCTAssertNil(parser.bubble("\(sender), \(timestamp)"), sender)
+      }
+    }
+  }
+
+  func testMonthLookupTracksTheCalendarAndAlwaysAllowsEnglish() throws {
+    for (locale, month, number) in [("it_IT", "Giugno", 6), ("fr_FR", "février", 2), ("de_DE", "März", 3)] {
+      let calendar = try calendar(locale: locale)
+      let parser = MessageTimestamps(now: try date(2026, 12, 28, 20, in: calendar), calendar: calendar)
+      for (name, expected) in [(month, number), (month.uppercased(), number), ("January", 1)] {
+        let bubble = try XCTUnwrap(parser.bubble("Alice, dinner, \(name) 14, 2026, 7:59 PM"))
+        XCTAssertEqual(bubble.text, "dinner", name)
+        XCTAssertEqual(parser.messages(from: [(bubble, .unspecified, true)]).first?.sentAt,
+                       try date(2026, expected, 14, 19, 59, in: calendar), name)
+      }
+    }
+  }
+
+  func testBareClockNeverConsumesADayOfTheWeekOrRelativeDayFromTheReply() throws {
+    let calendar = try calendar()
+    let now = try date(2026, 12, 28, 20, in: calendar)
+    let parser = MessageTimestamps(now: now, calendar: calendar)
+    let long = String(repeating: "👨‍👩‍👧e\u{301}", count: 3_000)
+    for body in ["Tomorrow", "yes, Friday", "Today", "no, yesterday", "meet at gate 14", "2026", long] {
+      for sender in ["Alice", "Your iMessage"] {
+        let bubble = try XCTUnwrap(parser.bubble("\(sender), \(body), 19:59"))
+        XCTAssertEqual(Array(bubble.text.utf8), Array(body.utf8))
+        XCTAssertNil(bubble.clock.day)
+        XCTAssertEqual(bubble.author, sender == "Alice" ? .participant("alice") : .me)
+      }
+    }
+  }
+
+  func testInvalidDatedSuffixesCannotFallBackToTheirFinalClock() throws {
+    let calendar = try calendar()
+    let parser = MessageTimestamps(now: try date(2026, 12, 28, 20, in: calendar), calendar: calendar)
+    for timestamp in ["2026-02-30, 19:59", "Feb 29, 2025, 7:59 PM", "Apr 31, 2026 at 19:59",
+                      "31/04/26, 19:59", "Tomorrow 19:59"] {
+      for sender in ["Alice", "Your iMessage"] {
+        XCTAssertNil(parser.bubble("\(sender), body, \(timestamp)"), timestamp)
+        XCTAssertNil(parser.bubble("\(sender), \(timestamp)"), timestamp)
+      }
+    }
+  }
 }
