@@ -475,10 +475,11 @@ private struct Usage {
         let workerStart = app.flatMap(WorkerUsage.memory)
         var workerID: UInt64?
         var workerRefreshCPU = 0.0
-        var initialPreviews = 0, attempts = 0, previews = 0, alternatives = 0, finals = 0, startedApps = 0
+        var initialPreviews = 0, attempts = 0, previews = 0, alternatives = 0, finals = 0
         var warmCalls = 0, newCalls = 0, newRequests = 0, mainCalls = 0, previewCalls = 0, mainRequests = 0, localRequests = 0
         var freshReads = 0, freshReadChecks = 0, heldChecks = 0, lostWhileHeld = 0, earlyFinals = 0
-        var staleChecks = 0, staleAccepted = 0, observationTimeouts = 0, gateTimeouts = 0, finalErrors = 0, errors = 0
+        var staleChecks = 0, staleAccepted = 0, gateTimeouts = 0, finalErrors = 0, errors = 0
+        var timeouts: [String] = []
         var times: [Double] = []
         let start = Usage()
         let startedAt = DispatchTime.now().uptimeNanoseconds
@@ -495,14 +496,28 @@ private struct Usage {
             var operations: [Task<Void, Never>] = []
             var stale: [DisplayedSuggestionToken] = []
             var displayed: Set<String> = []
-            func wait(_ ready: @escaping @MainActor () -> Bool) async -> Bool {
+            func wait(_ stage: String, _ ready: @escaping @MainActor () -> Bool) async -> Bool {
                 let result = await RejoinObservation(ready: ready).wait(on: c)
-                if !result { observationTimeouts += 1 }
+                if !result { timeouts.append("\(snapshot.bundleIdentifier)/\(stage)") }
                 return result
+            }
+            func record(_ token: DisplayedSuggestionToken) {
+                let tokens = c.currentDisplayedTokens
+                if !tokens.contains(token) { errors += 1 }
+                displayed.insert(token.text)
+                stale += tokens
+            }
+            func checkReplacedTokens() async {
+                for token in stale {
+                    staleChecks += 1
+                    let stillDisplayed = c.currentDisplayedTokens.contains(token)
+                    let accepted = await c.acceptDisplayedSuggestion(token)
+                    if stillDisplayed || accepted { staleAccepted += 1 }
+                }
             }
             await c.handleFocusUpdate(snapshot)
             let warm = Task { @MainActor in await c.pollCaptureIfNeeded() }
-            let warmed = await wait({ preview.calls > 0 && !c.isBusy })
+            let warmed = await wait("initial") { preview.calls > 0 && !c.isBusy }
             if !warmed { c.clearMemory(); warm.cancel() }
             await warm.value
             let calls = preview.calls, requests = c.localModelRequestCount
@@ -514,10 +529,8 @@ private struct Usage {
             }
             if let token = c.activeDisplayedToken, c.activeGhostText == token.text, token.focusToken == snapshot.focusToken {
                 initialPreviews += 1
-                displayed.insert(token.text)
-                stale += c.currentDisplayedTokens
-                startedApps += 1
-                for _ in 0..<rounds {
+                record(token)
+                for round in 1...rounds {
                     let previous = c.activeDisplayedToken
                     let reads = chat.reads, mains = primary.calls
                     let stamp = DispatchTime.now().uptimeNanoseconds
@@ -525,17 +538,17 @@ private struct Usage {
                         _ = await c.handleKeyEvent(.keyR(modifiers: .option))
                     })
                     attempts += 1
-                    let ready = await wait({
+                    let ready = await wait("refresh-\(round)") {
                         primary.calls > mains && chat.reads > reads && c.showingTemporaryReply && c.isGenerating &&
                         c.activeGhostText != nil && c.activeDisplayedToken != nil && c.activeDisplayedToken != previous
-                    })
+                    }
                     freshReads += chat.reads - reads
                     if chat.reads > reads { freshReadChecks += 1 }
                     guard ready, let token = c.activeDisplayedToken else { break }
                     previews += 1
                     times.append(milliseconds(since: stamp))
-                    displayed.insert(token.text)
-                    stale += c.currentDisplayedTokens
+                    await checkReplacedTokens()
+                    record(token)
                     await c.checkIncomingWhileGenerating()
                     heldChecks += 1
                     if c.activeDisplayedToken != token || c.activeGhostText != token.text ||
@@ -555,22 +568,23 @@ private struct Usage {
             gate.release()
             if !operations.isEmpty {
                 let expected = chat.expected
-                if await wait({ c.activeGhostText == expected && !c.showingTemporaryReply && !c.isGenerating &&
-                    c.activeDisplayedToken?.text == expected && c.activeDisplayedToken?.focusToken == snapshot.focusToken }) {
+                func finalMatches() -> Bool {
+                    c.activeGhostText == expected && !c.showingTemporaryReply && !c.isGenerating &&
+                        c.activeDisplayedToken?.text == expected && c.activeDisplayedToken?.focusToken == snapshot.focusToken
+                }
+                let arrived = await wait("final", finalMatches)
+                let finalToken = c.activeDisplayedToken
+                if !arrived { for operation in operations { operation.cancel() } }
+                for operation in operations { await operation.value }
+                await checkReplacedTokens()
+                if arrived && finalMatches() && c.activeDisplayedToken == finalToken && primary.completions == 1 {
                     finals += 1
+                } else {
+                    finalErrors += 1
                 }
-                for token in stale {
-                    staleChecks += 1
-                    let stillDisplayed = c.currentDisplayedTokens.contains(token)
-                    let accepted = await c.acceptDisplayedSuggestion(token)
-                    if stillDisplayed || accepted { staleAccepted += 1 }
-                }
-                if c.activeGhostText != expected || primary.completions != 1 { finalErrors += 1 }
             }
             if c.lastErrorMessage != nil { errors += 1 }
             c.clearMemory()
-            for operation in operations { operation.cancel() }
-            for operation in operations { await operation.value }
             mainCalls += primary.calls
             previewCalls += preview.calls
             mainRequests += c.requestCount
@@ -583,14 +597,19 @@ private struct Usage {
         let baselineCPU = workerStart?.ri_proc_start_abstime == usage?.ri_proc_start_abstime
             ? workerStart.map(WorkerUsage.cpuMS) ?? 0 : 0
         let workerCPU = (usage.map(WorkerUsage.cpuMS) ?? 0) - baselineCPU
-        let passed = freshReadChecks == attempts && heldChecks == previews && lostWhileHeld == 0 && earlyFinals == 0 &&
-            finals == startedApps && finalErrors == 0 && staleAccepted == 0 && chat.insertions == 0 && gateTimeouts == 0 &&
+        // The local model may repeat wording or need another call. It still
+        // has to exercise both refreshes and the final replacement in every app.
+        let apps = chat.samples.count
+        let expectedAttempts = apps * rounds
+        let passed = initialPreviews == apps && attempts == expectedAttempts && previews == attempts &&
+            freshReadChecks == attempts && heldChecks == previews && lostWhileHeld == 0 && earlyFinals == 0 &&
+            finals == apps && finalErrors == 0 && staleAccepted == 0 && chat.insertions == 0 &&
+            gateTimeouts == 0 && timeouts.isEmpty && errors == 0 && warmCalls == apps &&
             mainCalls == attempts && mainRequests == mainCalls && localRequests == previewCalls &&
-            (local || (initialPreviews == chat.samples.count && attempts == chat.samples.count * rounds &&
-                previews == attempts && alternatives == attempts && warmCalls == chat.samples.count &&
-                newCalls == 0 && newRequests == 0 && observationTimeouts == 0 && errors == 0))
+            (local || (alternatives == attempts && newCalls == 0 && newRequests == 0))
         let stats: [String: Any] = [
-            "scenario": local ? "cli-refresh/local" : "cli-refresh/replay", "apps": chat.samples.count, "roundsPerApp": rounds,
+            "scenario": local ? "cli-refresh/local" : "cli-refresh/replay", "apps": apps, "roundsPerApp": rounds,
+            "missingInitialPreviews": apps - initialPreviews, "skippedAttempts": expectedAttempts - attempts,
             "initialPreviews": initialPreviews, "attempts": attempts, "tokenizedPreviews": previews,
             "missingPreviews": attempts - previews, "displayedAlternatives": alternatives,
             "warmLocalCalls": warmCalls, "newLocalCalls": newCalls, "newLocalModelRequests": newRequests,
@@ -598,7 +617,7 @@ private struct Usage {
             "simulatedMainCalls": mainCalls, "simulatedPreviewCalls": local ? 0 : previewCalls,
             "helperCalls": local ? previewCalls : 0, "freshReads": freshReads, "freshReadChecks": freshReadChecks,
             "heldChecks": heldChecks, "lostWhileHeld": lostWhileHeld, "earlyFinals": earlyFinals,
-            "finalCount": finals, "missingFinal": startedApps - finals,
+            "finalCount": finals, "missingFinal": apps - finals,
             "staleTokenChecks": staleChecks, "staleTokenAccepts": staleAccepted, "insertions": chat.insertions,
             "ms50": percentile(times, 50), "ms95": percentile(times, 95),
             "elapsedMS": milliseconds(since: startedAt), "cpuMS": end.cpu - start.cpu,
@@ -606,7 +625,7 @@ private struct Usage {
             "wakeups": end.wakeups - start.wakeups, "workerFootprintBytes": usage?.ri_phys_footprint ?? 0,
             "footprintBytes": end.footprint, "logicalWrites": end.writes - start.writes,
             "reads": chat.reads, "captures": chat.patches, "networkRequests": 0,
-            "gateTimeouts": gateTimeouts, "observationTimeouts": observationTimeouts,
+            "gateTimeouts": gateTimeouts, "observationTimeouts": timeouts.count, "timeoutStages": timeouts,
             "finalErrors": finalErrors, "errors": errors, "passed": passed
         ]
         print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
