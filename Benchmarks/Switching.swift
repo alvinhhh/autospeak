@@ -204,7 +204,22 @@ private struct Usage {
 }
 
 @main private struct Switching {
-    @MainActor static func main() async throws {
+    private static func report(_ stats: [String: Any]) throws {
+        var row = try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes])
+        row.append(0x0a)
+        try FileHandle.standardOutput.write(contentsOf: row)
+    }
+
+    @MainActor static func main() async {
+        do {
+            try await run()
+        } catch {
+            FileHandle.standardError.write(Data("Switching benchmark failed. \(error)\n".utf8))
+            exit(1)
+        }
+    }
+
+    @MainActor private static func run() async throws {
         if CommandLine.arguments.contains("--rejoin") {
             try await rejoin()
             try await cliRefresh()
@@ -225,7 +240,9 @@ private struct Usage {
         let c = AutospeakCoordinator(config: config, backend: chat, localBackend: worker, capturer: chat, inserter: chat)
         func visit(_ index: Int) async throws -> String? {
             c.leaveForAnotherApp()
-            precondition(c.activeSnapshot == nil && c.activeGhostText == nil && c.currentDisplayedTokens.isEmpty)
+            guard c.activeSnapshot == nil && c.activeGhostText == nil && c.currentDisplayedTokens.isEmpty else {
+                throw NSError(domain: "Reply still active after leaving a chat", code: 6)
+            }
             chat.index = index
             await c.handleFocusUpdate(chat.snapshot())
             await c.pollCaptureIfNeeded()
@@ -233,8 +250,10 @@ private struct Usage {
             if c.activeGhostText != nil && c.latestComposerPatch !== chat.patch { throw NSError(domain: "missing composer patch", code: 4) }
             return c.activeGhostText
         }
+        var replies: [String] = []
         for i in chat.samples.indices {
-            guard try await visit(i) != nil else { throw NSError(domain: "missing first reply", code: 2) }
+            guard let reply = try await visit(i) else { throw NSError(domain: "missing first reply", code: 2) }
+            replies.append(reply)
         }
         let calls = chat.calls, bytes = chat.bytes, reads = chat.reads, patches = chat.patches, inferences = c.localModelRequestCount
         var times: [Double] = []
@@ -242,17 +261,25 @@ private struct Usage {
         let start = Usage()
         for n in 0..<count {
             let i = n % chat.samples.count
+            let group = n / chat.samples.count
             if changing {
                 // Each cycle includes three new turns, three returns, and
                 // three answered chats. All three apps take every path.
-                chat.revision = n / 9 + 1
-                chat.answered = n % 9 >= 6
+                chat.revision = group / 3 + 1
+                chat.answered = group % 3 == 2
             }
             let stamp = DispatchTime.now().uptimeNanoseconds
             let result = try await visit(i)
             times.append(Double(DispatchTime.now().uptimeNanoseconds - stamp) / 1e6)
             guard chat.answered ? result == nil : (result != nil && (local || result == chat.expected)) else {
                 throw NSError(domain: "wrong return", code: 3)
+            }
+            if let result {
+                if changing && group % 3 == 0 {
+                    replies[i] = result
+                } else if result != replies[i] {
+                    throw NSError(domain: "Cached reply changed on return to an unchanged chat", code: 3)
+                }
             }
         }
         let end = Usage()
@@ -261,10 +288,26 @@ private struct Usage {
         let inferenceCPU = (workerEnd.map(WorkerUsage.cpuMS) ?? 0) - (workerStart.map(WorkerUsage.cpuMS) ?? 0)
         let totalCPU = end.cpu - start.cpu + inferenceCPU
         times.sort()
-        let stats: [String: Any] = [
-            "scenario": (changing ? "changing/" : "return/") + (local ? "local" : "replay"), "visits": count,
+        let scenario = (changing ? "changing/" : "return/") + (local ? "local" : "replay")
+        let p95 = times[(count * 95 - 1) / 100]
+        let fresh = changing ? count / 3 : 0
+        var failures: [String] = []
+        if chat.reads - reads != count + fresh { failures.append("reads") }
+        if chat.patches - patches != count { failures.append("captures") }
+        if chat.calls - calls != (local ? 0 : fresh) { failures.append("simulatedCalls") }
+        if chat.bytes - bytes != (local ? 0 : bytes * fresh / chat.samples.count) { failures.append("promptBytes") }
+        if c.localModelRequestCount - inferences != (local ? fresh : 0) { failures.append("helperCalls") }
+        if calls + inferences != chat.samples.count || (local && calls != 0) { failures.append("warmupCalls") }
+        // Use the whole run for the CPU budget so a delayed scheduler tick
+        // can't consume one visit's entire allowance.
+        if !changing {
+            if p95 >= 10 { failures.append("ms95") }
+            if totalCPU >= 2 * Double(count) { failures.append("cpuMSPerVisit") }
+        }
+        var stats: [String: Any] = [
+            "scenario": scenario, "visits": count,
             "ms50": (times[(count - 1) / 2] + times[count / 2]) / 2,
-            "ms95": times[(count * 95 - 1) / 100], "cpuMS": end.cpu - start.cpu,
+            "ms95": p95, "cpuMS": end.cpu - start.cpu, "cpuMSPerVisit": totalCPU / Double(count),
             "workerCPUms": inferenceCPU, "totalCPUms": totalCPU,
             "wakeups": end.wakeups - start.wakeups,
             "workerWakeups": (workerEnd?.ri_interrupt_wkups ?? 0) - (workerStart?.ri_interrupt_wkups ?? 0),
@@ -274,25 +317,25 @@ private struct Usage {
             "captures": chat.patches - patches,
             "simulatedCalls": chat.calls - calls, "promptBytes": chat.bytes - bytes, "helperCalls": c.localModelRequestCount - inferences
         ]
-        print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
-        if CommandLine.arguments.contains("--check") {
-            let fresh = changing ? count / 3 : 0
-            guard chat.reads - reads == count + fresh, chat.patches - patches == count,
-                  chat.calls - calls == (local ? 0 : fresh), chat.bytes - bytes == (local ? 0 : bytes * fresh / chat.samples.count),
-                  c.localModelRequestCount - inferences == (local ? fresh : 0),
-                  calls + inferences == chat.samples.count, !local || calls == 0 else { exit(1) }
-            // Measure the whole run so a single delayed scheduler tick
-            // doesn't cost an entire visit's CPU budget.
-            if !changing {
-                guard times[(count * 95 - 1) / 100] < 10, totalCPU < 2 * Double(count) else {
-                    throw NSError(domain: "Slow return or excess CPU on an unchanged chat", code: 5)
-                }
+        chat.answered = true
+        var quiet = 0
+        var answeredVisitErrors: [String] = []
+        for i in chat.samples.indices {
+            do {
+                if try await visit(i) == nil { quiet += 1 }
+            } catch {
+                answeredVisitErrors.append(chat.samples[i].0)
             }
         }
-        chat.answered = true
-        for i in chat.samples.indices {
-            let reply = try await visit(i)
-            guard reply == nil else { exit(1) }
+        if !answeredVisitErrors.isEmpty { failures.append("answeredVisitErrors") }
+        if quiet != chat.samples.count { failures.append("quietAfterSend") }
+        stats["answeredVisitErrors"] = answeredVisitErrors
+        stats["quietAfterSend"] = quiet
+        stats["failedChecks"] = failures
+        stats["passed"] = failures.isEmpty
+        try report(stats)
+        if quiet != chat.samples.count || (CommandLine.arguments.contains("--check") && !failures.isEmpty) {
+            throw NSError(domain: "\(scenario) failed \(failures.joined(separator: ", "))", code: 5)
         }
     }
 
@@ -452,7 +495,7 @@ private struct Usage {
             "networkRequests": 0, "gateTimeouts": gateTimeouts, "observationTimeouts": observationTimeouts,
             "errors": errors, "passed": passed
         ]
-        print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+        try report(stats)
         if CommandLine.arguments.contains("--check") && !passed { exit(1) }
     }
 
@@ -628,7 +671,7 @@ private struct Usage {
             "gateTimeouts": gateTimeouts, "observationTimeouts": timeouts.count, "timeoutStages": timeouts,
             "finalErrors": finalErrors, "errors": errors, "passed": passed
         ]
-        print(String(decoding: try JSONSerialization.data(withJSONObject: stats, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+        try report(stats)
         if CommandLine.arguments.contains("--check") && !passed { exit(1) }
     }
 
